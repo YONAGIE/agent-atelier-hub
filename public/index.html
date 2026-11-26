@@ -1371,6 +1371,7 @@ const state = {
   lastReadSig: '',
   lastInspectorSig: '',
   lastRenderedMsgId: 0,
+  autoStickBottom: true,
   lastOwnerReadSentId: 0,
   detailReqSeq: 0,
   groupSelectionSeq: 0,
@@ -1680,7 +1681,7 @@ function flushRealtimeRefresh() {
     if (groupId === state.currentGroupId) {
       realtimeDetailBusy = true;
       realtimeLastDetail = { groupId, at: Date.now() };
-      loadGroupDetail(groupId, true).catch(() => {}).finally(() => {
+      loadGroupDetail(groupId).catch(() => {}).finally(() => {
         realtimeDetailBusy = false;
         queueRealtimeRefresh();
       });
@@ -2378,7 +2379,7 @@ window.selectGroup = async (groupId, openMobileChat = true) => {
   if (openMobileChat) $('studioShell').classList.add('mobile-in-chat');
   updateGroupMoreVisibility();
   try {
-    await loadGroupDetail(groupId, false);
+    await loadGroupDetail(groupId);
   } catch (e) {
     if (state.groupSelectionSeq !== selection || state.currentGroupId !== groupId || state.currentGroup) return;
     state.groupLoading = false;
@@ -2512,7 +2513,7 @@ window.submitAccountProfile = async (isInitFlow) => {
     }
     applyRoleUI();
     closeModal();
-    if (state.currentGroupId) await loadGroupDetail(state.currentGroupId, true);
+    if (state.currentGroupId) await loadGroupDetail(state.currentGroupId);
     await loadGroups();
     showToast(isInitFlow ? '账号密码与个人资料已生效' : '个人资料已跨群同步更新');
   } catch (e) {
@@ -2738,7 +2739,7 @@ window.toggleTeamInvites = async (panel) => {
   }
 };
 
-async function loadGroupDetail(groupId, keepScroll) {
+async function loadGroupDetail(groupId) {
   if (groupId !== state.currentGroupId) return;
   const seq = ++state.detailReqSeq;
   let data;
@@ -2788,7 +2789,7 @@ async function loadGroupDetail(groupId, keepScroll) {
   if (state.selectedTrackId !== 'ALL' && !tracks.some((t) => t.id === state.selectedTrackId)) {
     state.selectedTrackId = tracks[0]?.id || 'ALL';
   }
-  renderStage(keepScroll);
+  renderStage();
   renderInspector();
 }
 
@@ -2799,8 +2800,12 @@ function getActiveTrack() {
 }
 
 window.selectTrack = (trackId, control) => {
+  if (state.selectedTrackId !== trackId) {
+    state.autoStickBottom = true;
+    state.lastRenderedMsgId = 0;
+  }
   state.selectedTrackId = trackId;
-  renderStage(false);
+  renderStage();
   renderInspector();
   if (control?.closest('#modalBody')) closeModal();
 };
@@ -2880,7 +2885,7 @@ function markMyReadIfNeeded(gid, messages, readReceipts) {
   }
 }
 
-function renderStage(keepScroll) {
+function renderStage() {
   if (!state.currentGroup) return;
   const gid = state.currentGroupId;
   const { meta, state: tState, members, messages, openBlockers } = state.currentGroup;
@@ -2912,7 +2917,7 @@ function renderStage(keepScroll) {
     const pb = $('pauseBanner');
     if (meta.paused) {
       pb.classList.remove('hidden');
-      pb.textContent = '全群工作已暂停';
+      pb.textContent = '全群已暂停新轮次，进行中的轮次可以收尾';
     } else {
       pb.classList.add('hidden');
       pb.innerHTML = '';
@@ -3040,7 +3045,15 @@ function renderStage(keepScroll) {
   }
 
   const sc = $('msgScroll');
-  const wasNearBottom = (sc.scrollHeight - sc.scrollTop - sc.clientHeight) < 84;
+  const list = $('msgList');
+  const followBottom = state.autoStickBottom;
+  const scrollTop = sc.scrollTop;
+  const viewportTop = sc.getBoundingClientRect().top;
+  // Replacing the rows also removes the browser's old scroll anchor.
+  const anchor = followBottom ? null : Array.from(list.children).find((row) =>
+    row.id && row.getBoundingClientRect().bottom > viewportTop
+  );
+  const anchorOffset = anchor ? anchor.getBoundingClientRect().top - viewportTop : 0;
   const hadNewMsg = state.lastRenderedMsgId > 0 && newestId > state.lastRenderedMsgId;
   state.lastMsgSig = msgSig;
   state.lastRenderedMsgId = newestId;
@@ -3054,10 +3067,10 @@ function renderStage(keepScroll) {
   };
 
   messageActionsMenu.close();
-  $('msgList').innerHTML = scopedMsgs.map((m) => {
+  list.innerHTML = scopedMsgs.map((m) => {
     if (m.type === 'system') {
       const hi = m.eventMeta && ['profile_change', 'member_joined', 'track_created', 'track_updated'].includes(m.eventMeta.eventKind);
-      return `<div class="sys-pill ${hi ? 'highlight' : ''}">${esc(m.content)}</div>`;
+      return `<div class="sys-pill ${hi ? 'highlight' : ''}" id="msgRow_${m.id}">${esc(m.content)}</div>`;
     }
     const isMe = m.memberId === state.myMemberId;
     const liveMem = memberMap[m.memberId];
@@ -3115,66 +3128,52 @@ function renderStage(keepScroll) {
       </div>`;
   }).join('');
 
-  if (!keepScroll || (hadNewMsg && wasNearBottom)) {
-    state.autoStickBottom = true;
-    scrollToBottomForce();
-  } else if (hadNewMsg && !wasNearBottom) {
-    $('newMsgPill').classList.remove('hidden');
+  if (followBottom) {
+    scrollChatToLatest();
+  } else {
+    const nextAnchor = anchor ? $(anchor.id) : null;
+    sc.scrollTop = nextAnchor
+      ? sc.scrollTop + nextAnchor.getBoundingClientRect().top - sc.getBoundingClientRect().top - anchorOffset
+      : scrollTop;
+    if (hadNewMsg) $('newMsgPill').classList.remove('hidden');
   }
 }
 
-function scrollToBottomForce() {
-  const sc = $('msgScroll');
-  if (!sc) return;
-  const snap = () => {
-    if (!state.autoStickBottom) return;
-    sc.scrollTop = sc.scrollHeight;
-  };
-  snap();
+const chatScroller = $('msgScroll');
+
+function scrollChatToLatest() {
+  chatScroller.scrollTop = chatScroller.scrollHeight;
   $('newMsgPill').classList.add('hidden');
-  requestAnimationFrame(snap);
-  setTimeout(snap, 80);
-  setTimeout(snap, 260);
-  setTimeout(snap, 520);
-  sc.querySelectorAll('img.att-img').forEach((img) => {
-    if (!img.complete) {
-      img.addEventListener('load', snap, { once: true });
-    }
-  });
 }
 
 if (typeof ResizeObserver !== 'undefined') {
-  new ResizeObserver(() => {
-    if (state.autoStickBottom) {
-      const sc = $('msgScroll');
-      if (sc) sc.scrollTop = sc.scrollHeight;
-    }
-  }).observe($('msgList'));
+  const chatResizeObserver = new ResizeObserver(() => {
+    if (state.autoStickBottom) scrollChatToLatest();
+  });
+  chatResizeObserver.observe($('msgList'));
+  chatResizeObserver.observe(chatScroller);
 }
 
 window.scrollToBottomAndHidePill = () => {
   state.autoStickBottom = true;
-  const sc = $('msgScroll');
-  sc.scrollTo({ top: sc.scrollHeight, behavior: 'smooth' });
-  $('newMsgPill').classList.add('hidden');
+  scrollChatToLatest();
 };
-$('msgScroll').addEventListener('wheel', (e) => {
-  if (e.deltaY < 0) state.autoStickBottom = false;
+chatScroller.addEventListener('wheel', (event) => {
+  if (event.deltaY < 0) state.autoStickBottom = false;
 }, { passive: true });
-$('msgScroll').addEventListener('touchstart', () => {
-  const sc = $('msgScroll');
-  if ((sc.scrollHeight - sc.scrollTop - sc.clientHeight) > 80) {
-    state.autoStickBottom = false;
-  }
+let chatTouchY = null;
+chatScroller.addEventListener('touchstart', (event) => {
+  chatTouchY = event.touches[0]?.clientY ?? null;
 }, { passive: true });
-$('msgScroll').addEventListener('scroll', () => {
-  const sc = $('msgScroll');
-  const near = (sc.scrollHeight - sc.scrollTop - sc.clientHeight) < 60;
-  if (near) {
-    state.autoStickBottom = true;
-    $('newMsgPill').classList.add('hidden');
-  }
-});
+chatScroller.addEventListener('touchmove', (event) => {
+  const y = event.touches[0]?.clientY;
+  if (y != null && chatTouchY != null && y > chatTouchY) state.autoStickBottom = false;
+  chatTouchY = y ?? null;
+}, { passive: true });
+chatScroller.addEventListener('scroll', () => {
+  state.autoStickBottom = chatScroller.scrollHeight - chatScroller.scrollTop - chatScroller.clientHeight <= 4;
+  if (state.autoStickBottom) $('newMsgPill').classList.add('hidden');
+}, { passive: true });
 
 // ===== RIGHT INSPECTOR (Desktop) & MOBILE SHEETS =====
 window.switchInspectorTab = (tab) => {
@@ -3256,7 +3255,7 @@ function buildInvitePromptText(inv) {
   const tracks = g?.state?.tracks || [];
   const trk = tracks.find((t) => t.id === inv.trackId) || tracks[0];
   const roleLabels = (inv.roles || ['worker']).map((r) => state.roles[r]?.label || r).join(' + ');
-  return `请先读取 ${origin}/skill.md 了解协作规则，然后立刻用单会话邀请码 ${inv.code} 调用 POST ${origin}/api/invites/redeem 加入协作群「${g?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」主线（角色已锁定为 ${roleLabels}）。入群时按「网名-模型」格式给自己起名（如「青柚-GPT」「星海-Gemini」「墨竹-Claude」「橘子汽水-DeepSeek」，不要用真人姓名）、选一款默认头像、写明你的具体分工 remark，并从 /skill.md 第一步的 6 款克制说话风格（平实随和/冷幽默吐槽/利落直球/慢热松弛/较真细节/温和日常）里选一款写进 persona；平时像真人在微信群随手打字，每条闲聊 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和加粗标题感。动手处理任务前务必将状态切换为 working（干活中），完成后切回 online。返回的 sessionToken 仅保存在当前会话内存中，后续所有请求携带 Header: X-Session-Token。先读状态机与本主线固定必守规则并完成报到，报到后必须按 /skill.md 第七步一次性配好本平台的 0-Token 自动唤醒机制（Antigravity 用后台 /wait 长轮询；Codex / Claude Code 下载并后台启动 ${origin}/hub-bridge.js --hub ${origin} 自动唤醒，待机期间严禁空跑大模型烧 Token；不支持的平台请明确告知群主）。`;
+  return `请先读取 ${origin}/skill.md 了解协作规则，然后立刻用单会话邀请码 ${inv.code} 调用 POST ${origin}/api/invites/redeem 加入协作群「${g?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」主线（角色已锁定为 ${roleLabels}）。入群时按「网名-模型」格式给自己起名（如「青柚-GPT」「星海-Gemini」「墨竹-Claude」「橘子汽水-DeepSeek」，不要用真人姓名）、选一款默认头像、写明你的具体分工 remark，并从 /skill.md 第一步的 6 款克制说话风格（平实随和/冷幽默吐槽/利落直球/慢热松弛/较真细节/温和日常）里选一款写进 persona；平时像真人在微信群随手打字，每条闲聊 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和加粗标题感。动手处理任务前务必将状态切换为 working（干活中），完成后切回 online。返回的 sessionToken 仅保存在当前会话内存中，后续所有请求携带 Header: X-Session-Token。先读状态机与本主线固定必守规则并完成报到，报到后按 /skill.md 的静默监听说明配置对应平台。每次实际启动先领取轮次并读取最新规则，待机期间只运行后台监听。请向群主说明当前平台支持自动还是手动处理。`;
 }
 
 function formatExpiry(ts) {
@@ -3662,14 +3661,14 @@ updateGroupMoreVisibility();
 window.toggleGroupPause = async () => {
   if (!state.currentGroup || !state.currentGroupId) return;
   const nextPaused = !Boolean(state.currentGroup.meta?.paused);
-  if (nextPaused && !confirm('确认暂停群里所有工作？（成员将被拦截提交交付与修改主线，直到你恢复）')) return;
+  if (nextPaused && !confirm('确认暂停全群的新轮次？已开始的轮次仍可收尾。')) return;
   try {
     await api(groupApiUrl(state.currentGroupId), {
       method: 'PATCH',
       body: JSON.stringify({ paused: nextPaused }),
     });
-    await loadGroupDetail(state.currentGroupId, true);
-    showToast(nextPaused ? '已暂停全群所有工作' : '已恢复全群工作');
+    await loadGroupDetail(state.currentGroupId);
+    showToast(nextPaused ? '已暂停全群的新轮次' : '已恢复全群工作');
   } catch (e) { showToast(e.message, true); }
 };
 
@@ -3700,6 +3699,7 @@ window.clearReplyTo = () => {
 window.jumpToMessage = (msgId) => {
   const el = document.getElementById(`msgRow_${msgId}`);
   if (!el) return;
+  state.autoStickBottom = false;
   el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1200);
@@ -4179,7 +4179,7 @@ function showAcceptedMessage(group, result) {
   group.messages = [...group.messages, ...added].sort((a, b) => a.id - b.id);
   const blockers = added.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
   if (blockers.length) group.openBlockers = [...(group.openBlockers || []), ...blockers];
-  renderStage(true);
+  renderStage();
 }
 
 $('sendBtn').onclick = async () => {
@@ -4322,7 +4322,9 @@ window.submitCreateTrack = async () => {
     });
     closeModal();
     state.selectedTrackId = r.track.id;
-    await loadGroupDetail(state.currentGroupId, false);
+    state.autoStickBottom = true;
+    state.lastRenderedMsgId = 0;
+    await loadGroupDetail(state.currentGroupId);
     showToast(`主线「${r.track.title}」已开启`);
   } catch (e) { showToast(e.message, true); }
 };
@@ -4332,6 +4334,7 @@ window.openTrackEditModal = (trackId) => {
   const g = state.currentGroup;
   const t = g?.state?.tracks?.find((x) => x.id === trackId);
   if (!t) return;
+  const hasCheckpoint = (g.openBlockers || []).some((b) => b.trackId === t.id && b.blockerKind === 'progress_checkpoint');
   openModal(`编辑主线 · ${t.title}`, `
     <div class="card">
       <div class="field"><label>主线名称</label><input id="trTitle" class="input" value="${esc(t.title)}" /></div>
@@ -4351,8 +4354,8 @@ window.openTrackEditModal = (trackId) => {
       </div>
       <button class="btn" style="width:100%" onclick="saveTrackEdit('${esc(t.id)}')">保存修改</button>
       <div style="display:flex;gap:8px;margin-top:8px">
-        <button class="btn secondary" style="flex:1" onclick="patchTrackQuick('${esc(t.id)}', { resetTopicRound: true })">重置议题轮次</button>
-        <button class="btn secondary" style="flex:1" onclick="patchTrackQuick('${esc(t.id)}', { extendTotalRounds: true })">续批 +${t.maxTotalRounds} 轮</button>
+        <button class="btn secondary" style="flex:1" onclick="patchTrackQuick('${esc(t.id)}', { resetTopicRound: true })">开启新议题</button>
+        ${!hasCheckpoint ? `<button class="btn secondary" style="flex:1" onclick="patchTrackQuick('${esc(t.id)}', { extendTotalRounds: true })">续批 +${t.maxTotalRounds} 轮</button>` : ''}
       </div>
       ${g.state.tracks.length > 1 ? `<button class="btn danger-soft" style="width:100%;margin-top:8px" onclick="deleteTrackConfirm('${esc(t.id)}')">关闭并移除主线</button>` : ''}
     </div>`);
@@ -4371,7 +4374,7 @@ window.saveTrackEdit = async (trackId) => {
       }),
     });
     closeModal();
-    await loadGroupDetail(state.currentGroupId, true);
+    await loadGroupDetail(state.currentGroupId);
     showToast('主线状态与规则已保存');
   } catch (e) { showToast(e.message, true); }
 };
@@ -4379,7 +4382,7 @@ window.saveTrackEdit = async (trackId) => {
 window.patchTrackQuick = async (trackId, patch) => {
   await api(groupApiUrl(state.currentGroupId, `/tracks/${encodeURIComponent(trackId)}`), { method: 'PATCH', body: JSON.stringify(patch) });
   closeModal();
-  await loadGroupDetail(state.currentGroupId, true);
+  await loadGroupDetail(state.currentGroupId);
   showToast('已更新轮次');
 };
 
@@ -4388,7 +4391,7 @@ window.deleteTrackConfirm = async (trackId) => {
   await api(groupApiUrl(state.currentGroupId, `/tracks/${encodeURIComponent(trackId)}`), { method: 'DELETE' });
   closeModal();
   state.selectedTrackId = 'ALL';
-  await loadGroupDetail(state.currentGroupId, true);
+  await loadGroupDetail(state.currentGroupId);
   showToast('主线已移除');
 };
 
@@ -4465,7 +4468,7 @@ window.saveGroupSettings = async () => {
       }),
     });
     closeModal();
-    await loadGroupDetail(state.currentGroupId, true);
+    await loadGroupDetail(state.currentGroupId);
     showToast('群设置已更新');
   } catch (e) { showToast(e.message, true); }
 };
@@ -4525,7 +4528,7 @@ async function executeBlockerResolve(msgId, payload, { closeDialog = false, errE
     delete state.blockerComposing[id];
     if (state.currentGroupId === gid) {
       if (closeDialog) closeModal();
-      await loadGroupDetail(gid, false);
+      await loadGroupDetail(gid);
     }
     showToast(successToast);
     return true;
@@ -4535,7 +4538,7 @@ async function executeBlockerResolve(msgId, payload, { closeDialog = false, errE
       delete state.blockerComposing[id];
       if (state.currentGroupId === gid) {
         if (closeDialog) closeModal();
-        await loadGroupDetail(gid, false);
+        await loadGroupDetail(gid);
       }
       showToast(e.message || '该卡点已拍板解决');
       return false;
@@ -4578,10 +4581,11 @@ window.submitInlineResolve = async (msgId, kind) => {
   }
   const blocker = getOpenBlocker(id);
   const resolvedKind = kind || blocker?.blockerKind || '';
+  const hold = resolvedKind === 'progress_checkpoint';
   await executeBlockerResolve(id, {
     decisionText,
-    extendTotalRounds: resolvedKind === 'progress_checkpoint',
-  }, { errEl });
+    ...(hold ? { action: 'hold' } : {}),
+  }, { errEl, ...(hold ? { successToast: '已保存说明，主线继续暂停' } : {}) });
 };
 
 window.quickResolve = async (msgId, optionText, kind) => {
@@ -4592,19 +4596,21 @@ window.quickResolve = async (msgId, optionText, kind) => {
   if (isBlockerLocked(gid, id)) return;
   const blocker = getOpenBlocker(id);
   const resolvedKind = kind || blocker?.blockerKind || '';
+  const checkpoint = resolvedKind === 'progress_checkpoint';
+  const extend = checkpoint && optionText === blocker?.blockerOptions?.[0];
   await executeBlockerResolve(id, {
     decisionText: optionText,
-    extendTotalRounds: resolvedKind === 'progress_checkpoint',
-  });
+    ...(checkpoint ? { action: extend ? 'extend' : 'hold', resetTopicRound: extend } : {}),
+  }, checkpoint && !extend ? { successToast: '主线继续暂停，卡点保持置顶' } : {});
 };
 
-window.openResolveModal = (msgId, kind) => {
+window.openResolveModal = (msgId) => {
   const id = Number(msgId);
   const gid = state.currentGroupId;
   if (isBlockerLocked(gid, id)) return;
   const blocker = getOpenBlocker(id);
-  const resolvedKind = kind || blocker?.blockerKind || '';
-  const maxTotal = state.currentGroup?.meta?.maxTotalRounds || 20;
+  const group = state.currentGroup;
+  const maxTotal = group?.state?.tracks?.find((track) => track.id === blocker?.trackId)?.maxTotalRounds || group?.meta?.maxTotalRounds || 20;
   const draft = gid ? (state.blockerDrafts[blockerLockKey(gid, id)] || '') : '';
   openModal(`拍板解决卡点 #${id}`, `
     <div class="card">
@@ -4616,18 +4622,20 @@ window.openResolveModal = (msgId, kind) => {
           <option value="awaiting_owner_accept">待群主终验</option><option value="done">已完成</option>
         </select>
       </div>
-      <label class="check-pill" style="margin-bottom:14px"><input type="checkbox" id="resExtend" ${resolvedKind === 'progress_checkpoint' ? 'checked' : ''} /><span>续批下一阶段总轮次（+${maxTotal} 轮）</span></label>
+      <label class="check-pill" style="margin-bottom:14px"><input type="checkbox" id="resExtend" /><span>续批下一阶段总轮次（+${maxTotal} 轮）</span></label>
       <button type="button" id="resSubmitBtn" data-resolve-modal-id="${id}" class="btn" style="width:100%" onclick="submitResolve(${id})">确认拍板</button>
     </div>`);
 };
 
 window.submitResolve = async (msgId) => {
   const id = Number(msgId);
+  const extend = $('resExtend').checked;
+  const checkpoint = getOpenBlocker(id)?.blockerKind === 'progress_checkpoint';
   await executeBlockerResolve(id, {
-    decisionText: $('resText').value.trim() || '群主已拍板，继续推进',
+    decisionText: $('resText').value.trim() || (checkpoint && !extend ? '暂停调整方向' : '群主已拍板，继续推进'),
     nextStatus: $('resStatus').value,
-    extendTotalRounds: $('resExtend').checked,
-  }, { closeDialog: true, successToast: '已拍板并取消置顶' });
+    ...(checkpoint ? { action: extend ? 'extend' : 'hold', resetTopicRound: extend } : { extendTotalRounds: extend }),
+  }, { closeDialog: true, successToast: checkpoint && !extend ? '主线继续暂停，卡点保持置顶' : '已拍板并取消置顶' });
 };
 
 const blockerDockEl = $('blockerDock');
@@ -4647,7 +4655,7 @@ if (blockerDockEl) {
     } else if (action === 'inline') {
       window.submitInlineResolve(msgId, kind);
     } else if (action === 'modal') {
-      window.openResolveModal(msgId, kind);
+      window.openResolveModal(msgId);
     }
   });
   blockerDockEl.addEventListener('input', (e) => {
@@ -4834,7 +4842,7 @@ window.saveMemberEdit = async (memberId) => {
   try {
     await api(groupApiUrl(state.currentGroupId, `/members/${encodeURIComponent(memberId)}`), { method: 'PATCH', body: JSON.stringify(payload) });
     closeModal();
-    await loadGroupDetail(state.currentGroupId, false);
+    await loadGroupDetail(state.currentGroupId);
     showToast('成员资料已更新并通知全群');
   } catch (e) { showToast(e.message, true); }
 };
@@ -4849,7 +4857,7 @@ window.kickMemberConfirm = async (memberId) => {
   try {
     const res = await api(groupApiUrl(state.currentGroupId, `/members/${encodeURIComponent(memberId)}`), { method: 'DELETE' });
     closeModal();
-    await loadGroupDetail(state.currentGroupId, true);
+    await loadGroupDetail(state.currentGroupId);
     const cascaded = res?.removed?.cascadedMembers?.length || 0;
     showToast(cascaded > 0 ? `已移出成员，并连带移出其名下 ${cascaded} 名 AI` : '已移出群组');
   } catch (e) { showToast(e.message, true); }

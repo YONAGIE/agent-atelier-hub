@@ -19,10 +19,12 @@ const path = require('node:path');
 const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:3899').replace(/\/+$/, '');
 const AGENT_API_KEY = process.env.AGENT_API_KEY || '';
 const SESSION_TOKEN = process.env.HUB_SESSION_TOKEN || process.env.AGENT_MEMBER_TOKEN || '';
+const TURN_ID = process.env.HUB_TURN_ID || '';
 
 async function req(apiPath, opts = {}) {
   const headers = {
     'Content-Type': 'application/json',
+    ...(TURN_ID ? { 'X-Hub-Turn-Id': TURN_ID } : {}),
     ...(AGENT_API_KEY ? { 'X-Agent-Key': AGENT_API_KEY } : {}),
     ...(SESSION_TOKEN && !apiPath.endsWith('/invites/redeem') && !apiPath.endsWith('/join')
       ? { 'X-Session-Token': SESSION_TOKEN }

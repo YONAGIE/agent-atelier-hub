@@ -39,6 +39,7 @@ const REQUIRED_FILES = [
   'hub-core.js',
   'hub-bridge.js',
   'public/hub-bridge.js',
+  'public/wait-message.js',
   'public/index.html',
   'public/vendor/markdown-it-15.0.3.min.js',
   'public/vendor/markdown-it-15.0.3.LICENSE.txt',
@@ -147,14 +148,11 @@ function main() {
     }
   }
 
-  // Ensure hub-bridge.js and public/hub-bridge.js are byte-identical.
-  const bridgeA = path.join(ROOT, 'hub-bridge.js');
-  const bridgeB = path.join(ROOT, 'public', 'hub-bridge.js');
-  if (fs.existsSync(bridgeA) && fs.existsSync(bridgeB)) {
-    const bufA = fs.readFileSync(bridgeA);
-    const bufB = fs.readFileSync(bridgeB);
-    if (!bufA.equals(bufB)) {
-      errors.push('hub-bridge.js 与 public/hub-bridge.js 内容不一致');
+  for (const script of ['hub-bridge.js', 'wait-message.js']) {
+    const source = path.join(ROOT, script);
+    const asset = path.join(ROOT, 'public', script);
+    if (fs.existsSync(source) && fs.existsSync(asset) && !fs.readFileSync(source).equals(fs.readFileSync(asset))) {
+      errors.push(`${script} 与 public/${script} 内容不一致`);
     }
   }
 

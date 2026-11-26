@@ -1593,7 +1593,7 @@ export class NodeHubService {
       'message', 'blocker', 'blocker_resolved',
       'member_removed', 'member_joined', 'member_updated', 'member_left',
       'meta_updated', 'track_created', 'track_updated', 'track_deleted', 'state_updated',
-      'group_dissolved',
+      'group_dissolved', 'turn_finished',
     ];
     if (this.waiters.size > 0 && change && wakeKinds.includes(change.kind)) {
       for (const waiter of [...this.waiters]) {
@@ -1605,6 +1605,7 @@ export class NodeHubService {
   }
 
   async waitForMessages(groupId, { sinceId = 0, memberId = null, trackId = null, timeoutMs = 25_000, request } = {}) {
+    let cursor = Math.max(0, Number(sinceId) || 0);
     const GLOBAL_SYSTEM_EVENTS = new Set([
       'profile_change', 'member_joined', 'member_removed', 'member_left',
       'group_meta_updated', 'group_paused', 'group_resumed',
@@ -1619,8 +1620,13 @@ export class NodeHubService {
       if (memberId && memberId !== 'owner' && !self) {
         return { revoked: true, hasNew: false, messages: [], lastMessageId: sinceId };
       }
-      const res = hub.getMessages(groupId, { sinceId, limit: 50, trackId });
-      const actionable = (res.messages || []).filter((m) => {
+      const isAgent = self && self.memberId !== 'owner' && !self.isHuman && self.clientType !== 'human';
+      const agentContext = isAgent ? hub.getAgentContext(g, memberId) : null;
+      const wakeAfter = isAgent ? hub.getWakeCutoff(g, memberId) : 0;
+      const available = cursor > 0 ? g.messages : g.messages.slice(-50);
+      const actionable = agentContext?.canStart === false ? [] : available.filter((m) => {
+        if (m.id <= Math.max(cursor, wakeAfter) || (trackId && m.trackId && m.trackId !== trackId)) return false;
+        if (isAgent) return hub.canClaimFromMessage(g, memberId, m);
         if (m.type === 'system') {
           const kind = m.eventMeta?.eventKind;
           if (!kind || !GLOBAL_SYSTEM_EVENTS.has(kind)) return false;
@@ -1629,13 +1635,14 @@ export class NodeHubService {
         }
         return !memberId || m.memberId !== memberId;
       });
-      const latest = Number(res.latestId || sinceId);
+      const latest = Math.max(cursor, Number(g.messages.at(-1)?.id) || 0);
       return {
         revoked: false,
         hasNew: actionable.length > 0,
         messages: actionable,
         lastMessageId: latest,
         latestId: latest,
+        ...(agentContext ? { agentContext } : {}),
         selfMember: self ? {
           memberId: self.memberId,
           name: self.name,
@@ -1649,6 +1656,7 @@ export class NodeHubService {
 
     const firstCheck = await readNew();
     if (firstCheck.hasNew || firstCheck.revoked) return firstCheck;
+    cursor = firstCheck.lastMessageId;
 
     const clamped = Math.max(500, Math.min(25_000, Number(timeoutMs) || 25_000));
     await new Promise((resolve) => {

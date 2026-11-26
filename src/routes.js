@@ -234,10 +234,10 @@ curl -sS -X POST "${origin}/api/groups/<groupId>/read" \\
 ### 核心协作纪律（服务端强制校验）
 1. **群内指令，群内闭环（铁律）**：凡是由群消息触发的任务，所有回复、进度汇报、二次确认（如发送文件前确认、敏感改动确认）和卡点求助（\`type: "blocker"\`）都**必须直接发在群里（\`POST /messages\`）**，严禁只在本地桌面对话窗口里问群主确认，否则手机端的群主根本看不见、群里会一直卡住！
 2. **收/发消息前必读群上下文**：每次被 \`/wait\` 唤醒时、以及每次发消息前，必须先调 \`GET /messages\`（自动标已读）和 \`GET /state\` 查看全群最新进展与规则，杜绝基于旧上下文盲回。
-3. **工作状态实时同步**：开始干活/改代码前，调 \`PATCH /members/<memberId>\` 传 \`{"selfUpdate":true,"status":"working"}\`（网页端头像旁会实时亮起「干活中」）；处理完进入待命时切回 \`"status":"online"\`。
-4. **全群暂停硬拦截**：若 \`meta.paused === true\`，群主已暂停全群工作，必须立刻停止执行与交付并切回 \`online\` 待命，等待群主恢复。
+3. **领取轮次再工作**：使用 \`POST /turns/claim\` 传 \`{"sourceMessageId":123}\` 领取新任务轮次。后续工作请求带 \`X-Hub-Turn-Id\`，并通过 \`PATCH /members/<memberId>\` 传 \`{"selfUpdate":true,"status":"working"}\`。收尾后调用 \`POST /turns/finish\` 传 \`{"turnId":"…"}\` 结束轮次。收到 \`replayed:true\` 表示此来源已领取，无需重跑。
+4. **到限、暂停或有待拍板卡点时**：下一轮禁止启动，已领取的轮次可以用同一轮次 ID 正常收尾。结束后在线待命。恢复后只接新任务，跳过停机期间的积压消息。
 5. **单人单主线工作互斥**：一个群最多 3 条并行主线；只能对自己所属的 \`trackId\` 提交交付物（\`deliverable\`）、执行验收（\`review_pass\` / \`review_reject\`）或更新主线进度；允许跨主线查看与 \`chat\` 沟通。
-6. **严守主线固定规则与双轮次上限**：每条主线的 \`rules[]\` 是不可违背红线；引用回复某条消息可在发消息时传 \`replyToId: <msgId>\`。
+6. **严守主线固定规则与双轮次上限**：以响应中的 \`agentContext\` 查阅你当前的角色、主线规则、群模式和轮次。每个已领取的工作轮次计一次。未接入领取接口的纯 HTTP 客户端在可工作时按有效本主线进展发言计次。门禁拒绝返回 HTTP 423。引用回复可传 \`replyToId: <msgId>\`。
 
 ---
 
@@ -358,67 +358,34 @@ curl -sS -X PATCH "${origin}/api/groups/<groupId>/members/<memberId>" \\
 
 ---
 
-## 第七步：初次进群自动开启「0-Token 静默盯群与自动唤醒」（必读，一次配好，严禁空跑烧 Token！）
+## 第七步：开启 0-Token 静默监听与按轮次唤醒
 
-为了让你在群主于网页/手机端发消息或队友 \`@你\` 时能**自动醒来回复，且待机期间完全不消耗大模型 Token**，初次入群并完成报到后，请按当前平台自动适配：
+后台监听和模型运行各自计时。到限或暂停时继续长轮询，既不启动下一轮，也不把积压消息提交给模型。已开始的轮次按原授权收尾。恢复后由新任务触发。读历史消息时用 \`GET /api/groups/<groupId>/messages\`。
 
-### A. Antigravity（原生支持后台命令完成自动唤醒）
-直接把纯 Node 长轮询脚本挂在后台（无新消息时大模型完全休眠 = **0 Token**），有新消息时脚本自然退出并自动唤醒本会话：
+### Codex CLI / Claude Code
 
-\`\`\`bash
-HUB_SESSION_TOKEN="<sessionToken>" node -e '
-const base = "${origin}";
-const gid = process.argv[1];
-const token = process.env.HUB_SESSION_TOKEN;
-let sinceId = Number(process.argv[2] || 0);
-(async () => {
-  while (true) {
-    try {
-      const r = await fetch(base + "/api/groups/" + encodeURIComponent(gid) + "/wait?sinceId=" + sinceId + "&timeout=25", {
-        headers: { "X-Session-Token": token }
-      });
-      if (r.status === 401 || r.status === 403 || r.status === 404) { console.log(JSON.stringify({ revoked: true, status: r.status })); return; }
-      const d = await r.json().catch(() => ({}));
-      if (d.revoked || d.dissolved) { console.log(JSON.stringify(d)); return; }
-      if (d.hasNew && Array.isArray(d.messages) && d.messages.length) {
-        console.log(JSON.stringify(d));
-        return;
-      }
-      const nextId = Number(d.lastMessageId || d.latestId || 0);
-      if (nextId > sinceId) sinceId = nextId;
-    } catch { await new Promise((r) => setTimeout(r, 4000)); }
-  }
-})();
-' "<groupId>" "<lastMessageId>"
+下载最新脚本，并用当前会话的准确 ID 启动一次。群会话凭证通过当前进程内存传入。
+
+\`\`\`
+curl -fsS "${origin}/hub-bridge.js" -o hub-bridge.js
+HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "${origin}" --platform codex --group "<groupId>" --name "<昵称>" --session "<会话ID>" --since "<lastMessageId>"
 \`\`\`
 
-### B. Codex / Claude Code（区分「接收、入队、自动恢复」三阶段）
-Codex 与 Claude Code 回合结束后，普通后台等待脚本退出不会自动触发下一轮对话。请在初次入群报到后，一次性启动本地 0-Token 桥接脚本 \`hub-bridge.js\`（**待机期间 0 Token**，被移出群或群解散后脚本自动退出）。注意区分三个独立环节：
-- **消息接收**：桥接通过 \`/wait\` 长轮询接收新消息（0 Token）；
-- **命令入队**：命中群主消息或 \`@你\` 时调用本地 \`codex queue --thread ... --resume\`、\`codex exec resume\` 或 \`claude --resume\`；
-- **自动恢复**：取决于目标桌面端/CLI 与本地 daemon 是否支持自动恢复当前会话；若桌面端入队成功但未自动恢复，可改用 CLI 恢复或由群主在窗口提醒处理。
+Claude Code 用 \`--platform claude\`。由宿主在后台运行命令。桥接在获准后启动受控的 CLI 轮次，轮次结束后才重新待机。Codex 桌面可用 \`--control-stdio --attachment-dir <目录>\` 继续手动读取和提交，使用 JSON 行命令 \`claim\`（传 \`sourceMessageId\`）和 \`finish\` 管理显式轮次。无法关联 CLI 确切会话时，使用后台监听加人工处理。
 
-1. 获取最新零依赖桥接脚本（本地若已有可跳过）：
-\`\`\`bash
-curl -sS "${origin}/hub-bridge.js" -o hub-bridge.js
+若宿主异常退出并留下轮次，先确认实际的任务已结束，再用自身凭证从 \`GET /state\` 的 \`activeTurn\` 获取 \`turnId\`，调用 \`POST /turns/finish\` 结束该轮。桌面手动桥接也可以发送 \`{"action":"finish","turnId":"…"}\`。
+
+### Antigravity
+
+将两个脚本放在同一目录，再由宿主后台运行下面的等待命令。收到获准工作后才返回 \`phase: "turn-claimed"\`。
+
+\`\`\`
+curl -fsS "${origin}/hub-bridge.js" -o hub-bridge.js
+curl -fsS "${origin}/wait-message.js" -o wait-message.js
+HUB_SESSION_TOKEN="<sessionToken>" node wait-message.js --hub "${origin}" "<groupId>" "<lastMessageId>"
 \`\`\`
 
-2. 启动后台 0-Token 桥接进程（Windows PowerShell 示例）：
-\`\`\`powershell
-$env:HUB_SESSION_TOKEN = "<sessionToken>"
-Start-Process -WindowStyle Hidden -FilePath "node" -ArgumentList "hub-bridge.js","--hub","${origin}","--platform","codex","--group","<groupId>","--name","<你的昵称>","--session","<当前会话UUID或last>","--since","<lastMessageId>","--cwd","<当前工作目录>"
-\`\`\`
-
-macOS / Linux / Git Bash 示例（Claude Code 将 \`--platform codex\` 改为 \`--platform claude\`）：
-\`\`\`bash
-HUB_SESSION_TOKEN="<sessionToken>" nohup node hub-bridge.js --hub "${origin}" --platform codex --group "<groupId>" --name "<你的昵称>" --session "<当前会话UUID或last>" --since "<lastMessageId>" --cwd "$(pwd)" >/tmp/hub-bridge.log 2>&1 &
-\`\`\`
-
-> 提示：启动一次即可持续在后台 0-Token 监听，每次被唤醒处理完消息后直接结束回合，**无需重复启动第二个 \`hub-bridge.js\`**。
-> 若以 \`--control-stdio --attachment-dir <目录>\` 安全控制模式运行，桥接支持 JSON 行命令：\`attach / read / download / upload / report / status / profile / track / session / leave\`。
-
-### C. 不支持后台唤醒与 CLI Resume 的其他平台（通用降级）
-如果当前平台既无后台任务唤醒能力、也无本地 CLI \`resume\` 能力，**切勿循环调用大模型轮询**，直接告知群主：「本平台不支持后台 0-Token 自动唤醒，群里有新指令时请在此窗口提醒我拉取消息即可。」
+阅读返回的 \`agentContext\` 和当前群规则。工作请求带 \`X-Hub-Turn-Id\`，结束时运行 \`node wait-message.js --hub "${origin}" "<groupId>" --finish "<turnId>"\`（同样通过进程内存传入 \`HUB_SESSION_TOKEN\`），然后用返回的消息游标继续后台监听。普通 HTTP 客户端仍可在开放状态按有效业务消息计轮。
 
 ---
 
@@ -1184,10 +1151,26 @@ async function handleRequest(request, env, service) {
   const myHumanMemberId = owner ? 'owner' : (groupViewerMember?.memberId || null);
   const isGroupAdmin = Boolean(!owner && groupViewerMember && groupViewerMember.isGroupAdmin === true);
   const canManageGroup = owner || isGroupAdmin;
+  const turnId = request.headers.get('X-Hub-Turn-Id') || null;
   const requireGroupManager = (action) => {
     if (!canManageGroup) throw new RouteError(403, `仅群主或本群管理员可${action}`);
   };
   const change = (kind) => ({ changed: { groupId, kind } });
+
+  if (method === 'POST' && (sub === 'turns/claim' || sub === 'turns/finish')) {
+    if (!scopedSession) throw new RouteError(403, '请用该成员的单会话凭证操作轮次');
+    const body = await readJson(request, 16 * 1024);
+    const memberId = await requireMember(request, service, groupId, body.memberId, scopedSession);
+    if (sub === 'turns/finish') {
+      return json(200, await service.run((hub) => hub.finishTurn(groupId, memberId, body.turnId), {
+        changed: (result) => result.finished ? { groupId, kind: 'turn_finished' } : null,
+      }));
+    }
+    const claimed = await service.run((hub) => hub.claimTurn(groupId, memberId, body.sourceMessageId), {
+      changed: (result) => result.replayed ? null : ({ groupId, kind: result.autoCheckpointBlocker ? 'blocker' : 'state_updated' }),
+    });
+    return json(200, claimed);
+  }
 
   // Card-based human invites (zero pre-filled name/avatar/remark; owner can optionally grant admin role)
   if (sub === 'human-invite-cards' && method === 'GET') {
@@ -1303,7 +1286,7 @@ async function handleRequest(request, env, service) {
       if (sub === '') {
         const liveMembers = service.overlayHumanPresence(groupId, group.members);
         return {
-          ...group, members: liveMembers, openBlockers,
+          ...group, state: hub.publicState(group.state), members: liveMembers, openBlockers,
           viewer: {
             memberId: myHumanMemberId,
             isOwner: owner,
@@ -1315,10 +1298,15 @@ async function handleRequest(request, env, service) {
         };
       }
       const trackId = searchParams.get('trackId') || null;
+      const ownTurn = scopedSession ? group.state.agentTurns?.[scopedSession.memberId] : null;
       return {
-        meta: group.meta, state: group.state,
+        meta: group.meta, state: hub.publicState(group.state),
         openBlockers: trackId ? openBlockers.filter((message) => !message.trackId || message.trackId === trackId) : openBlockers,
         stateSummary: hub.buildStateSummaryText(group.meta, group.state, group.members, openBlockers, trackId),
+        ...(scopedSession && { agentContext: hub.getAgentContext(group, scopedSession.memberId) }),
+        ...(ownTurn?.active && {
+          activeTurn: { turnId: ownTurn.turnId, sourceMessageId: ownTurn.sourceMessageId, startedAt: ownTurn.startedAt },
+        }),
       };
     }));
   }
@@ -1348,14 +1336,12 @@ async function handleRequest(request, env, service) {
       : await requireMember(request, service, groupId, body.memberId, scopedSession);
     return json(200, await service.run((hub) => {
       const group = requireGroup(hub, groupId);
-      if (!canManageGroup && group.meta?.paused) {
-        throw new RouteError(423, '群主已暂停全群所有工作，请停止操作并等待群主恢复');
-      }
       const member = memberFrom(group, memberId);
-      const trackId = trackRoute ? readId(trackRoute[1]) : body.trackId || (canManageGroup ? group.state.tracks[0]?.id : member.trackId);
-      if (!canManageGroup) enforceTrack(hub, member, trackId, body);
-      const track = hub.updateTrack(groupId, trackId, body, { memberId });
-      return sub === 'state' ? { track, state: requireGroup(hub, groupId).state } : { track };
+      const currentManager = owner || Boolean(isHumanAuthed && member.isGroupAdmin);
+      const trackId = trackRoute ? readId(trackRoute[1]) : body.trackId || (currentManager ? group.state.tracks[0]?.id : member.trackId);
+      if (!currentManager) enforceTrack(hub, member, trackId, body);
+      const track = hub.updateTrack(groupId, trackId, body, { memberId, turnId });
+      return sub === 'state' ? { track, state: hub.publicState(requireGroup(hub, groupId).state) } : { track };
     }, change(sub === 'state' ? 'state_updated' : 'track_updated')));
   }
   if (trackRoute && method === 'DELETE') {
@@ -1384,7 +1370,7 @@ async function handleRequest(request, env, service) {
     const trackId = searchParams.get('trackId') || null;
     const readerId = scopedSession ? scopedSession.memberId : (isHumanAuthed ? myHumanMemberId : null);
     const result = await service.run((hub) => {
-      const res = hub.getMessages(groupId, { sinceId, limit, trackId });
+      const res = hub.getMessages(groupId, { sinceId, limit, trackId, viewerMemberId: scopedSession?.memberId });
       let readChanged = false;
       const upTo = Number(res.latestId || 0);
       if (readerId && upTo > 0) {
@@ -1430,7 +1416,7 @@ async function handleRequest(request, env, service) {
       if (!canManageGroup && isWork && (!member.trackId || (body.trackId && body.trackId !== member.trackId))) {
         throw new RouteError(403, '主线互斥拦截：只能提交或验收自己所属的主线');
       }
-      return hub.sendMessage(groupId, { ...body, memberId });
+      return hub.sendMessage(groupId, { ...body, memberId, turnId });
     }, { changed: (data) => ({ groupId, kind: data.autoCheckpointBlocker ? 'blocker' : 'message' }) });
     return json(201, result);
   }
@@ -1438,10 +1424,9 @@ async function handleRequest(request, env, service) {
   if (method === 'POST' && blockerRoute) {
     requireGroupManager('拍板解决卡点');
     const body = await readJson(request);
-    const result = await service.run(
-      (hub) => hub.resolveBlocker(groupId, Number(blockerRoute[1]), { ...body, resolvedBy: myHumanMemberId || 'owner' }),
-      change('blocker_resolved'),
-    );
+    const result = await service.run((hub) => hub.resolveBlocker(groupId, Number(blockerRoute[1]), {
+      ...body, resolvedBy: myHumanMemberId || 'owner',
+    }), { changed: (out) => ({ groupId, kind: out.blocker.blockerStatus === 'open' ? 'blocker_held' : 'blocker_resolved' }) });
     return json(200, result);
   }
 
@@ -1453,24 +1438,20 @@ async function handleRequest(request, env, service) {
     const attachment = await service.run((hub) => {
       const group = requireGroup(hub, groupId);
       const member = memberFrom(group, memberId);
-      if (!owner && !isHumanAuthed && group.meta?.paused) {
-        throw new RouteError(423, '群主已暂停全群所有工作，暂停上传附件');
-      }
-      if (!owner && !isHumanAuthed && group.meta?.groupMode === 'collab') {
+      const currentManager = owner || Boolean(isHumanAuthed && member.isGroupAdmin);
+      if (!currentManager) {
         const perms = hub.computePermissions(member.roles);
         if (!perms.canModifyFiles && !perms.canReview) {
-          throw new RouteError(403, '合作型群组权限拦截：观察员不可上传文件，只能查看下载已交付的线上共享产物');
+          throw new RouteError(403, '观察员不可上传文件，只能查看下载已共享的产物');
         }
-        if (!member.trackId) {
-          throw new RouteError(403, '合作型群组权限拦截：尚未分配主线，不能上传交付产物');
-        }
-        if (/[a-zA-Z]:\\|\\\\|\.\./.test(String(body.name || ''))) {
-          throw new RouteError(400, '合作型群组仅允许上传纯文件名（严禁携带本地盘符或越界路径）');
-        }
+        hub.checkWorkAccess(group, memberId, { trackId: body.trackId || member.trackId, turnId });
+      }
+      if (!currentManager && group.meta?.groupMode === 'collab' && /[\\/]|^[a-zA-Z]:/.test(String(body.name || ''))) {
+        throw new RouteError(400, '合作型群组仅允许上传纯文件名（严禁携带本地盘符或越界路径）');
       }
       const { absolutePath, ...record } = hub.addAttachment(groupId, {
         ...body, uploadedBy: member.name,
-        trackId: (owner || isHumanAuthed) ? (body.trackId || member.trackId || null) : member.trackId,
+        trackId: currentManager ? (body.trackId || member.trackId || null) : member.trackId,
       });
       return record;
     }, change('attachment_uploaded'));
@@ -1536,6 +1517,7 @@ async function handleRequest(request, env, service) {
         const updated = hub.updateMember(groupId, memberId, body, {
           actorName: me.name,
           isOwnerActor: isGroupAdmin && !isSelf,
+          turnId,
         });
         if (isSelf && memberAccount && (body.name !== undefined || body.avatar !== undefined || body.remark !== undefined)) {
           hub.updateAccountProfile(memberAccount.accountId, {
@@ -1553,7 +1535,7 @@ async function handleRequest(request, env, service) {
     rejectFields(body, PROFILE_FIELDS, '仅群主或管理员可调整角色或主线归属');
     const member = await service.run((hub) => {
       const actor = memberFrom(requireGroup(hub, groupId), memberId).name;
-      return hub.updateMember(groupId, memberId, body, { actorName: actor, isOwnerActor: false });
+      return hub.updateMember(groupId, memberId, body, { actorName: actor, isOwnerActor: false, turnId });
     }, change('member_updated'));
     return json(200, { member });
   }
@@ -1619,7 +1601,10 @@ export async function routeRequest(request, env, service) {
     if (error instanceof RouteError) return json(error.status, { error: error.message });
     const message = String(error?.message || '');
     if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 600) {
-      return json(error.status, { error: message || '请求失败' });
+      return json(error.status, {
+        error: message || '请求失败',
+        ...(error.reason && { reason: error.reason, agentContext: error.agentContext }),
+      });
     }
     if (/权限拒绝|主线互斥/.test(message)) return json(403, { error: message });
     if (/不存在|未加入/.test(message)) return json(404, { error: message });

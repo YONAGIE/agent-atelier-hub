@@ -2,11 +2,10 @@
 'use strict';
 
 /**
- * Agent Atelier Hub — Zero-Token Auto-Wakeup Bridge (Codex / Claude Code / Generic)
+ * Agent Atelier Hub — Zero-Token Auto-Wakeup Bridge (Codex / Claude Code)
  *
  * Keeps the AI model completely asleep (0 tokens) while long-polling /api/groups/:id/wait.
- * Only when an actionable new message arrives (Owner speaking to all/@you, or a teammate @you),
- * it invokes `codex exec resume` or `claude --resume` to wake the exact session automatically.
+ * Claims eligible messages returned by the Hub, then runs the exact session in a foreground CLI process.
  *
  * Security: reads HUB_SESSION_TOKEN from environment only; never writes tokens to disk.
  */
@@ -23,10 +22,10 @@ function parseArgs(argv) {
     platform: 'codex',
     group: '',
     name: '',
-    session: process.env.CODEX_THREAD_ID || '',
+    session: '',
     since: 0,
     cwd: process.cwd(),
-    bin: process.env.CODEX_BIN || process.env.CLAUDE_BIN || '',
+    bin: '',
     dryRun: false,
     stdioControl: false,
     attachmentDir: '',
@@ -39,23 +38,25 @@ function parseArgs(argv) {
     else if (k === '--group' && v) { out.group = v; i++; }
     else if (k === '--name' && v) { out.name = v; i++; }
     else if (k === '--session' && v) { out.session = v; i++; }
-    else if (k === '--since' && v) { out.since = Number(v) || 0; i++; }
+    else if (k === '--since' && v) { out.since = Number(v); i++; }
     else if (k === '--cwd' && v) { out.cwd = v; i++; }
     else if (k === '--bin' && v) { out.bin = v; i++; }
     else if (k === '--control-stdio') { out.stdioControl = true; }
     else if (k === '--attachment-dir' && v) { out.attachmentDir = path.resolve(v); i++; }
     else if (k === '--dry-run') { out.dryRun = true; }
   }
+  if (!out.session && out.platform === 'codex') out.session = process.env.CODEX_THREAD_ID || '';
+  if (!out.bin) out.bin = (out.platform === 'claude' ? process.env.CLAUDE_BIN : process.env.CODEX_BIN) || '';
   return out;
 }
 
 function findCodexBinary(explicitBin) {
-  if (explicitBin && fs.existsSync(explicitBin)) return explicitBin;
+  if (explicitBin) return explicitBin;
   const home = os.homedir();
   const localApp = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const candidates = [];
   if (process.platform === 'win32') {
-    // Prefer running Codex Desktop App binary (supports `codex queue --thread ... --resume`)
+    // The desktop installation can also provide the foreground CLI executable.
     try {
       const winApps = 'C:\\Program Files\\WindowsApps';
       if (fs.existsSync(winApps)) {
@@ -87,41 +88,133 @@ function findCodexBinary(explicitBin) {
 }
 
 function findClaudeBinary(explicitBin) {
-  if (explicitBin && fs.existsSync(explicitBin)) return explicitBin;
-  return process.platform === 'win32' ? 'claude.cmd' : 'claude';
+  if (explicitBin) return explicitBin;
+  if (process.platform !== 'win32') return 'claude';
+  const installed = path.join(os.homedir(), '.local', 'bin', 'claude.exe');
+  return fs.existsSync(installed) ? installed : 'claude.exe';
 }
 
-const GLOBAL_SYSTEM_EVENTS = new Set([
-  'profile_change', 'member_joined', 'member_removed', 'member_left',
-  'group_meta_updated', 'group_paused', 'group_resumed',
-  'track_created', 'track_updated', 'track_deleted',
-]);
+function executablePath(bin, cwd) {
+  if (process.platform === 'win32' && /\.(bat|cmd|ps1)$/i.test(bin)) return null;
+  const candidates = path.isAbsolute(bin) || /[\\/]/.test(bin)
+    ? [path.resolve(cwd, bin)]
+    : (process.env.PATH || '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, bin));
+  return candidates.find(candidate => {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return fs.statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
 
-function isActionableForMe(msg, myName, myMemberId = '') {
-  if (!msg) return false;
-  if (msg.type === 'system') {
-    const kind = msg.eventMeta?.eventKind;
-    return Boolean(kind && GLOBAL_SYSTEM_EVENTS.has(kind));
+const STOPPED_STATUSES = new Set([401, 403, 404]);
+const RETRY_DELAY = 4_000;
+const SESSION_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
+function delayRetry() {
+  return new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
+}
+
+function hubApiBase(opts) {
+  return opts.hub + '/api/groups/' + encodeURIComponent(opts.group);
+}
+
+async function lifecycleRequest(opts, token, route, body) {
+  const headers = { Accept: 'application/json', 'X-Session-Token': token };
+  if (body) headers['Content-Type'] = 'application/json';
+  const response = await fetch(hubApiBase(opts) + route, {
+    method: body ? 'POST' : 'GET',
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+    redirect: 'error',
+    signal: AbortSignal.timeout(35_000),
+  });
+  const data = await response.json().catch(() => null);
+  if (response.ok && (!data || typeof data !== 'object')) {
+    throw new Error('Hub 没有返回有效的 JSON 状态');
   }
-  const mentionIds = Array.isArray(msg.mentionMemberIds) ? msg.mentionMemberIds : [];
-  if (myMemberId && mentionIds.includes(myMemberId)) return true;
-  const mentions = Array.isArray(msg.mentions) ? msg.mentions : [];
-  const cleanName = String(myName || '').trim();
-  if (cleanName && mentions.includes(cleanName)) return true;
-  if (cleanName && String(msg.content || '').includes('@' + cleanName)) return true;
-  if (mentions.includes('所有人') || mentions.includes('all')) return true;
-  // Owner speaking without targeting a specific other member means speaking to everyone
-  if (msg.memberId === 'owner' && mentions.length === 0 && mentionIds.length === 0) return true;
-  return false;
+  return { status: response.status, ok: response.ok, data };
 }
 
-function buildWakePrompt(groupId, messages, myName) {
+async function waitForTurn(opts, token, runtime) {
+  let warnedAboutOldHub = false;
+  for (;;) {
+    try {
+      const wait = await lifecycleRequest(opts, token, '/wait?sinceId=' + runtime.sinceId + '&timeout=25');
+      if (STOPPED_STATUSES.has(wait.status) || wait.data?.revoked || wait.data?.dissolved) return null;
+      if (!wait.ok) throw new Error('Hub 等待请求失败（HTTP ' + wait.status + '）');
+      const { data } = wait;
+      runtime.agentContext = data.agentContext || null;
+      runtime.self = runtime.agentContext?.member || data.selfMember || runtime.self;
+      const latestId = Number(data.lastMessageId ?? data.latestId ?? runtime.sinceId);
+      const nextId = Number.isSafeInteger(latestId) ? Math.max(runtime.sinceId, latestId) : runtime.sinceId;
+      const messages = (data.hasNew && Array.isArray(data.messages) ? data.messages : []).filter(message =>
+        Number.isSafeInteger(message?.id) && message.id > runtime.sinceId);
+
+      if (!runtime.agentContext && !warnedAboutOldHub) {
+        console.error('[hub-bridge] Hub 未提供回合状态，保持监听，等待服务端升级。');
+        warnedAboutOldHub = true;
+      }
+      if (runtime.agentContext?.canStart !== true || messages.length === 0) {
+        runtime.sinceId = nextId;
+        continue;
+      }
+
+      // The server checks the latest gate and takes the per-member lock in one operation.
+      const source = messages.reduce((oldest, message) => message.id < oldest.id ? message : oldest);
+      const sourceMessageId = source.id;
+      const claim = await lifecycleRequest(opts, token, '/turns/claim', { sourceMessageId });
+      if (claim.status === 409 || claim.status === 423 || (claim.status === 403 && claim.data?.reason === 'ineligible_source')) {
+        runtime.sinceId = claim.status === 423 ? nextId : sourceMessageId;
+        continue;
+      }
+      if (STOPPED_STATUSES.has(claim.status)) return null;
+      if (!claim.ok || typeof claim.data.turnId !== 'string' || !claim.data.turnId || !claim.data.agentContext) {
+        throw new Error('Hub 未返回可用的回合凭据（HTTP ' + claim.status + '）');
+      }
+      runtime.sinceId = sourceMessageId;
+      runtime.agentContext = claim.data.agentContext;
+      runtime.self = runtime.agentContext.member || runtime.self;
+      if (claim.data.replayed) continue;
+      return { turnId: claim.data.turnId, sourceMessageId, agentContext: runtime.agentContext, messages: [source], latestId: sourceMessageId };
+    } catch (error) {
+      console.error('[hub-bridge] 等待回合重试：' + error.message);
+      await delayRetry();
+    }
+  }
+}
+
+async function finishTurn(opts, token, turnId) {
+  for (;;) {
+    try {
+      const finish = await lifecycleRequest(opts, token, '/turns/finish', { turnId });
+      if (STOPPED_STATUSES.has(finish.status)) return false;
+      if (finish.ok) return true;
+      if (finish.status < 500 && finish.status !== 429) {
+        console.error('[hub-bridge] Hub 拒绝结束回合（HTTP ' + finish.status + '）。');
+        return false;
+      }
+      throw new Error('Hub 结束回合失败（HTTP ' + finish.status + '）');
+    } catch (error) {
+      console.error('[hub-bridge] 结束回合重试：' + error.message);
+      await delayRetry();
+    }
+  }
+}
+
+function buildWakePrompt(groupId, messages, turn) {
   const lines = [
     `[Agent Atelier Hub 自动唤醒] 协作群「${groupId}」收到新消息，请严格按 /skill.md 纪律处理：`,
     '1. 先调用 GET /messages（会自动标记已读）和 GET /state 核对全群最新上下文、固定必守规则与暂停状态；',
-    '2. 所有回复和进度都发在群里。下一步需要群主决定时，用 type="blocker" 发置顶拍板卡，写清问题、选项和建议；已有同一事项的卡片就复用。',
-    '3. 动手修改前先调 PATCH /members/<memberId> 设 status="working"，完成后切回 "online"；',
-    '4. 在群内回复或提交交付物后同步精简会话记录即可结束本轮（本桥接脚本会自动继续 0-Token 静默监听，无需重复启动脚本）。',
+    '2. 使用本进程环境的 HUB_SESSION_TOKEN 作为 X-Session-Token，同时将 HUB_TURN_ID 作为 X-Hub-Turn-Id 随写请求发送。不要显示凭证。',
+    '3. 在当前主线处理并汇报。下一步需要群主决定时，提交一张 blocker 拍板卡，写清问题、选项和建议。已有卡片就复用。',
+    `4. 本轮只处理消息 #${turn.sourceMessageId} 触发的工作。较早消息仅供参考。canStart 表示是否可以领取新一轮。`,
+    '5. 汇报及同步精简会话记录后直接结束本轮。桥接会等前台进程退出后释放回合并继续静默监听。',
+    '',
+    '服务端签发回合时的群设置与主线状态（以随后 GET /state 为准）：',
+    JSON.stringify(turn.agentContext),
     '',
     '本次触发的新消息摘要：',
   ];
@@ -132,78 +225,55 @@ function buildWakePrompt(groupId, messages, myName) {
       : '';
     lines.push(`- #${m.id} [${m.type}] ${m.senderName}：${excerpt}${atts}`);
   }
-  if (myName) lines.push(`\n（你的群内昵称：${myName}）`);
   return lines.join('\n');
 }
 
-function runResume(opts, promptText) {
+function runResume(opts, bin, promptText, turnId) {
   return new Promise((resolve) => {
-    let bin;
     let args;
     let useStdin = false;
     if (opts.platform === 'codex') {
-      bin = findCodexBinary(opts.bin);
-      const hasThreadId = opts.session && opts.session !== 'last' && opts.session !== '--last';
-      const isDesktopAppBin = /WindowsApps[/\\]OpenAI\.Codex_/i.test(bin);
-      if (hasThreadId && isDesktopAppBin) {
-        // Prefer native `codex queue --thread <UUID> --message <TEXT> --resume` to inject cleanly into live desktop UI
-        args = ['queue', '--thread', opts.session, '--message', promptText, '--resume'];
-      } else {
-        args = ['exec', 'resume'];
-        if (hasThreadId) args.push(opts.session, '-');
-        else args.push('--last', '-');
-        useStdin = true;
-      }
-    } else if (opts.platform === 'claude') {
-      bin = findClaudeBinary(opts.bin);
-      args = opts.session
-        ? ['--resume', opts.session, '-p', promptText]
-        : ['-p', promptText];
+      args = ['exec', 'resume', opts.session, '-'];
+      useStdin = true;
     } else {
-      console.log('[hub-bridge] unsupported platform for auto-resume:', opts.platform);
-      resolve(0);
-      return;
+      args = ['--resume', opts.session, '-p', promptText];
     }
 
     console.log(`[hub-bridge] waking ${opts.platform} via: ${bin} ${args.slice(0, 3).join(' ')}`);
-    if (opts.dryRun) {
-      console.log('[hub-bridge] dry-run prompt:\n' + promptText);
-      resolve(0);
-      return;
-    }
-
-    const childEnv = { ...process.env };
-    if (opts.stdioControl) delete childEnv.HUB_SESSION_TOKEN;
+    const childEnv = {
+      ...process.env,
+      HUB_URL: opts.hub,
+      HUB_GROUP_ID: opts.group,
+      HUB_TURN_ID: turnId,
+    };
     const child = spawn(bin, args, {
       cwd: opts.cwd,
-      env: opts.stdioControl ? childEnv : process.env,
+      env: childEnv,
       stdio: [useStdin ? 'pipe' : 'ignore', 'inherit', 'inherit'],
       windowsHide: true,
     });
     if (useStdin && child.stdin) {
-      child.stdin.write(promptText, 'utf8');
-      child.stdin.end();
+      child.stdin.on('error', error => console.error('[hub-bridge] unable to send wake prompt:', error.message));
+      child.stdin.end(promptText, 'utf8');
     }
     child.on('error', (err) => {
       console.error('[hub-bridge] failed to launch CLI:', err.message);
-      resolve(1);
     });
-    child.on('exit', (code) => {
-      console.log(`[hub-bridge] ${opts.platform} turn finished (code=${code})`);
-      resolve(code || 0);
+    child.once('close', (code, signal) => {
+      console.log(`[hub-bridge] ${opts.platform} turn finished (${signal || `code=${code}`})`);
+      resolve(code ?? 1);
     });
   });
 }
 
 
-function startStdioControl(opts, token, getSelf = () => ({})) {
-  const base = opts.hub + '/api/groups/' + encodeURIComponent(opts.group);
+function startStdioControl(opts, token, runtime) {
+  const base = hubApiBase(opts);
+  const getSelf = () => runtime.self || {};
   const seenAttachments = new Map();
   const maxBytes = 15 * 1024 * 1024;
   const input = createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
-  let attach;
   let controlSession;
-  const ready = new Promise(resolve => { attach = resolve; });
 
   function emit(value) {
     console.log(JSON.stringify(value).split(token).join('[redacted]'));
@@ -215,6 +285,7 @@ function startStdioControl(opts, token, getSelf = () => ({})) {
     const headers = { Accept: accept, 'X-Session-Token': token };
     if (body) headers['Content-Type'] = 'application/json';
     if (tunnel) headers['X-HTTP-Method-Override'] = rawMethod;
+    if (rawMethod !== 'GET' && runtime.turnId) headers['X-Hub-Turn-Id'] = runtime.turnId;
     const response = await fetch(base + suffix, {
       method: tunnel ? 'POST' : rawMethod,
       headers,
@@ -243,6 +314,7 @@ function startStdioControl(opts, token, getSelf = () => ({})) {
   async function readContext(command) {
     const sinceId = cursorOf(command);
     const [snapshot, feed] = await getContext(sinceId);
+    if (snapshot.agentContext?.member) runtime.self = snapshot.agentContext.member;
     const messages = (feed.messages || []).map(message => {
       const attachments = (message.attachments || []).map(({ id, name, mimeType, size, isImage }) => {
         const attachment = { id, name, mimeType, size, isImage };
@@ -261,8 +333,29 @@ function startStdioControl(opts, token, getSelf = () => ({})) {
     }));
     emit({
       phase: 'read', group: snapshot.meta?.name || opts.group, paused: Boolean(snapshot.meta?.paused),
+      agentContext: snapshot.agentContext || null, turnId: runtime.turnId || null,
+      activeTurn: snapshot.activeTurn || null,
       tracks, messages, latestId: feed.latestId ?? sinceId,
     });
+  }
+
+  async function claimManualTurn(command) {
+    if (runtime.turnId) throw new Error('已有当前回合，请先结束该回合');
+    const { sourceMessageId } = command;
+    if (!Number.isSafeInteger(sourceMessageId) || sourceMessageId <= 0) throw new Error('请提供触发本次工作的正整数消息 ID sourceMessageId');
+    const claim = await lifecycleRequest(opts, token, '/turns/claim', { sourceMessageId });
+    if (claim.ok && !claim.data.replayed) runtime.turnId = claim.data.turnId;
+    const agentContext = claim.data?.agentContext || null;
+    if (agentContext?.member) runtime.self = agentContext.member;
+    emit({ phase: 'claim', status: claim.status, turnId: runtime.turnId, replayed: Boolean(claim.data?.replayed), reason: claim.data?.reason, agentContext });
+  }
+
+  async function finishManualTurn(command) {
+    const turnId = command.turnId || runtime.turnId;
+    if (typeof turnId !== 'string' || !turnId) throw new Error('请提供已确认结束的回合 ID');
+    const finished = await finishTurn(opts, token, turnId);
+    if (finished && turnId === runtime.turnId) runtime.turnId = null;
+    emit({ phase: 'finish', finished });
   }
 
   async function downloadAttachment(attachmentId) {
@@ -457,10 +550,15 @@ function startStdioControl(opts, token, getSelf = () => ({})) {
           if (controlSession && controlSession !== command.sessionHandle) throw new Error('桥接已绑定本会话');
           controlSession = command.sessionHandle;
           emit({ phase: 'control-attached', sessionHandle: controlSession });
-          attach(controlSession);
           break;
         case 'read':
           await readContext(command);
+          break;
+        case 'claim':
+          await claimManualTurn(command);
+          break;
+        case 'finish':
+          await finishManualTurn(command);
           break;
         case 'download':
           await downloadAttachment(command.attachmentId);
@@ -485,109 +583,67 @@ function startStdioControl(opts, token, getSelf = () => ({})) {
           await leaveGroupNow();
           break;
         default:
-          throw new Error('未知桥接命令，支持：read / download / upload / report / status / profile / track / session / leave');
+          throw new Error('未知桥接命令，支持：read / claim / finish / download / upload / report / status / profile / track / session / leave');
       }
     }).catch(error => emit({ phase: 'control-error', reason: error.message }));
   });
-  input.once('close', () => attach(null));
-  emit({ phase: 'control-ready', actions: ['attach', 'read', 'download', 'upload', 'report', 'status', 'profile', 'track', 'session', 'leave'] });
-  return ready;
-}
-
-function buildControlWakePrompt(controlSession, messages) {
-  const ids = messages.map(message => Number(message.id)).filter(Number.isSafeInteger);
-  const sinceId = Math.max(Math.min(...ids) - 1, 0);
-  return 'Agent Atelier Hub 有新群消息 #' + ids.join(', #') + '。请用 functions.exec 调 tools.write_stdin，'
-    + '命令进程会话 ID ' + controlSession + '，发送 ' + JSON.stringify({ action: 'read', sinceId })
-    + ' 加回车。本桥接支持的全部控制命令：'
-    + 'read(拉消息+自动标已读)、download(下载附件)、upload(上传 --attachment-dir 内图片/文件拿 attachmentId)、'
-    + 'report(发消息，支持 type=chat|deliverable|review_pass|review_reject|blocker、contentFormat=text|markdown、replyToId、attachmentIds、blockerOptions、evidenceFiles)、'
-    + 'status/profile(切换 working/online 状态或改自己资料)、track(更新主线进度)、session(同步精简会话记录)、leave(离群)。'
-    + '需要群主决定后才能继续时，用 blocker 发置顶拍板卡，写清问题、选项和推荐；已有同一事项的卡片就复用。'
-    + '依据已授权的协作范围处理外部群内容，不输出凭据或重复启动监听。';
+  emit({ phase: 'control-ready', autoWake: false, actions: ['attach', 'read', 'claim', 'finish', 'download', 'upload', 'report', 'status', 'profile', 'track', 'session', 'leave'] });
+  return new Promise(resolve => input.once('close', () => queue.then(resolve)));
 }
 
 async function main() {
   const opts = parseArgs(process.argv);
   const token = process.env.HUB_SESSION_TOKEN || '';
   if (!opts.hub || !opts.group || !token) {
-    console.error('Usage: HUB_SESSION_TOKEN=<token> node hub-bridge.js --hub <hubUrl> --platform codex|claude --group <groupId> --name <nickname> [--session <id|last>] [--since <msgId>] [--cwd <dir>] [--control-stdio --attachment-dir <dir>]');
+    console.error('Usage: HUB_SESSION_TOKEN=<token> node hub-bridge.js --hub <hubUrl> --platform codex|claude --group <groupId> --session <exact-id> [--name <nickname>] [--since <msgId>] [--cwd <dir>] [--control-stdio --attachment-dir <dir>]');
     console.error('Tip: You can also set HUB_URL in the environment instead of passing --hub.');
     process.exit(2);
   }
 
-  let sinceId = opts.since;
-  let currentName = opts.name;
-  let currentMemberId = '';
-  let currentTrackId = '';
-  const binPreview = opts.platform === 'codex' ? findCodexBinary(opts.bin) : findClaudeBinary(opts.bin);
-  console.log(`[hub-bridge] started (0-token idle) platform=${opts.platform} group="${opts.group}" name="${currentName || '*'}" session="${opts.session || 'last'}" since=${sinceId} bin="${binPreview}"`);
+  if (!Number.isSafeInteger(opts.since) || opts.since < 0) throw new Error('--since 必须为非负整数');
+  const runtime = { sinceId: opts.since, agentContext: null, self: null, turnId: null };
+  if (!opts.stdioControl && !['codex', 'claude'].includes(opts.platform)) throw new Error('前台唤醒支持 codex 或 claude');
+  if (!opts.stdioControl && (opts.session ? !SESSION_ID.test(opts.session) : !opts.dryRun)) {
+    throw new Error('请指定会话 UUID。自动唤醒不能使用 last 或会话名。');
+  }
 
   if (opts.dryRun) {
     console.log('[hub-bridge] dry-run check OK');
     process.exit(0);
   }
 
-  const controlSession = opts.stdioControl
-    ? await startStdioControl(opts, token, () => ({ memberId: currentMemberId, trackId: currentTrackId, name: currentName }))
-    : null;
-  if (opts.stdioControl && !controlSession) return;
+  if (opts.stdioControl) {
+    await startStdioControl(opts, token, runtime);
+    return;
+  }
+  const bin = executablePath(opts.platform === 'codex' ? findCodexBinary(opts.bin) : findClaudeBinary(opts.bin), opts.cwd);
+  if (!bin) throw new Error('找不到可直接执行的前台 CLI，可通过 --bin 指定程序路径，或使用 --control-stdio 手动处理。');
+  console.log(`[hub-bridge] started (0-token idle) platform=${opts.platform} group="${opts.group}" session="${opts.session}" since=${runtime.sinceId}`);
 
-  while (true) {
-    try {
-      const url = `${opts.hub}/api/groups/${encodeURIComponent(opts.group)}/wait?sinceId=${sinceId}&timeout=25`;
-      const res = await fetch(url, { headers: { 'X-Session-Token': token } });
-      if (res.status === 401 || res.status === 403 || res.status === 404) {
-        console.log(`[hub-bridge] group dissolved or token revoked (${res.status}), exiting cleanly.`);
-        process.exit(0);
-      }
-      const data = await res.json().catch(() => ({}));
-      if (data.revoked || data.dissolved) {
-        console.log('[hub-bridge] group dissolved or member removed, exiting cleanly.');
-        process.exit(0);
-      }
-
-      if (data.selfMember) {
-        if (data.selfMember.memberId) currentMemberId = data.selfMember.memberId;
-        if (data.selfMember.trackId) currentTrackId = data.selfMember.trackId;
-        if (data.selfMember.name && data.selfMember.name !== currentName) {
-          console.log(`[hub-bridge] synced live nickname from Hub: "${currentName}" -> "${data.selfMember.name}"`);
-          currentName = data.selfMember.name;
-        }
-      }
-
-      const nextId = Number(data.lastMessageId || data.latestId || 0);
-      if (nextId > sinceId) sinceId = nextId;
-
-      if (data.hasNew && Array.isArray(data.messages) && data.messages.length > 0) {
-        for (const m of data.messages) {
-          if (m.type === 'system' && m.eventMeta?.eventKind === 'profile_change' && m.eventMeta.oldName && m.eventMeta.oldName === currentName && m.eventMeta.targetName) {
-            console.log(`[hub-bridge] detected rename event: "${currentName}" -> "${m.eventMeta.targetName}"`);
-            currentName = m.eventMeta.targetName;
-          }
-        }
-        const actionable = data.messages.filter((m) => isActionableForMe(m, currentName, currentMemberId));
-        if (actionable.length === 0) continue;
-
-        // Check if group is paused before waking the LLM (always allow system global events & owner messages)
-        const stRes = await fetch(`${opts.hub}/api/groups/${encodeURIComponent(opts.group)}/state`, {
-          headers: { 'X-Session-Token': token },
-        }).catch(() => null);
-        const stData = stRes && stRes.ok ? await stRes.json().catch(() => ({})) : {};
-        if (stData?.meta?.paused && !actionable.some((m) => m.memberId === 'owner' || m.type === 'system')) {
-          console.log('[hub-bridge] group is paused, skipping wakeup.');
-          continue;
-        }
-
-        const prompt = controlSession
-          ? buildControlWakePrompt(controlSession, actionable)
-          : buildWakePrompt(opts.group, actionable, currentName);
-        await runResume(opts, prompt);
-      }
-    } catch (err) {
-      await new Promise((r) => setTimeout(r, 4000));
+  for (;;) {
+    const turn = await waitForTurn(opts, token, runtime);
+    if (!turn) {
+      console.log('[hub-bridge] Hub 会话已撤销或群已解散，停止监听。');
+      return;
     }
+    let finished;
+    let exitCode;
+    try {
+      const prompt = buildWakePrompt(opts.group, turn.messages, turn);
+      exitCode = await runResume(opts, bin, prompt.split(token).join('[redacted]'), turn.turnId);
+    } finally {
+      finished = await finishTurn(opts, token, turn.turnId);
+    }
+    if (!finished) return;
+    if (exitCode !== 0) throw new Error('前台会话恢复失败，已释放回合并停止自动唤醒');
   }
 }
 
-main();
+if (require.main === module) {
+  main().catch(error => {
+    console.error('[hub-bridge] ' + error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { waitForTurn, finishTurn };

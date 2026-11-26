@@ -703,7 +703,7 @@ function createHub({
     return track;
   }
 
-  function updateTrack(groupId, trackId, patch, { memberId = 'owner' } = {}) {
+  function updateTrack(groupId, trackId, patch, { memberId = 'owner', turnId = null } = {}) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members } = g;
@@ -725,13 +725,20 @@ function createHub({
     if (patch.rules !== undefined && !isManager && !perms.canManageGroup) {
       throw new Error('权限拒绝：只有群主或管理员可以修改主线的固定必守规则');
     }
+    if (!isManager) {
+      if (!perms.canModifyFiles && !perms.canReview) throw new Error('权限拒绝：观察员不能修改主线进度');
+      checkWorkAccess(g, memberId, { trackId, turnId });
+    }
 
     const changes = [];
     if (patch.title !== undefined && String(patch.title).trim() && String(patch.title).trim() !== t.title) {
       t.title = String(patch.title).trim();
       changes.push(`主线更名为「${t.title}」`);
     }
-    if (patch.status && TASK_STATES[patch.status] && patch.status !== t.status) {
+    const blockers = trackBlockers(g, trackId);
+    const hasOpenBlocker = blockers.length > 0;
+    const previousGate = turnGateReason(g, t, blockers);
+    if (patch.status && TASK_STATES[patch.status] && patch.status !== t.status && (isManager || !hasOpenBlocker)) {
       changes.push(`阶段：${TASK_STATES[t.status]?.label || t.status} → ${TASK_STATES[patch.status].label}`);
       t.status = patch.status;
     }
@@ -751,7 +758,7 @@ function createHub({
       t.rules = patch.rules.map((s) => String(s).trim()).filter(Boolean);
       changes.push(`更新固定规则（共 ${t.rules.length} 条）`);
     }
-    if (patch.nextStep !== undefined) {
+    if (patch.nextStep !== undefined && (isManager || !hasOpenBlocker)) {
       t.nextStep = String(patch.nextStep).trim();
       changes.push('更新下一步');
     }
@@ -778,11 +785,16 @@ function createHub({
     }
     if (patch.resetTopicRound) {
       t.currentTopicRound = 0;
+      t.wakeAfterMessageId = latestMessageId(g);
       changes.push('重置本主线议题轮次');
     }
     if (patch.extendTotalRounds) {
       t.totalRoundBudget = t.currentTotalRound + t.maxTotalRounds;
+      t.wakeAfterMessageId = latestMessageId(g);
       changes.push(`续批总轮次配额至 ${t.totalRoundBudget} 轮`);
+    }
+    if (isManager && previousGate && !turnGateReason(g, t, blockers)) {
+      t.wakeAfterMessageId = latestMessageId(g);
     }
 
     const ts = nowIso();
@@ -791,12 +803,9 @@ function createHub({
       const detail = [changes.join('，'), patch.note ? String(patch.note).trim() : ''].filter(Boolean).join('｜');
       t.timeline.push({ ts, actor: actorName, action: 'update_track', detail });
       if (t.timeline.length > 100) t.timeline = t.timeline.slice(-100);
-      if (isManager && (patch.rules !== undefined || patch.maxTopicRounds !== undefined || patch.maxTotalRounds !== undefined || patch.title !== undefined)) {
+      if (isManager && (patch.rules !== undefined || patch.maxTopicRounds !== undefined || patch.maxTotalRounds !== undefined || patch.title !== undefined || patch.resetTopicRound || patch.extendTotalRounds)) {
         appendSystemMessage(groupId, `${actorName}更新了主线「${t.title}」：${detail}`, { eventKind: 'track_updated', trackId: t.id }, t.id);
       }
-    }
-    if (isManager) {
-      t.currentTopicRound = 0;
     }
     t.updatedAt = ts;
     state.tracks[idx] = t;
@@ -823,6 +832,8 @@ function createHub({
     for (const m of members) {
       if (m.trackId === trackId) {
         m.trackId = null;
+        m.wakeAfterMessageId = latestMessageId(g);
+        retireTurn(state, m);
         changedMem = true;
       }
     }
@@ -852,7 +863,13 @@ function createHub({
       if (v !== meta.maxTopicRounds) {
         meta.maxTopicRounds = v;
         notes.push(`默认单议题上限改为 ${v} 轮`);
-        if (patch.applyToAllTracks) state.tracks.forEach((t) => { t.maxTopicRounds = v; });
+      }
+      if (patch.applyToAllTracks && state.tracks.some((t) => t.maxTopicRounds !== v)) {
+        for (const t of state.tracks) {
+          if (t.currentTopicRound >= t.maxTopicRounds && t.currentTopicRound < v) t.wakeAfterMessageId = latestMessageId(g);
+          t.maxTopicRounds = v;
+        }
+        notes.push(`将单议题上限 ${v} 轮应用到所有主线`);
       }
     }
     if (patch.maxTotalRounds !== undefined) {
@@ -860,7 +877,10 @@ function createHub({
       if (v !== meta.maxTotalRounds) {
         meta.maxTotalRounds = v;
         notes.push(`默认总轮次上限改为 ${v} 轮`);
-        if (patch.applyToAllTracks) state.tracks.forEach((t) => { t.maxTotalRounds = v; });
+      }
+      if (patch.applyToAllTracks && state.tracks.some((t) => t.maxTotalRounds !== v)) {
+        state.tracks.forEach((t) => { t.maxTotalRounds = v; });
+        notes.push(`将续批轮数 ${v} 轮应用到所有主线`);
       }
     }
 
@@ -885,22 +905,21 @@ function createHub({
           const members = g.members || [];
           let changedWorking = false;
           for (const m of members) {
-            if (m.memberId !== 'owner' && m.status === 'working') {
+            if (m.memberId !== 'owner' && m.status === 'working' && !state.agentTurns?.[m.memberId]?.active) {
               m.status = 'online';
               changedWorking = true;
             }
           }
           if (changedWorking) writeJsonAtomic(membersPath(groupId), members);
-          appendSystemMessage(groupId, '群主已暂停全群所有工作（请所有成员停止执行与交付，等待群主恢复）', { eventKind: 'group_paused' });
+          appendSystemMessage(groupId, '群主已暂停启动新轮次，已经开始的轮次可以收尾', { eventKind: 'group_paused' });
         } else {
+          meta.wakeAfterMessageId = latestMessageId(g);
           appendSystemMessage(groupId, '群主已恢复全群工作，大家可以继续按主线推进。', { eventKind: 'group_resumed' });
         }
       }
     }
 
     if (notes.length > 0 || patch.paused !== undefined) {
-      state.tracks.forEach((t) => { t.currentTopicRound = 0; });
-      meta.currentTopicRound = 0;
       writeJsonAtomic(statePath(groupId), state);
     }
     meta.updatedAt = nowIso();
@@ -987,10 +1006,207 @@ function createHub({
     const modeNote = meta.groupMode === 'collab'
       ? '\n> 🔒 【合作型群组 · 产物上云共享】只允许上传本主线工作交付产物到线上 GitHub 共享库供队友查阅下载；严禁私自读取或上传电脑私人文件及其他主线资料！'
       : '\n> 🔓 【开放型群组 · 自用模式】可按群主指令读取并发送本机截图与文件。';
-    const pauseBanner = meta.paused ? '\n> ⚠️ 【全群工作已暂停】群主已暂停本群所有工作，请暂停执行与交付，等待群主恢复！' : '';
+    const pauseBanner = meta.paused ? '\n> 【全群已暂停新轮次】已经开始的轮次可以收尾，后续继续静默监听。' : '';
     const styleNote = '\n> 🗣️ 【去 AI 味铁律】闲聊限 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和 **加粗** 标题感；按人设自然说话，别演小品。';
     const header = `# 协作群：${meta.name}（共 ${state.tracks.length}/${MAX_TRACKS_PER_GROUP} 条主线，单人单主线互斥）${modeNote}${pauseBanner}${styleNote}`;
     return [header, ...tracks.map((t) => buildTrackSummaryText(meta, t, members, state.attachments, openBlockers))].join('\n\n');
+  }
+
+  function publicState(state) {
+    const { agentTurns, ...visible } = state;
+    return visible;
+  }
+
+  function latestMessageId(group) {
+    return group.messages.at(-1)?.id || 0;
+  }
+
+  function getWakeCutoff(group, memberId) {
+    const member = group.members.find((m) => m.memberId === memberId);
+    const track = group.state.tracks.find((t) => t.id === member?.trackId);
+    return Math.max(group.meta.wakeAfterMessageId || 0, track?.wakeAfterMessageId || 0, member?.wakeAfterMessageId || 0);
+  }
+
+  function retireTurn(state, member) {
+    const current = state.agentTurns?.[member.memberId];
+    if (!current?.active) return false;
+    current.active = false;
+    if (member.status === 'working') member.status = 'online';
+    return true;
+  }
+
+  function trackBlockers(group, trackId) {
+    return group.messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === trackId));
+  }
+
+  const gateReasons = {
+    group_paused: '群主已暂停全群工作，请等待恢复',
+    no_track: '该成员尚未分配主线',
+    track_held: '主线已暂停或完成，请等待负责人确认',
+    track_blocked: '主线有未处理的置顶卡点，请等待拍板',
+    topic_limit: '单议题轮次已用尽，请等待负责人显式重开议题',
+    total_limit: '主线总轮次已用尽，请等待负责人批准续轮',
+    turn_active: '该成员已有未结束的轮次',
+    turn_required: '该写入需要当前授权轮次 ID',
+    stale_source: '该消息已被处理或早于本次恢复，请等待新的群消息',
+    ineligible_source: '这条群消息没有为该成员发起新任务',
+  };
+
+  function turnGateReason(group, track, blockers) {
+    if (group.meta.paused) return 'group_paused';
+    if (!track) return 'no_track';
+    if (track.status === 'done') return 'track_held';
+    if (Number(track.currentTotalRound || 0) >= Number(track.totalRoundBudget || track.maxTotalRounds || 20)) return 'total_limit';
+    if (Number(track.currentTopicRound || 0) >= Number(track.maxTopicRounds || 3)) return 'topic_limit';
+    if (blockers.length || track.status === 'blocked') return 'track_blocked';
+    return null;
+  }
+
+  function getAgentContext(group, memberId) {
+    const member = group.members.find((m) => m.memberId === memberId);
+    if (!member) return null;
+    const track = group.state.tracks.find((t) => t.id === member.trackId);
+    const blockers = track ? trackBlockers(group, track.id) : [];
+    const reason = turnGateReason(group, track, blockers) || (group.state.agentTurns?.[memberId]?.active ? 'turn_active' : null);
+    return {
+      group: { id: group.meta.id, name: group.meta.name, description: group.meta.description || '', groupMode: group.meta.groupMode, paused: Boolean(group.meta.paused) },
+      member: {
+        memberId: member.memberId, name: member.name, trackId: track?.id || null, status: member.status,
+        roles: [...member.roles], permissions: computePermissions(member.roles), remark: member.remark || '',
+        persona: member.persona || '', replyMode: member.replyMode || 'auto',
+      },
+      track: track ? {
+        id: track.id, title: track.title, status: track.status, goal: track.goal,
+        scope: track.scope || [], nonScope: track.nonScope || [], nextStep: track.nextStep || '', rules: track.rules || [],
+        currentTopicRound: track.currentTopicRound || 0, maxTopicRounds: track.maxTopicRounds || 3,
+        currentTotalRound: track.currentTotalRound || 0, maxTotalRounds: track.maxTotalRounds || 20,
+        totalRoundBudget: track.totalRoundBudget || track.maxTotalRounds || 20,
+      } : null,
+      openBlockers: blockers.map(({ id, trackId, content, blockerKind, blockerOptions }) => ({ id, trackId, content, blockerKind, blockerOptions })),
+      canStart: !reason,
+      reason,
+    };
+  }
+
+  function turnDenied(group, memberId, reason, status = 423) {
+    return Object.assign(new Error(gateReasons[reason]), { status, reason, agentContext: getAgentContext(group, memberId) });
+  }
+
+  function checkWorkAccess(group, memberId, { trackId = null, turnId = null, coordination = false } = {}) {
+    const member = group.members.find((m) => m.memberId === memberId);
+    if (!member) throw new Error('成员不存在');
+    if (memberId === 'owner' || member.isGroupAdmin) return false;
+    const track = group.state.tracks.find((t) => t.id === member.trackId);
+    if (trackId && trackId !== track?.id && !coordination) throw new Error('主线互斥拦截：只能操作自己所属的主线');
+    const current = group.state.agentTurns?.[memberId];
+    if (turnId || (current?.active && !coordination)) {
+      if (!current?.active || turnId !== current.turnId || !track || current.trackId !== track.id) {
+        throw turnDenied(group, memberId, 'turn_required');
+      }
+      return true;
+    }
+    const reason = turnGateReason(group, track, track ? trackBlockers(group, track.id) : []);
+    if (reason && !(coordination && reason === 'no_track')) throw turnDenied(group, memberId, reason);
+    return false;
+  }
+
+  function countRound(group, track) {
+    track.currentTopicRound = Number(track.currentTopicRound || 0) + 1;
+    track.currentTotalRound = Number(track.currentTotalRound || 0) + 1;
+    group.meta.currentTotalRound = group.state.tracks.reduce((sum, t) => sum + Number(t.currentTotalRound || 0), 0);
+  }
+
+  function addRoundCheckpoint(group, track, ts) {
+    if (Number(track.currentTotalRound || 0) < Number(track.totalRoundBudget || track.maxTotalRounds || 20)) return null;
+    if (trackBlockers(group, track.id).some((m) => m.blockerKind === 'progress_checkpoint')) return null;
+    const checkpoint = {
+      id: latestMessageId(group) + 1,
+      memberId: 'system', senderName: '系统', senderRoles: ['system'], senderClient: 'hub',
+      trackId: track.id, trackTitle: track.title, type: 'blocker', blockerStatus: 'open', blockerKind: 'progress_checkpoint',
+      content: `【${track.title} · 总轮次已达 ${track.currentTotalRound}/${track.totalRoundBudget} 轮进度审查】请 @群主 检视当前进度，确认后可续批 +${track.maxTotalRounds} 轮。`,
+      mentions: ['群主'], mentionMemberIds: ['owner'],
+      blockerOptions: [`继续推进（续批 +${track.maxTotalRounds} 轮）`, '暂停调整方向'],
+      topicRound: track.currentTopicRound, maxTopicRounds: track.maxTopicRounds,
+      totalRound: track.currentTotalRound, totalRoundBudget: track.totalRoundBudget, createdAt: ts,
+    };
+    group.messages.push(checkpoint);
+    track.status = 'blocked';
+    track.nextStep = blockerNextStep(checkpoint.id);
+    track.timeline.push({ ts, actor: '系统', action: 'progress_checkpoint', detail: `总轮次达到 ${track.currentTotalRound}/${track.totalRoundBudget}，自动触发进度审查卡点 #${checkpoint.id}` });
+    if (track.timeline.length > 100) track.timeline = track.timeline.slice(-100);
+    return checkpoint;
+  }
+
+  function canClaimFromMessage(group, memberId, message) {
+    if (!message || message.memberId === memberId || message.type === 'system' || message.type === 'blocker') return false;
+    const member = group.members.find((m) => m.memberId === memberId);
+    if (!member?.trackId) return false;
+    if (message.type === 'decision' && message.replyTo?.id) {
+      const decisionTarget = group.messages.find((m) => m.id === message.replyTo.id);
+      if (decisionTarget?.blockerKind === 'progress_checkpoint') return false;
+    }
+    if (message.mentionMemberIds?.includes(memberId)) return true;
+    const permissions = computePermissions(member.roles);
+    if (!permissions.canModifyFiles && !permissions.canReview) return false;
+    const sender = group.members.find((m) => m.memberId === message.memberId);
+    const isManager = sender?.memberId === 'owner' || sender?.isGroupAdmin;
+    const addressedElsewhere = message.mentionMemberIds?.length || message.mentions?.some((name) => !['all', '所有人'].includes(name));
+    if (!isManager || addressedElsewhere || (message.trackId && message.trackId !== member.trackId)) return false;
+    if (message.type === 'chat' && message.replyTo?.id) {
+      const quoted = group.messages.find((item) => item.id === message.replyTo.id);
+      return quoted?.memberId === memberId && quoted.trackId === member.trackId;
+    }
+    return ['command', 'decision'].includes(message.type) || (sender?.memberId === 'owner' && message.type === 'chat');
+  }
+
+  function claimTurn(groupId, memberId, sourceMessageId) {
+    const group = getGroup(groupId);
+    if (!group) throw new Error('群组不存在');
+    const context = getAgentContext(group, memberId);
+    if (!context) throw new Error('成员不存在');
+    if (!Number.isSafeInteger(sourceMessageId) || sourceMessageId < 1) throw new Error('需要有效的唤醒来源消息 ID');
+    const current = group.state.agentTurns?.[memberId];
+    if (current?.sourceMessageId === sourceMessageId) return { turnId: current.turnId, replayed: true, agentContext: context };
+    const track = group.state.tracks.find((t) => t.id === context.member.trackId);
+    const cutoff = Math.max(current?.sourceMessageId || 0, getWakeCutoff(group, memberId));
+    if (sourceMessageId <= cutoff) throw turnDenied(group, memberId, 'stale_source', 409);
+    const source = group.messages.find((m) => m.id === sourceMessageId && m.memberId !== memberId);
+    if (!source) throw new Error('唤醒来源消息不存在或属于该成员自己');
+    if (!context.canStart) throw turnDenied(group, memberId, context.reason);
+    if (!canClaimFromMessage(group, memberId, source)) throw turnDenied(group, memberId, 'ineligible_source', 403);
+    const runsWork = context.member.permissions.canModifyFiles || context.member.permissions.canReview;
+
+    const ts = nowIso();
+    const turnId = `turn_${crypto.randomBytes(24).toString('hex')}`;
+    (group.state.agentTurns ||= {})[memberId] = { trackId: track.id, sourceMessageId, turnId, active: true, startedAt: ts };
+    if (runsWork) {
+      const member = group.members.find((item) => item.memberId === memberId);
+      member.status = 'working';
+      member.lastSeenAt = ts;
+      writeJsonAtomic(membersPath(groupId), group.members);
+    }
+    if (runsWork) countRound(group, track);
+    const checkpoint = runsWork ? addRoundCheckpoint(group, track, ts) : null;
+    group.state.updatedAt = track.updatedAt = group.meta.updatedAt = ts;
+    writeJsonAtomic(statePath(groupId), group.state);
+    if (checkpoint) writeJsonAtomic(messagesPath(groupId), group.messages);
+    writeJsonAtomic(metaPath(groupId), group.meta);
+    return { turnId, replayed: false, autoCheckpointBlocker: checkpoint, agentContext: getAgentContext(group, memberId) };
+  }
+
+  function finishTurn(groupId, memberId, turnId) {
+    const group = getGroup(groupId);
+    if (!group) throw new Error('群组不存在');
+    const member = group.members.find((m) => m.memberId === memberId);
+    if (!member) throw new Error('成员不存在');
+    const current = group.state.agentTurns?.[memberId];
+    if (!turnId || current?.turnId !== turnId) throw turnDenied(group, memberId, 'turn_required', 409);
+    const finished = retireTurn(group.state, member);
+    if (finished) {
+      writeJsonAtomic(statePath(groupId), group.state);
+      writeJsonAtomic(membersPath(groupId), group.members);
+    }
+    return { finished, agentContext: getAgentContext(group, memberId) };
   }
 
   function joinGroup(groupId, { name, remark = '', avatar = null, trackId = null, clientType = 'agent', role, roles, persona = '', replyMode = 'auto', sessionLabel = '', invitedBy = 'owner', isHuman = false, isGroupAdmin = false, accountId = null, initialStatus = null }) {
@@ -1015,7 +1231,7 @@ function createHub({
           alreadyMember: true,
           group: meta,
           track: assignedTrack,
-          state,
+          state: publicState(state),
           avatarPresets: AVATAR_PRESETS.map((p) => ({ id: p.id, label: p.label })),
           permissions: computePermissions(existing.roles),
           briefing: '',
@@ -1111,7 +1327,7 @@ function createHub({
       member,
       group: meta,
       track: assignedTrack,
-      state,
+      state: publicState(state),
       avatarPresets: AVATAR_PRESETS.map((p) => ({ id: p.id, label: p.label })),
       permissions: computePermissions(member.roles),
       briefing: [
@@ -1127,10 +1343,10 @@ function createHub({
     };
   }
 
-  function updateMember(groupId, memberId, patch, { actorName = '群主', isOwnerActor = true } = {}) {
+  function updateMember(groupId, memberId, patch, { actorName = '群主', isOwnerActor = true, turnId = null } = {}) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
-    const { meta, state, members } = g;
+    const { state, members } = g;
     const idx = members.findIndex((m) => m.memberId === memberId);
     if (idx === -1) throw new Error(`成员不存在: ${memberId}`);
     const m = members[idx];
@@ -1182,6 +1398,8 @@ function createHub({
         }
         const nextTrack = state.tracks.find((t) => t.id === nextTrackId);
         m.trackId = nextTrackId;
+        m.wakeAfterMessageId = latestMessageId(g);
+        retireTurn(state, m);
         changes.push(nextTrack ? `将「${m.name}」调配到主线「${nextTrack.title}」` : `将「${m.name}」从原主线释放为待分配`);
       }
     }
@@ -1201,7 +1419,8 @@ function createHub({
         changes.push(nextAdmin ? `将「${m.name}」设为本群管理员` : `取消了「${m.name}」的本群管理员身份`);
       }
     }
-    if (['online', 'offline', 'working'].includes(patch.status) && !(meta.paused && patch.status === 'working')) {
+    if (patch.status === 'working' && !isOwnerActor) checkWorkAccess(g, memberId, { turnId });
+    if (['online', 'offline', 'working'].includes(patch.status)) {
       m.status = patch.status;
     }
 
@@ -1211,12 +1430,6 @@ function createHub({
     writeJsonAtomic(membersPath(groupId), members);
 
     if (changes.length > 0) {
-      if (isOwnerActor) {
-        state.tracks.forEach((t) => { t.currentTopicRound = 0; });
-        meta.currentTopicRound = 0;
-        writeJsonAtomic(statePath(groupId), state);
-        writeJsonAtomic(metaPath(groupId), meta);
-      }
       const isSelf = actorName === oldName || actorName === m.name;
       const notice = isSelf ? `${m.name} 更新了个人资料：${changes.join('，')}。` : `${actorName}${changes.join('，')}。`;
       const activeTrack = state.tracks.find((t) => t.id === m.trackId) || state.tracks[0];
@@ -1239,6 +1452,8 @@ function createHub({
 
   function leaveGroup(groupId, memberId) {
     const m = updateMember(groupId, memberId, { status: 'offline' }, { actorName: '系统', isOwnerActor: true });
+    const group = getGroup(groupId);
+    if (retireTurn(group.state, m)) writeJsonAtomic(statePath(groupId), group.state);
     appendSystemMessage(groupId, `${m.name} 已离线（历史记录与近期会话已保留）`, { eventKind: 'member_left', trackId: m.trackId }, m.trackId);
     return m;
   }
@@ -1255,6 +1470,11 @@ function createHub({
       : [];
     const dropIds = new Set([memberId, ...cascaded.map((m) => m.memberId)]);
     writeJsonAtomic(membersPath(groupId), g.members.filter((m) => !dropIds.has(m.memberId)));
+    const turnLedger = g.state.agentTurns;
+    if (turnLedger && Array.from(dropIds).some((id) => turnLedger[id])) {
+      for (const id of dropIds) delete turnLedger[id];
+      writeJsonAtomic(statePath(groupId), g.state);
+    }
     const cascadeNote = cascaded.length > 0
       ? `（连带移出其邀请的 ${cascaded.length} 位 AI：${cascaded.map((m) => m.name).join('、')}）`
       : '';
@@ -1414,6 +1634,7 @@ function createHub({
       evidenceFiles = [],
       nextStep = null,
       replyToId = null,
+      turnId = null,
     }
   ) {
     const g = getGroup(groupId);
@@ -1435,23 +1656,20 @@ function createHub({
     const msgType = allowedTypes.includes(type) ? type : 'chat';
 
     // 解析消息所属主线 + 单人单主线互斥（禁止跨主线做活/验收，但允许跨主线沟通提问 chat！）
-    let targetTrackId = trackId || sender.trackId || state.tracks[0]?.id || null;
-    const isCrossTrack = Boolean(!isGroupMgr && sender.trackId && trackId && trackId !== sender.trackId);
+    const targetTrack = trackId
+      ? state.tracks.find((t) => t.id === trackId)
+      : state.tracks.find((t) => t.id === sender.trackId) || state.tracks[0];
+    if (!targetTrack) throw new Error(trackId ? `主线不存在: ${trackId}` : '群内没有可用主线');
+    const targetTrackId = targetTrack.id;
+    const isCrossTrack = Boolean(!isGroupMgr && sender.trackId && targetTrackId !== sender.trackId);
     const isWorkAction = ['deliverable', 'review_pass', 'review_reject'].includes(msgType);
-    if (meta.paused && !isGroupMgr && isWorkAction) {
-      throw new Error('权限拒绝：群主已暂停全群所有工作，请停止操作并等待群主恢复');
-    }
-    if (isCrossTrack && isWorkAction) {
+    if (isCrossTrack && (isWorkAction || msgType === 'blocker' || nextStep)) {
       const ownTrack = state.tracks.find((t) => t.id === sender.trackId);
       const otherTrack = state.tracks.find((t) => t.id === trackId);
       throw new Error(
         `主线互斥拦截：「${sender.name}」当前归属主线「${ownTrack?.title || sender.trackId}」，不能跨主线执行「${msgType}」操作主线「${otherTrack?.title || trackId}」（如需跨团队沟通提问请用普通发言 chat）！`
       );
     }
-    const targetTrack = state.tracks.find((t) => t.id === targetTrackId) || state.tracks[0];
-    if (!targetTrack) throw new Error('群内没有可用主线');
-    targetTrackId = targetTrack.id;
-
     if (msgType === 'command' && !isGroupMgr && !perms.canPostCommand) throw new Error('权限拒绝：只有群主或管理员可以发送指令 (command)');
     if (msgType === 'decision' && !isGroupMgr && !perms.canResolveBlocker) throw new Error('权限拒绝：只有群主或管理员可以发布最终拍板 (decision)');
     if (msgType === 'deliverable' && !perms.canSubmitWork) throw new Error('权限拒绝：你的角色不含「干活」，不能提交修改交付物 (deliverable)');
@@ -1459,12 +1677,40 @@ function createHub({
       throw new Error(`权限拒绝：你的角色不含「检查」，不能执行验收 (${msgType})`);
     }
 
+    const priorBlockers = trackBlockers(g, targetTrackId);
+    const lockedTrack = priorBlockers.length > 0 || targetTrack.status === 'blocked' || targetTrack.status === 'done';
+    const runsWork = perms.canModifyFiles || perms.canReview;
+    if (msgType === 'blocker' && !isGroupMgr && !runsWork) {
+      throw Object.assign(new Error('只读成员不能提起需要拍板的卡点'), { status: 403 });
+    }
+    const humanChat = (sender.isHuman || sender.clientType === 'human') && msgType === 'chat' && !nextStep && attIds.length === 0;
+    const coordination = !isWorkAction && !nextStep && (isCrossTrack || !sender.trackId || !runsWork) && attIds.length === 0;
+    const mayRaiseBlocker = msgType === 'blocker' && !isGroupMgr && !turnId;
+    let viaTurn = false;
+    if (mayRaiseBlocker) {
+      if (!sender.trackId || sender.trackId !== targetTrackId) throw new Error('主线互斥拦截：只能为自己所属的主线提卡点');
+      if (state.agentTurns?.[memberId]?.active) throw turnDenied(g, memberId, 'turn_required');
+      const gate = turnGateReason(g, targetTrack, priorBlockers);
+      if (gate && gate !== 'topic_limit') throw turnDenied(g, memberId, gate);
+      if (priorBlockers.length > 0) {
+        throw turnDenied(g, memberId, 'track_blocked');
+      }
+    } else if (!isGroupMgr && !humanChat) {
+      viaTurn = checkWorkAccess(g, memberId, { trackId: targetTrackId, turnId, coordination });
+    }
+    const countsLegacyRound = !isGroupMgr && !humanChat && !viaTurn && runsWork && !coordination && msgType !== 'blocker';
+    if (nextStep && !isGroupMgr && !runsWork) throw new Error('权限拒绝：观察员不能修改主线进度');
+    const attachedRecords = (state.attachments || []).filter((a) => attIds.includes(a.id));
+    if (attIds.some((id) => !attachedRecords.some((a) => a.id === id))) throw new Error('消息所引用的附件不存在');
+    if (!isGroupMgr && (!runsWork || attachedRecords.some((a) => a.trackId && a.trackId !== sender.trackId)) && attachedRecords.length) {
+      throw new Error('权限拒绝：只能发送自己所属主线的附件');
+    }
+
     const ts = nowIso();
     sender.lastSeenAt = ts;
     if (sender.status !== 'working') sender.status = 'online';
     writeJsonAtomic(membersPath(groupId), members);
 
-    const attachedRecords = (state.attachments || []).filter((a) => attIds.includes(a.id));
     const extracted = extractMentions(text, members);
     const parsedMentions = Array.isArray(mentions) && mentions.length > 0 ? mentions : extracted.mentions;
     const parsedMentionIds = [...extracted.mentionMemberIds];
@@ -1476,13 +1722,8 @@ function createHub({
     let warning = null;
     let autoCheckpointBlocker = null;
 
-    if (isGroupMgr) {
-      targetTrack.currentTopicRound = 0;
-    } else if (msgType !== 'blocker') {
-      targetTrack.currentTopicRound = (targetTrack.currentTopicRound || 0) + 1;
-      targetTrack.currentTotalRound = (targetTrack.currentTotalRound || 0) + 1;
-      meta.currentTotalRound = state.tracks.reduce((sum, t) => sum + (t.currentTotalRound || 0), 0);
-
+    if (countsLegacyRound) {
+      countRound(g, targetTrack);
       if (targetTrack.currentTopicRound >= targetTrack.maxTopicRounds) {
         warning = `主线「${targetTrack.title}」单议题已达 ${targetTrack.currentTopicRound}/${targetTrack.maxTopicRounds} 轮上限！请立刻停火，整理 A/B 选项发送 type="blocker" 叫 @群主 拍板。`;
       }
@@ -1538,6 +1779,8 @@ function createHub({
     messages.push(msg);
 
     const evFiles = Array.isArray(evidenceFiles) ? evidenceFiles.map(String).filter(Boolean) : [];
+    const prevStatus = targetTrack.status;
+    const prevNextStep = targetTrack.nextStep;
     if (msgType === 'deliverable') {
       targetTrack.status = 'reviewing';
       targetTrack.evidences.push({ id: `ev_${msg.id}`, ts, actor: sender.name, summary: text.slice(0, 200), files: evFiles, attachmentIds: attIds });
@@ -1559,45 +1802,14 @@ function createHub({
     } else if (nextStep) {
       targetTrack.nextStep = String(nextStep);
     }
+    if (lockedTrack && !isGroupMgr && msgType !== 'blocker') {
+      targetTrack.status = prevStatus;
+      targetTrack.nextStep = prevNextStep;
+    }
 
-    // 主线总轮次到达配额上限 → 自动生成进度审查卡点置顶叫群主
-    if (sender.memberId !== 'owner' && targetTrack.currentTotalRound >= targetTrack.totalRoundBudget) {
-      const hasOpenCheckpoint = messages.some(
-        (m) => m.type === 'blocker' && m.blockerStatus === 'open' && m.blockerKind === 'progress_checkpoint' && m.trackId === targetTrackId
-      );
-      if (!hasOpenCheckpoint) {
-        autoCheckpointBlocker = {
-          id: messages[messages.length - 1].id + 1,
-          memberId: 'system',
-          senderName: '系统',
-          senderRoles: ['system'],
-          senderClient: 'hub',
-          trackId: targetTrackId,
-          trackTitle: targetTrack.title,
-          type: 'blocker',
-          blockerStatus: 'open',
-          blockerKind: 'progress_checkpoint',
-          content: `【${targetTrack.title} · 总轮次已达 ${targetTrack.currentTotalRound}/${targetTrack.totalRoundBudget} 轮进度审查】请 @群主 检视当前进度（阶段：${TASK_STATES[targetTrack.status]?.label || targetTrack.status}），确认后可续批 +${targetTrack.maxTotalRounds} 轮。`,
-          mentions: ['群主'],
-          mentionMemberIds: ['owner'],
-          blockerOptions: [`继续推进（续批 +${targetTrack.maxTotalRounds} 轮）`, '暂停调整方向'],
-          topicRound: targetTrack.currentTopicRound,
-          maxTopicRounds: targetTrack.maxTopicRounds,
-          totalRound: targetTrack.currentTotalRound,
-          totalRoundBudget: targetTrack.totalRoundBudget,
-          createdAt: ts,
-        };
-        messages.push(autoCheckpointBlocker);
-        targetTrack.status = 'blocked';
-        if (msgType !== 'blocker') targetTrack.nextStep = blockerNextStep(autoCheckpointBlocker.id);
-        targetTrack.timeline.push({
-          ts,
-          actor: '系统',
-          action: 'progress_checkpoint',
-          detail: `总轮次达到 ${targetTrack.currentTotalRound}/${targetTrack.totalRoundBudget}，自动触发进度审查卡点 #${autoCheckpointBlocker.id}`,
-        });
-        warning = `主线「${targetTrack.title}」总轮次已达 ${targetTrack.currentTotalRound}/${targetTrack.totalRoundBudget} 轮！已自动置顶呼叫 @群主 审查进度。`;
-      }
+    if (countsLegacyRound) {
+      autoCheckpointBlocker = addRoundCheckpoint(g, targetTrack, ts);
+      if (autoCheckpointBlocker) warning = `主线「${targetTrack.title}」已达到总轮次上限，等待群主批准续轮。`;
     }
 
     if (targetTrack.timeline.length > 100) targetTrack.timeline = targetTrack.timeline.slice(-100);
@@ -1625,7 +1837,7 @@ function createHub({
   function resolveBlocker(
     groupId,
     messageId,
-    { decisionText = '', resolvedBy = 'owner', nextStatus = 'in_progress', extendTotalRounds = false } = {}
+    { action = 'resolve', decisionText = '', resolvedBy = 'owner', nextStatus = 'in_progress', extendTotalRounds = false, resetTopicRound = false } = {}
   ) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
@@ -1635,6 +1847,8 @@ function createHub({
     if (idx === -1) throw new Error(`消息不存在: ${messageId}`);
     const target = messages[idx];
     if (target.type !== 'blocker') throw new Error('该消息不是卡点');
+    const actorMem = g.members.find((m) => m.memberId === resolvedBy);
+    if (!(actorMem?.memberId === 'owner' || actorMem?.isGroupAdmin)) throw new Error('权限拒绝：只有群主或管理员可拍板');
     if (target.blockerStatus !== 'open') {
       const err = new Error('该卡点已拍板解决，请勿重复提交');
       err.status = 409;
@@ -1643,22 +1857,34 @@ function createHub({
 
     const trk = state.tracks.find((t) => t.id === target.trackId) || state.tracks[0];
     const ts = nowIso();
+    if (!['resolve', 'hold', 'extend'].includes(action)) throw new Error('无效的卡点拍板动作');
+    if (action === 'hold' || (target.blockerKind === 'progress_checkpoint' && action === 'resolve' && extendTotalRounds !== true)) {
+      if (String(decisionText || '').trim()) target.resolutionNote = String(decisionText).trim();
+      target.heldAt = ts;
+      target.heldBy = resolvedBy;
+      writeJsonAtomic(messagesPath(groupId), messages);
+      return { blocker: target, decisionMessage: null, meta, state: publicState(state), track: trk };
+    }
     target.blockerStatus = 'resolved';
     target.resolvedBy = resolvedBy;
     target.resolvedAt = ts;
     if (decisionText && String(decisionText).trim()) target.resolutionNote = String(decisionText).trim();
     messages[idx] = target;
 
-    const actorMem = g.members.find((m) => m.memberId === resolvedBy);
-    const actorLabel = actorMem ? actorMem.name : '群主';
+    const actorLabel = actorMem.name;
 
     if (trk) {
-      trk.currentTopicRound = 0;
-      if (extendTotalRounds || target.blockerKind === 'progress_checkpoint' || trk.currentTotalRound >= trk.totalRoundBudget) {
+      const remainingOpen = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === trk.id));
+      const topicCapReached = trk.currentTopicRound >= trk.maxTopicRounds;
+      const recovery = target.blockerKind === 'member_blocker' && !remainingOpen.length && topicCapReached;
+      if (resetTopicRound === true || recovery) trk.currentTopicRound = 0;
+      if (action === 'extend' || extendTotalRounds === true) {
         trk.totalRoundBudget = trk.currentTotalRound + trk.maxTotalRounds;
       }
-      const remainingOpen = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === trk.id));
-      if (remainingOpen.length === 0 && TASK_STATES[nextStatus]) trk.status = nextStatus;
+      if (remainingOpen.length === 0 && TASK_STATES[nextStatus]) {
+        trk.status = nextStatus;
+        trk.wakeAfterMessageId = latestMessageId(g);
+      }
       if (trk.nextStep === blockerNextStep(target.id)) {
         trk.nextStep = remainingOpen.length > 0
           ? blockerNextStep(remainingOpen[0].id)
@@ -1683,7 +1909,7 @@ function createHub({
     if (decisionText && String(decisionText).trim()) {
       const requester = g.members.find((m) => m.memberId === target.memberId);
       const res = sendMessage(groupId, {
-        memberId: actorMem ? actorMem.memberId : 'owner',
+        memberId: actorMem.memberId,
         trackId: trk?.id || null,
         type: 'decision',
         content: `【拍板解决卡点 #${target.id}】${String(decisionText).trim()}`,
@@ -1693,10 +1919,10 @@ function createHub({
       decisionMsg = res.message;
     }
 
-    return { blocker: target, decisionMessage: decisionMsg, meta, state, track: trk };
+    return { blocker: target, decisionMessage: decisionMsg, meta, state: publicState(state), track: trk };
   }
 
-  function getMessages(groupId, { sinceId = 0, limit = 100, trackId = null } = {}) {
+  function getMessages(groupId, { sinceId = 0, limit = 100, trackId = null, viewerMemberId = null } = {}) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members, messages } = g;
@@ -1705,12 +1931,13 @@ function createHub({
     const openBlockers = scoped.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
     return {
       group: meta,
-      state,
+      state: publicState(state),
       members,
       stateSummary: buildStateSummaryText(meta, state, members, openBlockers, trackId),
       messages: filtered,
       openBlockers,
       latestId: messages.length > 0 ? messages[messages.length - 1].id : 0,
+      ...(viewerMemberId && { agentContext: getAgentContext(g, viewerMemberId) }),
     };
   }
 
@@ -2017,6 +2244,13 @@ function createHub({
     updateGroupMeta,
     deleteGroup,
     buildStateSummaryText,
+    publicState,
+    getAgentContext,
+    getWakeCutoff,
+    canClaimFromMessage,
+    checkWorkAccess,
+    claimTurn,
+    finishTurn,
     joinGroup,
     updateMember,
     leaveGroup,

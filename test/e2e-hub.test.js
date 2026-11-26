@@ -67,6 +67,9 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
   const bridgeRes = await fetch(`${baseUrl}/hub-bridge.js`);
   assert.equal(bridgeRes.status, 200);
   assert.equal(await bridgeRes.text(), fs.readFileSync(path.join(__dirname, '..', 'hub-bridge.js'), 'utf8'));
+  const waitScriptRes = await fetch(`${baseUrl}/wait-message.js`);
+  assert.equal(waitScriptRes.status, 200);
+  assert.equal(await waitScriptRes.text(), fs.readFileSync(path.join(__dirname, '..', 'wait-message.js'), 'utf8'));
 
   // 2. Owner HTTP & HTTPS-forwarded cookie login, blank 0-group startup
   const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
@@ -148,8 +151,8 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
       trackTitle: '主线一 · 核心实现',
       goal: '验证完整协作链路',
       rules: ['提交必须附验证证据', '禁止跨线改文件'],
-      maxTopicRounds: 3,
-      maxTotalRounds: 5,
+      maxTopicRounds: 20,
+      maxTotalRounds: 100,
     }),
   });
   assert.equal(created.status, 201);
@@ -467,6 +470,12 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
   const waitPayload = JSON.parse(waitSubResult.stdout.trim());
   assert.equal(waitPayload.hasNew, true);
   assert.ok(waitPayload.messages.some((m) => m.id === wakeTriggerMsg.data.message.id));
+  assert.ok(waitPayload.turnId);
+  const waitFinished = await agent2Api(`/api/groups/${encodeURIComponent(gid)}/turns/finish`, {
+    method: 'POST',
+    body: JSON.stringify({ turnId: waitPayload.turnId }),
+  });
+  assert.equal(waitFinished.data.finished, true);
 
   // hub-bridge.js --dry-run check
   const bridgeDryRun = await new Promise((resolve, reject) => {
@@ -532,4 +541,149 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
 
   const groupsAfterDissolve = await ownerApi('/api/groups');
   assert.deepEqual(groupsAfterDissolve.data.groups, []);
+});
+
+test('Work turns stop new launches and keep an already authorised round usable', async (t) => {
+  const tempRoot = fs.realpathSync(os.tmpdir());
+  const dataDir = fs.mkdtempSync(path.join(tempRoot, 'aah-round-gates-'));
+  const { server } = await createHubServer({
+    dataDir, ownerPasscode: TEST_PASSCODE, env: { GITHUB_SYNC_REPO: '', GITHUB_TOKEN: '' },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    if (path.dirname(fs.realpathSync(dataDir)) === tempRoot) fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  async function call(url, { method = 'GET', body, headers = {} } = {}) {
+    const response = await fetch(base + url, {
+      method, headers: { 'Content-Type': 'application/json', ...headers },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: response.status, data: await response.json(), cookie: response.headers.get('set-cookie') };
+  }
+  const login = await call('/api/auth/login', { method: 'POST', body: { passcode: TEST_PASSCODE } });
+  const owner = (url, method, body) => call(url, { method, body, headers: { Cookie: extractCookie(login.cookie) } });
+  const created = await owner('/api/groups', 'POST', {
+    name: '轮次闸测试', maxTopicRounds: 1, maxTotalRounds: 3, rules: ['完整规则一'],
+  });
+  assert.equal(created.status, 201);
+  const group = '/api/groups/' + encodeURIComponent(created.data.meta.id);
+  const trackId = created.data.state.tracks[0].id;
+  async function join(name, role = 'worker') {
+    const { data: { invite } } = await owner(group + '/invites', 'POST', { trackId, roles: [role] });
+    const result = await call('/api/invites/redeem', {
+      method: 'POST', body: { name, code: invite.code, clientType: 'codex', remark: '原分工' },
+    });
+    assert.equal(result.status, 201);
+    return {
+      memberId: result.data.member.memberId,
+      call: (suffix, method, body, turnId) => call(group + suffix, {
+        method, body,
+        headers: { 'X-Session-Token': result.data.sessionToken, ...(turnId ? { 'X-Hub-Turn-Id': turnId } : {}) },
+      }),
+    };
+  }
+  const [first, second] = [await join('甲'), await join('乙')];
+  const observer = await join('仅查看', 'observer');
+  assert.equal((await observer.call('/messages', 'POST', { type: 'blocker', content: '只读成员提卡点' })).status, 403);
+  const command = async (content) => {
+    const res = await owner(group + '/messages', 'POST', { type: 'command', trackId, content });
+    assert.equal(res.status, 201);
+    return res.data.message.id;
+  };
+  const trigger = await command('开始当前任务');
+  const claim = (agent, sourceMessageId) => agent.call('/turns/claim', 'POST', { sourceMessageId });
+  const claims = await Promise.all([claim(first, trigger), claim(second, trigger)]);
+  assert.deepEqual(claims.map((entry) => entry.status).sort(), [200, 423]);
+  const winner = claims[0].status === 200 ? first : second;
+  const other = winner === first ? second : first;
+  const active = claims.find((entry) => entry.status === 200).data;
+  assert.deepEqual(active.agentContext.track.rules, ['完整规则一']);
+  assert.equal(active.agentContext.track.currentTopicRound, 1);
+  assert.equal(active.agentContext.track.currentTotalRound, 1);
+  assert.equal(active.agentContext.member.status, 'working');
+  assert.equal((await winner.call('/state')).data.activeTurn.turnId, active.turnId);
+  assert.equal((await other.call('/state')).data.activeTurn, undefined);
+  assert.equal((await winner.call('/messages', 'POST', { type: 'blocker', content: '当前轮次漏传 ID' })).status, 423);
+  const replay = await claim(winner, trigger);
+  assert.equal(replay.data.replayed, true);
+  assert.equal(replay.data.turnId, active.turnId);
+  assert.equal(await owner(group, 'PATCH', { paused: true }).then((entry) => entry.status), 200);
+  const duringPause = await command('暂停期间收到的任务');
+  const quiet = await other.call(`/wait?sinceId=${trigger}&timeout=1`);
+  assert.equal(quiet.data.hasNew, false);
+  assert.deepEqual(quiet.data.messages, []);
+  assert.equal(quiet.data.agentContext.canStart, false);
+  assert.ok(quiet.data.lastMessageId >= duringPause);
+  assert.ok((await other.call('/messages')).data.messages.some((message) => message.id === duringPause));
+  assert.equal((await other.call('/messages', 'POST', { content: '暂停时的下一轮' })).status, 423);
+  assert.equal((await other.call('/messages', 'POST', { type: 'blocker', content: '暂停时的新卡点' })).status, 423);
+  assert.equal((await other.call('/messages', 'POST', { content: '借用另一成员轮次' }, active.turnId)).status, 423);
+  assert.equal((await other.call('/members/' + other.memberId, 'PATCH', { selfUpdate: true, status: 'working' })).status, 423);
+  assert.equal((await other.call('/tracks/' + trackId, 'PATCH', { nextStep: '越过暂停' })).status, 423);
+  assert.equal((await other.call('/attachments', 'POST', {
+    name: 'paused.txt', mimeType: 'text/plain', base64Data: Buffer.from('test').toString('base64'),
+  })).status, 423);
+  const wrapUp = await winner.call('/messages', 'POST', { type: 'deliverable', content: '提交当轮结果' }, active.turnId);
+  assert.equal(wrapUp.status, 201);
+  assert.equal(wrapUp.data.currentTotalRound, 1);
+  assert.equal((await winner.call('/turns/finish', 'POST', { turnId: active.turnId })).data.finished, true);
+  assert.equal((await winner.call('/messages', 'POST', { content: '当轮结束后重用旧授权' }, active.turnId)).status, 423);
+
+  assert.equal((await owner(group, 'PATCH', { paused: false })).status, 200);
+  const stillCapped = await other.call('/state');
+  assert.equal(stillCapped.data.agentContext.reason, 'topic_limit');
+  assert.equal(stillCapped.data.state.agentTurns, undefined);
+  const newRule = '更新后的完整规则 ' + '保留正文'.repeat(140);
+  assert.equal((await owner(group + '/tracks/' + trackId, 'PATCH', { rules: [newRule] })).status, 200);
+  assert.equal((await other.call('/state')).data.agentContext.track.currentTopicRound, 1);
+  const help = await winner.call('/messages', 'POST', { type: 'blocker', content: '议题到限，请拍板' });
+  assert.equal(help.status, 201);
+  assert.equal((await other.call('/messages', 'POST', { type: 'blocker', content: '重复求助' })).status, 423);
+  const resume = await owner(group + '/blockers/' + help.data.message.id + '/resolve', 'POST', { decisionText: '新议题可以继续' });
+  assert.equal(resume.status, 200);
+  assert.equal(resume.data.track.currentTopicRound, 0);
+  assert.equal((await winner.call('/wait?sinceId=' + help.data.message.id + '&timeout=1')).data.hasNew, true);
+  assert.equal((await owner(group + '/tracks/' + trackId, 'PATCH', { resetTopicRound: true })).status, 200);
+  assert.equal((await other.call(`/wait?sinceId=${trigger}&timeout=1`)).data.hasNew, false);
+  assert.equal((await claim(other, duringPause)).status, 409);
+  const quote = await owner(group + '/messages', 'POST', {
+    type: 'chat', trackId, content: '引用回复', replyToId: wrapUp.data.message.id,
+  });
+  assert.equal(quote.status, 201);
+  assert.ok((await winner.call('/wait?sinceId=' + duringPause + '&timeout=1')).data.messages.some((message) => message.id === quote.data.message.id));
+  assert.equal((await claim(other, quote.data.message.id)).status, 403);
+  const next = await command('新议题开始');
+  const fresh = await claim(other, next);
+  assert.equal(fresh.status, 200);
+  assert.deepEqual(fresh.data.agentContext.track.rules, [newRule]);
+  assert.equal(fresh.data.agentContext.track.currentTotalRound, 2);
+  assert.equal((await other.call('/turns/finish', 'POST', { turnId: fresh.data.turnId })).data.finished, true);
+  assert.equal((await owner(group + '/tracks/' + trackId, 'PATCH', { resetTopicRound: true })).status, 200);
+  const last = await first.call('/messages', 'POST', { type: 'chat', content: '直接 HTTP 按有效发言计轮' });
+  assert.equal(last.status, 201);
+  assert.equal(last.data.currentTotalRound, 3);
+  const card = last.data.autoCheckpointBlocker;
+  assert.ok(card.id);
+  assert.equal((await first.call('/messages', 'POST', { type: 'blocker', content: '总配额已满时重复提卡' })).status, 423);
+  const hold = await owner(group + '/blockers/' + card.id + '/resolve', 'POST', { decisionText: '暂停调整' });
+  assert.equal(hold.data.blocker.blockerStatus, 'open');
+  assert.equal(hold.data.track.totalRoundBudget, 3);
+  assert.equal((await first.call('/messages', 'POST', { content: '超总额度' })).status, 423);
+  const extend = await owner(group + '/blockers/' + card.id + '/resolve', 'POST', { action: 'extend', resetTopicRound: true });
+  assert.equal(extend.data.track.totalRoundBudget, 6);
+  assert.equal(extend.data.blocker.blockerStatus, 'resolved');
+
+  // Model a persisted history whose usage already exceeds the current configured cap.
+  assert.equal((await owner(group + '/tracks/' + trackId, 'PATCH', { maxTopicRounds: 20, totalRoundBudget: 100 })).status, 200);
+  for (let round = 1; round <= 9; round += 1) {
+    assert.equal((await first.call('/messages', 'POST', { content: '历史轮次 ' + round })).status, 201);
+  }
+  assert.equal((await owner(group + '/tracks/' + trackId, 'PATCH', { maxTopicRounds: 5 })).status, 200);
+  const overCap = await first.call('/state');
+  assert.equal(overCap.data.agentContext.track.currentTopicRound, 9);
+  assert.equal(overCap.data.agentContext.track.maxTopicRounds, 5);
+  assert.equal(overCap.data.agentContext.reason, 'topic_limit');
+  assert.equal((await first.call('/messages', 'POST', { content: '历史数据已到限' })).status, 423);
 });

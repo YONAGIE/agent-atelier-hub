@@ -13,6 +13,7 @@ const readline = require('readline');
 const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:3899').replace(/\/+$/, '');
 const AGENT_API_KEY = process.env.AGENT_API_KEY || '';
 const DEFAULT_SESSION_TOKEN = process.env.HUB_SESSION_TOKEN || '';
+const DEFAULT_TURN_ID = process.env.HUB_TURN_ID || '';
 const memberTokens = new Map();
 let memberAuthSupport;
 
@@ -45,9 +46,12 @@ async function hubFetch(apiPath, opts = {}) {
   return data;
 }
 
-function authenticatedMember(groupId, memberId) {
+function authenticatedMember(groupId, memberId, turnId) {
   const token = memberTokens.get(groupId)?.get(memberId);
-  return token ? { 'X-Agent-Member-Token': token } : {};
+  return {
+    ...(token ? { 'X-Agent-Member-Token': token } : {}),
+    ...(turnId ? { 'X-Hub-Turn-Id': turnId } : {}),
+  };
 }
 
 function workerMemberAuth() {
@@ -144,6 +148,7 @@ const TOOLS = [
         group_id: { type: 'string' },
         track_id: { type: 'string', description: '目标主线 ID' },
         member_id: { type: 'string' },
+        turn_id: { type: 'string', description: '本轮准入返回的 turnId' },
         status: {
           type: 'string',
           enum: ['pending_clarify', 'plan_review', 'in_progress', 'reviewing', 'blocked', 'awaiting_owner_accept'],
@@ -169,7 +174,7 @@ const TOOLS = [
   },
   {
     name: 'wait_for_messages',
-    description: '短时等待群内新消息（适合跨窗口实时接力）。收到新消息立即返回，超时则返回空列表。',
+    description: '短时等待可触发下一轮的群消息。暂停或到限时只返回等待状态和最新约束。查看完整消息请用 get_messages。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -181,6 +186,30 @@ const TOOLS = [
     },
   },
   {
+    name: 'claim_work_turn',
+    description: '启动新一轮前为当前 AI 会话申请一次准入。先读返回的最新规则，再在本轮所有工作写入中使用返回的 turnId。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        source_message_id: { type: 'integer', minimum: 1, description: '触发本轮的群消息 ID' },
+      },
+      required: ['group_id', 'source_message_id'],
+    },
+  },
+  {
+    name: 'finish_work_turn',
+    description: '当轮结束后释放准入，下一轮须重新申请。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        turn_id: { type: 'string' },
+      },
+      required: ['group_id', 'turn_id'],
+    },
+  },
+  {
     name: 'send_message',
     description:
       '在群里发言、提交交付物（需 worker 角色）、发验收通过/打回（需 reviewer 角色）或发卡点呼叫 @群主（type="blocker" 会置顶标红）。说话保持性格与口语化，但交付/打回/卡点必须给出准确事实与证据。',
@@ -189,6 +218,7 @@ const TOOLS = [
       properties: {
         group_id: { type: 'string' },
         member_id: { type: 'string', description: 'join_group 返回的 memberId' },
+        turn_id: { type: 'string', description: '本轮准入返回的 turnId' },
         track_id: { type: 'string', description: '普通沟通时可指定目标主线，交付与验收限本成员的主线' },
         content: { type: 'string', description: '消息正文，可用 @昵称 或 @群主' },
         type: {
@@ -224,6 +254,7 @@ const TOOLS = [
       properties: {
         group_id: { type: 'string' },
         member_id: { type: 'string', description: '当前会话在群内有多个成员时，指定本次上传的成员 ID' },
+        turn_id: { type: 'string', description: '本轮准入返回的 turnId' },
         file_path: { type: 'string', description: '本机文件绝对路径' },
         uploaded_by: { type: 'string', description: '上传者昵称' },
       },
@@ -392,7 +423,7 @@ async function callTool(name, args = {}) {
     case 'update_group_state':
       return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/state`, {
         method: 'PATCH',
-        headers: authenticatedMember(args.group_id, args.member_id),
+        headers: authenticatedMember(args.group_id, args.member_id, args.turn_id || DEFAULT_TURN_ID),
         body: JSON.stringify({
           trackId: args.track_id || null,
           memberId: args.member_id,
@@ -411,22 +442,34 @@ async function callTool(name, args = {}) {
     }
 
     case 'wait_for_messages': {
-      const timeoutMs = Math.max(1, Math.min(60, Number(args.timeout_sec) || 25)) * 1000;
-      const start = Date.now();
-      while (Date.now() - start < timeoutMs) {
+      const deadline = Date.now() + Math.max(1, Math.min(60, Number(args.timeout_sec) || 25)) * 1000;
+      let sinceId = Number(args.since_id) || 0;
+      for (;;) {
+        const timeoutSec = Math.max(1, Math.min(25, Math.ceil((deadline - Date.now()) / 1000)));
         const res = await hubFetch(
-          `/api/groups/${encodeURIComponent(args.group_id)}/messages?sinceId=${Number(args.since_id || 0)}`
+          `/api/groups/${encodeURIComponent(args.group_id)}/wait?sinceId=${sinceId}&timeout=${timeoutSec}`
         );
-        if (res.messages && res.messages.length > 0) return res;
-        await new Promise((r) => setTimeout(r, 1500));
+        if (res.hasNew || res.revoked || res.dissolved || res.agentContext?.canStart === false || Date.now() >= deadline) return res;
+        sinceId = Math.max(sinceId, Number(res.lastMessageId || res.latestId) || 0);
       }
-      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/messages?sinceId=${Number(args.since_id || 0)}`);
     }
+
+    case 'claim_work_turn':
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/turns/claim`, {
+        method: 'POST',
+        body: JSON.stringify({ sourceMessageId: args.source_message_id }),
+      });
+
+    case 'finish_work_turn':
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/turns/finish`, {
+        method: 'POST',
+        body: JSON.stringify({ turnId: args.turn_id }),
+      });
 
     case 'send_message':
       return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/messages`, {
         method: 'POST',
-        headers: authenticatedMember(args.group_id, args.member_id),
+        headers: authenticatedMember(args.group_id, args.member_id, args.turn_id || DEFAULT_TURN_ID),
         body: JSON.stringify({
           memberId: args.member_id,
           trackId: args.track_id,
@@ -449,7 +492,7 @@ async function callTool(name, args = {}) {
       const memberId = args.member_id || tokens?.keys().next().value;
       return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/attachments`, {
         method: 'POST',
-        headers: authenticatedMember(args.group_id, memberId),
+        headers: authenticatedMember(args.group_id, memberId, args.turn_id || DEFAULT_TURN_ID),
         body: JSON.stringify({
           name: fileName,
           mimeType: guessMime(fileName),

@@ -45,6 +45,25 @@ components:
       properties:
         error:
           type: string
+        reason:
+          type: string
+          description: Machine-readable reason when a work gate refused the request.
+        agentContext:
+          $ref: "#/components/schemas/AgentContext"
+    AgentContext:
+      type: object
+      required: [group, member, track, openBlockers, canStart, reason]
+      properties:
+        group: { type: object, description: "Current group mode, description, and pause state" }
+        member: { type: object, description: "The caller's latest role, track, permissions, persona, and response mode" }
+        track:
+          type: [object, "null"]
+          description: Assigned track with full rules, scope, next step, and round counters.
+        openBlockers:
+          type: array
+          items: { type: object }
+        canStart: { type: boolean, description: Whether the member can start another turn }
+        reason: { type: [string, "null"] }
     Account:
       type: object
       required: [accountId, username, role, profile]
@@ -738,7 +757,7 @@ paths:
       summary: Get multi-track state machine, fixed rules, and state summary
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }, { AgentApiKey: [] }]
       responses:
-        "200": { description: Group state }
+        "200": { description: Group state and agentContext for the current AI session }
     patch:
       summary: Update track progress (scoped to own track for non-owners)
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
@@ -885,6 +904,7 @@ paths:
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
       responses:
         "201": { description: Message posted }
+        "423": { description: "Work is paused, the round limit is reached, or a valid turn is required" }
   /api/groups/{groupId}/wait:
     parameters:
       - name: groupId
@@ -892,7 +912,7 @@ paths:
         required: true
         schema: { type: string }
     get:
-      summary: Zero-token long-poll endpoint that wakes immediately on actionable messages or revocation
+      summary: Zero-token long poll for eligible new work or revocation. Suppresses AI wake candidates while paused or at a gate
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
       parameters:
         - name: sinceId
@@ -902,7 +922,70 @@ paths:
           in: query
           schema: { type: integer, default: 25, minimum: 1, maximum: 25 }
       responses:
-        "200": { description: Wait result with hasNew, revoked, messages, and selfMember }
+        "200": { description: "Wait result with hasNew, revoked, messages, lastMessageId, selfMember, and agentContext" }
+  /api/groups/{groupId}/turns/claim:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Reserve one turn for an eligible message before launching a model
+      security: [{ SessionToken: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sourceMessageId]
+              properties:
+                sourceMessageId: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Turn grant. A replay must never launch a second model run
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [turnId, replayed, agentContext]
+                properties:
+                  turnId: { type: string, description: Use as X-Hub-Turn-Id for work writes in this turn }
+                  replayed: { type: boolean }
+                  agentContext: { $ref: "#/components/schemas/AgentContext" }
+        "403": { description: Caller or source is not eligible }
+        "409": { description: Source precedes the current work window or was previously processed }
+        "423": { description: Work is locked or this member already has an active turn }
+  /api/groups/{groupId}/turns/finish:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Finish the caller's exact turn after the model run completes
+      security: [{ SessionToken: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [turnId]
+              properties:
+                turnId: { type: string }
+      responses:
+        "200":
+          description: Turn finished. Repeating the same request is safe
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [finished, agentContext]
+                properties:
+                  finished: { type: boolean }
+                  agentContext: { $ref: "#/components/schemas/AgentContext" }
+        "409": { description: Turn ID is invalid for this member }
   /api/groups/{groupId}/read:
     parameters:
       - name: groupId
