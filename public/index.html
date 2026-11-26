@@ -601,6 +601,27 @@
     outline-offset: 2px;
   }
   .message-actions button:focus-visible { outline-offset: -2px; }
+  .bubble[data-msg-id].is-touch-pressing,
+  .bubble[data-msg-id].is-touch-pressing *,
+  .att-box[data-msg-id].is-touch-pressing,
+  .att-box[data-msg-id].is-touch-pressing * {
+    -webkit-touch-callout: none !important;
+    -webkit-user-select: none !important;
+    user-select: none !important;
+  }
+  .bubble[data-msg-id].is-touch-pressing { filter: brightness(0.96); }
+  @media (pointer: coarse), (hover: none), (any-pointer: coarse) and (max-width: 960px) {
+    .bubble[data-msg-id],
+    .bubble[data-msg-id] *,
+    .att-box[data-msg-id],
+    .att-box[data-msg-id] * {
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    .bubble[data-msg-id] a,
+    .att-box[data-msg-id] a { -webkit-touch-callout: default; }
+  }
   .bubble-markdown {
     --md-line: color-mix(in srgb, currentColor 14%, transparent);
     --md-tint: color-mix(in srgb, currentColor 5%, transparent);
@@ -1347,10 +1368,13 @@ const state = {
   lastHeaderSig: '',
   lastBlockerSig: '',
   lastMsgSig: '',
+  lastReadSig: '',
   lastInspectorSig: '',
   lastRenderedMsgId: 0,
   lastOwnerReadSentId: 0,
   detailReqSeq: 0,
+  groupSelectionSeq: 0,
+  sendingGroups: new Set(),
   imeComposing: false,
   blockerDrafts: {},
   blockerComposing: {},
@@ -1619,32 +1643,86 @@ $('toggleInspectorBtn').onclick = () => {
   $('toggleInspectorBtn').setAttribute('aria-expanded', String(state.inspectorOpen));
 };
 
-let pollBusy = false;
-let pollTick = 0;
+const REALTIME_POLL_MS = 3500;
+const REALTIME_SAFETY_MS = 15000;
+const REALTIME_BATCH_MS = 120;
 let sseReconnectTimer = null;
+let realtimeCatchup = false;
+let realtimeRefreshTimer = null;
+let realtimeDetailPending = null;
+let realtimeGroupsPending = false;
+let realtimeDetailBusy = false;
+let realtimeGroupsBusy = false;
+let realtimeLastDetail = { groupId: null, at: 0 };
+let realtimeLastGroupsAt = 0;
 
-async function silentRefreshNow() {
-  if (!state.authed || document.hidden || pollBusy) return;
-  pollBusy = true;
-  try {
-    pollTick++;
-    if (state.currentGroupId) {
-      await loadGroupDetail(state.currentGroupId, true);
-      if (pollTick % 3 === 0) await loadGroups();
-    } else {
-      await loadGroups();
+function queueRealtimeRefresh(groupId = null, groups = false) {
+  if (!state.authed || document.hidden) return;
+  if (groupId) realtimeDetailPending = groupId;
+  if (groups) realtimeGroupsPending = true;
+  const ready = (realtimeDetailPending && !realtimeDetailBusy)
+    || (realtimeGroupsPending && !realtimeGroupsBusy);
+  if (ready && realtimeRefreshTimer === null) {
+    realtimeRefreshTimer = setTimeout(flushRealtimeRefresh, REALTIME_BATCH_MS);
+  }
+}
+
+function flushRealtimeRefresh() {
+  realtimeRefreshTimer = null;
+  if (!state.authed || document.hidden) {
+    realtimeDetailPending = null;
+    realtimeGroupsPending = false;
+    return;
+  }
+  if (realtimeDetailPending && !realtimeDetailBusy) {
+    const groupId = realtimeDetailPending;
+    realtimeDetailPending = null;
+    if (groupId === state.currentGroupId) {
+      realtimeDetailBusy = true;
+      realtimeLastDetail = { groupId, at: Date.now() };
+      loadGroupDetail(groupId, true).catch(() => {}).finally(() => {
+        realtimeDetailBusy = false;
+        queueRealtimeRefresh();
+      });
     }
-  } catch { /* ignore transient network blips */ }
-  finally { pollBusy = false; }
+  }
+  if (realtimeGroupsPending && !realtimeGroupsBusy) {
+    realtimeGroupsPending = false;
+    realtimeGroupsBusy = true;
+    realtimeLastGroupsAt = Date.now();
+    loadGroups().catch(() => {}).finally(() => {
+      realtimeGroupsBusy = false;
+      queueRealtimeRefresh();
+    });
+  }
+}
+
+function silentRefreshNow(force = false) {
+  if (!state.authed || document.hidden) return;
+  const groupId = state.currentGroupId;
+  const isRemote = groupId && parseGroupKey(groupId).isRemote;
+  const hasLocalStream = !isRemote && state.sse?.readyState === EventSource.OPEN;
+  const interval = hasLocalStream ? REALTIME_SAFETY_MS : REALTIME_POLL_MS;
+  const detailInterval = force ? REALTIME_BATCH_MS : interval;
+  const groupsInterval = force ? REALTIME_BATCH_MS : groupId ? interval * (hasLocalStream ? 2 : 3) : interval;
+  const now = Date.now();
+  const detailDue = groupId && (realtimeLastDetail.groupId !== groupId
+    || now - realtimeLastDetail.at >= detailInterval);
+  const groupsDue = now - realtimeLastGroupsAt >= groupsInterval;
+  queueRealtimeRefresh(detailDue ? groupId : null, groupsDue);
 }
 
 function startRealtimeSafetyPoll() {
   if (state.pollTimer) return;
-  state.pollTimer = setInterval(silentRefreshNow, 3500);
+  const now = Date.now();
+  realtimeLastGroupsAt = now;
+  realtimeLastDetail = { groupId: state.currentGroupId, at: now };
+  state.pollTimer = setInterval(silentRefreshNow, REALTIME_POLL_MS);
 }
 
 function reconnectRealtime() {
   clearTimeout(sseReconnectTimer);
+  realtimeCatchup = true;
   if (state.sse) {
     try { state.sse.close(); } catch { /* ignore */ }
     state.sse = null;
@@ -1657,16 +1735,26 @@ function connectRealtime() {
   if (state.sse) return;
   try {
     const es = new EventSource('/api/events');
+    es.addEventListener('open', () => {
+      if (state.sse !== es || !realtimeCatchup) return;
+      realtimeCatchup = false;
+      silentRefreshNow(true);
+    });
     es.addEventListener('hub_update', (ev) => {
-      if (document.hidden) return;
-      const info = JSON.parse(ev.data || '{}');
-      loadGroups().catch(() => {});
-      if (state.currentGroupId && (!info.groupId || info.groupId === '*' || info.groupId === state.currentGroupId)) {
-        loadGroupDetail(state.currentGroupId, true).catch(() => {});
-      }
+      if (state.sse !== es || document.hidden) return;
+      let info;
+      try { info = JSON.parse(ev.data || '{}'); } catch { return; }
+      const groupId = state.currentGroupId;
+      const needsDetail = groupId && !parseGroupKey(groupId).isRemote
+        && (!info?.groupId || info.groupId === '*' || info.groupId === groupId);
+      // Receipts are only shown in the active chat. The safety poll still refreshes sidebar unread counts.
+      queueRealtimeRefresh(needsDetail ? groupId : null, info?.kind !== 'read_updated');
     });
     es.onerror = () => {
-      es.close(); state.sse = null;
+      if (state.sse !== es) return;
+      es.close();
+      state.sse = null;
+      realtimeCatchup = true;
       clearTimeout(sseReconnectTimer);
       sseReconnectTimer = setTimeout(() => {
         if (state.authed && !document.hidden) connectRealtime();
@@ -1685,7 +1773,7 @@ document.addEventListener('visibilitychange', () => {
     clearTimeout(sseReconnectTimer);
   } else {
     connectRealtime();
-    silentRefreshNow();
+    silentRefreshNow(true);
   }
 });
 window.addEventListener('pagehide', () => {
@@ -1694,7 +1782,7 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('focus', () => {
   if (state.authed && !document.hidden) {
     connectRealtime();
-    silentRefreshNow();
+    silentRefreshNow(true);
   }
 });
 
@@ -2246,8 +2334,19 @@ function renderGroupList() {
 
 window.selectGroup = async (groupId, openMobileChat = true) => {
   const switched = state.currentGroupId !== groupId;
-  if (switched) state.teamInvitesExpanded = false;
+  if (!switched && state.currentGroup) {
+    if (openMobileChat) $('studioShell').classList.add('mobile-in-chat');
+    return;
+  }
+  const selection = ++state.groupSelectionSeq;
   state.currentGroupId = groupId;
+  state.currentGroup = null;
+  state.isOwner = state.localIsOwner;
+  state.isGroupAdmin = false;
+  state.canManageGroup = false;
+  state.teamInvitesExpanded = false;
+  state.invites = [];
+  state.humanInviteCards = [];
   state.selectedTrackId = 'ALL';
   state.inspectedMemberId = null;
   state.inspectedSession = null;
@@ -2255,14 +2354,19 @@ window.selectGroup = async (groupId, openMobileChat = true) => {
   state.replyToMsg = null;
   renderReplyBar();
   renderPendingAtts();
-  if (switched) {
-    composerMentions.close();
-    state.groupLoading = true;
-    $('msgInput').value = '';
-    autoResizeInput();
-    $('sendBtn').disabled = true;
-    $('msgList').innerHTML = '<div class="sys-pill">正在加载群聊...</div>';
-  }
+  composerMentions.close();
+  state.groupLoading = true;
+  $('msgInput').value = '';
+  autoResizeInput();
+  updateSendButton();
+  $('chatTitle').textContent = state.groups.find((g) => g.id === groupId)?.name || '正在加载群聊';
+  $('chatSub').textContent = '';
+  $('pauseBanner').classList.add('hidden');
+  $('blockerDock').classList.add('hidden');
+  $('blockerDock').innerHTML = '';
+  $('inspectorBody').innerHTML = '';
+  $('newMsgPill').classList.add('hidden');
+  $('msgList').innerHTML = '<div class="sys-pill">正在加载群聊...</div>';
   state.lastHeaderSig = '';
   state.lastBlockerSig = '';
   state.lastMsgSig = '';
@@ -2273,8 +2377,14 @@ window.selectGroup = async (groupId, openMobileChat = true) => {
   renderGroupList();
   if (openMobileChat) $('studioShell').classList.add('mobile-in-chat');
   updateGroupMoreVisibility();
-  await loadGroupDetail(groupId, false);
-  scrollToBottomForce();
+  try {
+    await loadGroupDetail(groupId, false);
+  } catch (e) {
+    if (state.groupSelectionSeq !== selection || state.currentGroupId !== groupId || state.currentGroup) return;
+    state.groupLoading = false;
+    $('msgList').innerHTML = '<div class="sys-pill">加载失败，请重新选择群聊</div>';
+    showToast(e.message, true);
+  }
 };
 
 $('mobileBackBtn').onclick = () => {
@@ -2608,21 +2718,39 @@ async function fetchHumanInviteCards(groupId) {
   }
 }
 
+window.toggleTeamInvites = async (panel) => {
+  if (!panel.isConnected || !state.currentGroup) return;
+  const wasOpen = state.teamInvitesExpanded;
+  state.teamInvitesExpanded = panel.open;
+  if (!panel.open || wasOpen) return;
+  const groupId = state.currentGroupId;
+  const selection = state.groupSelectionSeq;
+  const [invites, cards] = await Promise.all([
+    fetchInvites(groupId),
+    isGroupManager() ? fetchHumanInviteCards(groupId) : [],
+  ]);
+  if (state.currentGroupId !== groupId || state.groupSelectionSeq !== selection) return;
+  state.invites = invites;
+  state.humanInviteCards = cards;
+  renderInspector();
+  if ($('modalOverlay').classList.contains('open') && $('modalTitle').textContent === '团队成员与主线分工') {
+    $('modalBody').innerHTML = renderTeamInspectorHtml();
+  }
+};
+
 async function loadGroupDetail(groupId, keepScroll) {
+  if (groupId !== state.currentGroupId) return;
   const seq = ++state.detailReqSeq;
-  let data, invites, humanCards;
+  let data;
   try {
-    [data, invites, humanCards] = await Promise.all([
-      api(groupApiUrl(groupId)),
-      fetchInvites(groupId),
-      fetchHumanInviteCards(groupId),
-    ]);
+    data = await api(groupApiUrl(groupId));
   } catch (e) {
     if (seq !== state.detailReqSeq || groupId !== state.currentGroupId) return;
     if (e?.status === 401 || e?.status === 403 || e?.status === 404) {
       state.groupLoading = false;
       state.currentGroupId = null;
       state.currentGroup = null;
+      updateSendButton();
       state.isOwner = state.localIsOwner;
       state.isGroupAdmin = false;
       state.canManageGroup = false;
@@ -2638,7 +2766,7 @@ async function loadGroupDetail(groupId, keepScroll) {
       updateGroupMoreVisibility();
       showToast(e.message || '已失去该群访问权限', true);
       await loadGroups();
-      if (state.groups.length > 0 && !isMobile()) {
+      if (!state.currentGroupId && state.groups.length > 0 && !isMobile()) {
         await selectGroup(state.groups[0].id, false);
       }
       return;
@@ -2647,10 +2775,8 @@ async function loadGroupDetail(groupId, keepScroll) {
   }
   if (seq !== state.detailReqSeq || groupId !== state.currentGroupId) return;
   state.groupLoading = false;
-  $('sendBtn').disabled = false;
-  state.invites = invites;
-  state.humanInviteCards = humanCards;
   state.currentGroup = data;
+  updateSendButton();
   if (data.viewer) {
     state.isOwner = Boolean(data.viewer.isOwner);
     state.isGroupAdmin = Boolean(data.viewer.isGroupAdmin);
@@ -2891,12 +3017,16 @@ function renderStage(keepScroll) {
     scopedMsgs.map((m) => [m.id, m.content, m.type, m.senderClient, m.contentFormat, m.replyTo?.id, (m.attachments || []).length]),
   ]);
 
+  const readSig = JSON.stringify(readReceipts);
+  const receiptsChanged = readSig !== state.lastReadSig;
+  state.lastReadSig = readSig;
   if (msgSig === state.lastMsgSig) {
+    if (!receiptsChanged) return;
     // Only update read-receipt tags in-place without rebuilding any message DOM nodes!
-    for (const m of scopedMsgs) {
-      if (m.type === 'system') continue;
-      const btn = document.querySelector(`[data-read-msg="${m.id}"]`);
-      if (!btn) continue;
+    const messagesById = new Map(scopedMsgs.map((m) => [String(m.id), m]));
+    for (const btn of $('msgList').querySelectorAll('[data-read-msg]')) {
+      const m = messagesById.get(btn.dataset.readMsg);
+      if (!m) continue;
       const readInfo = computeMessageReadInfo(m, members, readReceipts);
       if (readInfo.total <= 0) continue;
       const allRead = readInfo.unreadList.length === 0;
@@ -3221,7 +3351,7 @@ function renderTeamInspectorHtml() {
           </div>`;
       }).join('')}
     </section>
-    <details class="card team-invites" ${state.teamInvitesExpanded ? 'open' : ''} ontoggle="state.teamInvitesExpanded=this.open">
+    <details class="card team-invites" ${state.teamInvitesExpanded ? 'open' : ''} ontoggle="toggleTeamInvites(this)">
       <summary>邀请码、邀请卡与接入说明${(invites.length + humanCards.length) ? ` · ${invites.length + humanCards.length} 个` : ''}</summary>
       ${inviteListHtml}
       ${humanCardsHtml}
@@ -3508,7 +3638,7 @@ window.inspectMember = async (memberId) => {
 
 function openMobileTeamSheet() { openModal('团队成员与主线分工', renderTeamInspectorHtml()); }
 function updateGroupMoreVisibility() {
-  $('groupMoreBtn').classList.toggle('hidden', !state.currentGroupId || (!isMobile() && !isGroupManager()));
+  $('groupMoreBtn').classList.toggle('hidden', !state.currentGroup || (!isMobile() && !isGroupManager()));
 }
 $('teamMobileBtn').onclick = () => { if (state.currentGroup) openMobileTeamSheet(); };
 $('groupMoreBtn').onclick = () => {
@@ -3585,6 +3715,13 @@ function installMessageActionsMenu() {
   let anchor = null;
   let hold = null;
   let lastTouch = null;
+  let openedByTouch = false;
+  let pressingBubble = null;
+
+  function clearPressing() {
+    if (pressingBubble) pressingBubble.classList.remove('is-touch-pressing');
+    pressingBubble = null;
+  }
 
   function getBubble(target) {
     if (target.closest?.(interactive)) return null;
@@ -3613,21 +3750,30 @@ function installMessageActionsMenu() {
   function cancelHold() {
     if (hold) clearTimeout(hold.timer);
     hold = null;
+    clearPressing();
   }
 
   function close(returnFocus = false) {
     cancelHold();
     const previous = anchor;
     anchor = null;
+    openedByTouch = false;
     menu.classList.add('hidden');
     previous?.removeAttribute('aria-expanded');
     if (returnFocus && previous?.isConnected) previous.focus({ preventScroll: true });
   }
 
-  function open(bubble, x, y) {
-    if (!bubble.isConnected || hasSelection(bubble)) return false;
+  function open(bubble, x, y, fromTouch = false) {
+    if (!bubble.isConnected) return false;
+    if (fromTouch) {
+      window.getSelection?.()?.removeAllRanges();
+    } else if (hasSelection(bubble)) {
+      return false;
+    }
     close();
     anchor = bubble;
+    openedByTouch = Boolean(fromTouch);
+    if (fromTouch) lastTouch = { bubble, time: Date.now() };
     anchor.setAttribute('aria-expanded', 'true');
     copy.classList.toggle('hidden', !getCopyText(bubble));
 
@@ -3644,20 +3790,29 @@ function installMessageActionsMenu() {
     const limitY = Math.max(top + gap, top + height - menu.offsetHeight - gap);
     menu.style.left = Math.min(Math.max(x, left + gap), limitX) + 'px';
     menu.style.top = Math.min(Math.max(y, top + gap), limitY) + 'px';
-    quote.focus({ preventScroll: true });
+    if (!fromTouch) {
+      quote.focus({ preventScroll: true });
+    } else {
+      try { navigator.vibrate?.(12); } catch {}
+    }
     return true;
   }
 
+  messages.addEventListener('selectstart', (event) => {
+    const isTouchCtx = Boolean(pressingBubble || openedByTouch || (lastTouch && Date.now() - lastTouch.time < 1200));
+    if (isTouchCtx && getBubble(event.target)) event.preventDefault();
+  });
+
   messages.addEventListener('contextmenu', (event) => {
     const bubble = getBubble(event.target);
-    if (!bubble || hasSelection(bubble)) return;
+    if (!bubble) return;
     const isTouch = event.pointerType === 'touch' ||
-      (!event.pointerType && lastTouch?.bubble === bubble && Date.now() - lastTouch.time < 900);
+      (!event.pointerType && lastTouch?.bubble === bubble && Date.now() - lastTouch.time < 1200);
     if (isTouch && anchor === bubble) {
       event.preventDefault();
       return;
     }
-    if (open(bubble, event.clientX, event.clientY)) event.preventDefault();
+    if (open(bubble, event.clientX, event.clientY, isTouch)) event.preventDefault();
   });
 
   messages.addEventListener('keydown', (event) => {
@@ -3671,19 +3826,23 @@ function installMessageActionsMenu() {
     if (event.pointerType !== 'touch' || !event.isPrimary) return;
     const bubble = getBubble(event.target);
     lastTouch = bubble ? { bubble, time: Date.now() } : null;
-    if (!bubble || hasSelection(bubble)) return;
+    if (!bubble) return;
     cancelHold();
+    pressingBubble = bubble;
+    bubble.classList.add('is-touch-pressing');
+    if (hasSelection(bubble)) window.getSelection?.()?.removeAllRanges();
     const { pointerId, clientX: x, clientY: y } = event;
-    hold = { pointerId, x, y, timer: setTimeout(() => open(bubble, x, y + 10), 480) };
+    hold = { pointerId, x, y, timer: setTimeout(() => open(bubble, x, y + 10, true), 420) };
   }, { passive: true });
 
   document.addEventListener('pointermove', (event) => {
     if (hold?.pointerId === event.pointerId &&
-        Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > 9) cancelHold();
+        Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > 10) cancelHold();
   }, { passive: true });
   for (const type of ['pointerup', 'pointercancel']) {
     document.addEventListener(type, (event) => {
       if (hold?.pointerId === event.pointerId) cancelHold();
+      else if (event.pointerType === 'touch') clearPressing();
     }, { passive: true });
   }
 
@@ -3692,7 +3851,9 @@ function installMessageActionsMenu() {
   }, { capture: true, passive: true });
   document.addEventListener('scroll', () => close(), { capture: true, passive: true });
   document.addEventListener('selectionchange', () => {
-    if (anchor && hasSelection(anchor)) close();
+    if (!anchor || !hasSelection(anchor)) return;
+    if (openedByTouch) window.getSelection?.()?.removeAllRanges();
+    else close();
   });
   window.addEventListener('resize', () => close());
   window.visualViewport?.addEventListener('resize', () => close());
@@ -3912,24 +4073,29 @@ function installMentionMenu() {
 const composerMentions = installMentionMenu();
 
 function uploadLocalFile(file) {
-  if (!file || !state.currentGroupId) return;
+  if (!file || !state.currentGroup) return;
+  const groupId = state.currentGroupId;
+  const selection = state.groupSelectionSeq;
+  const trackId = getActiveTrack()?.id || null;
   if (file.size > 15 * 1024 * 1024) {
     showToast(`${file.name || '文件'} 超过 15MB 上限`, true);
     return;
   }
   const reader = new FileReader();
+  const isCurrentComposer = () => state.currentGroupId === groupId && state.groupSelectionSeq === selection;
   reader.onload = async () => {
+    if (!isCurrentComposer()) return;
     try {
-      const trk = getActiveTrack();
       const fname = file.name || `粘贴图片_${Date.now().toString(36)}.png`;
-      const r = await api(groupApiUrl(state.currentGroupId, `/attachments`), {
+      const r = await api(groupApiUrl(groupId, `/attachments`), {
         method: 'POST',
-        body: JSON.stringify({ name: fname, mimeType: file.type || 'application/octet-stream', base64Data: reader.result, uploadedBy: '群主', trackId: trk ? trk.id : null }),
+        body: JSON.stringify({ name: fname, mimeType: file.type || 'application/octet-stream', base64Data: reader.result, uploadedBy: '群主', trackId }),
       });
+      if (!isCurrentComposer()) return;
       state.pendingAtts.push(r.attachment);
       renderPendingAtts();
       showToast(`已附加：${r.attachment.name}`);
-    } catch (err) { showToast(err.message, true); }
+    } catch (err) { if (isCurrentComposer()) showToast(err.message, true); }
   };
   reader.readAsDataURL(file);
 }
@@ -3995,32 +4161,75 @@ function autoResizeInput() {
 }
 $('msgInput').addEventListener('input', autoResizeInput);
 
+function updateSendButton() {
+  const button = $('sendBtn');
+  const sending = state.sendingGroups.has(state.currentGroupId);
+  button.disabled = !state.currentGroup || state.groupLoading || sending;
+  button.title = sending ? '发送中…' : '发送';
+  button.setAttribute('aria-label', button.title);
+  button.setAttribute('aria-busy', String(sending));
+}
+
+function showAcceptedMessage(group, result) {
+  const accepted = [result.message, result.autoCheckpointBlocker].filter(Boolean);
+  const added = accepted.filter((m) => !group.messages.some((current) => current.id === m.id));
+  if (!added.length) return;
+  // A detail request that started before the acknowledgement can still carry an older history.
+  state.detailReqSeq++;
+  group.messages = [...group.messages, ...added].sort((a, b) => a.id - b.id);
+  const blockers = added.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+  if (blockers.length) group.openBlockers = [...(group.openBlockers || []), ...blockers];
+  renderStage(true);
+}
+
 $('sendBtn').onclick = async () => {
-  if (!state.currentGroupId || state.groupLoading) return;
-  const text = $('msgInput').value.trim();
-  if (!text && !state.pendingAtts.length) return;
-  const trk = getActiveTrack();
+  const groupId = state.currentGroupId;
+  if (!groupId || !state.currentGroup || state.groupLoading || state.sendingGroups.has(groupId)) return;
+  const selection = state.groupSelectionSeq;
+  const draft = $('msgInput').value;
+  const text = draft.trim();
+  const attachmentIds = state.pendingAtts.map((a) => a.id);
+  const replyToId = state.replyToMsg?.id || null;
+  const selectedTrack = state.selectedTrackId;
+  if (!text && !attachmentIds.length) return;
+  state.sendingGroups.add(groupId);
+  updateSendButton();
+  let result;
   try {
-    await api(groupApiUrl(state.currentGroupId, `/messages`), {
+    result = await api(groupApiUrl(groupId, `/messages`), {
       method: 'POST',
       body: JSON.stringify({
         memberId: state.myMemberId || 'owner',
-        trackId: trk ? trk.id : null,
+        trackId: getActiveTrack()?.id || null,
         type: (isGroupManager() && text.includes('@')) ? 'command' : 'chat',
         content: text,
-        replyToId: state.replyToMsg ? state.replyToMsg.id : null,
-        attachmentIds: state.pendingAtts.map((a) => a.id),
+        replyToId,
+        attachmentIds,
       }),
     });
+  } catch (e) {
+    showToast(e.message, true);
+    return;
+  } finally {
+    state.sendingGroups.delete(groupId);
+    updateSendButton();
+  }
+  const active = state.currentGroupId === groupId && state.currentGroup;
+  queueRealtimeRefresh(state.currentGroupId === groupId ? groupId : null, true);
+  if (!active) return;
+  showAcceptedMessage(state.currentGroup, result);
+  if (state.groupSelectionSeq !== selection || state.selectedTrackId !== selectedTrack) return;
+  if ($('msgInput').value === draft) {
     $('msgInput').value = '';
     composerMentions.close();
     autoResizeInput();
+  }
+  if ((state.replyToMsg?.id || null) === replyToId) {
     state.replyToMsg = null;
     renderReplyBar();
-    state.pendingAtts = [];
-    renderPendingAtts();
-    await loadGroupDetail(state.currentGroupId, false);
-  } catch (e) { showToast(e.message, true); }
+  }
+  state.pendingAtts = state.pendingAtts.filter((a) => !attachmentIds.includes(a.id));
+  renderPendingAtts();
 };
 $('msgInput').addEventListener('compositionstart', () => { state.imeComposing = true; });
 $('msgInput').addEventListener('compositionend', () => {
