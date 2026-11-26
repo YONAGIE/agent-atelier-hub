@@ -381,9 +381,9 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, replacementA
 }
 
 /**
- * Recovers from a hard crash / power loss during first-run local browser owner bootstrap.
- * ONLY acts when `.hub-bootstrap-tx.json` exists — legitimate passwordless accounts restored
- * from backups NEVER create `.hub-bootstrap-tx.json` and are strictly preserved untouched.
+ * Recovers an interrupted process during first-run local browser owner bootstrap.
+ * The journal names the unique account ID created by this attempt. An unrelated account
+ * or a legacy journal without a matching ID is never changed by recovery.
  *
  * Commit point = durable write of owner's password hash in `.hub-runtime.json`.
  *  - If password hash IS already committed: keep `accounts.json` and delete `.hub-bootstrap-tx.json`.
@@ -394,26 +394,24 @@ export function recoverInterruptedBootstrap(dataDir, runtimeState = null) {
   const root = path.resolve(dataDir);
   const txPath = path.join(root, BOOTSTRAP_TX_FILENAME);
   if (!fs.existsSync(txPath)) return { recovered: false };
+  const tx = readJsonSafe(txPath);
   const accountsPath = path.join(root, 'accounts.json');
-  const creds = runtimeState?.accountCredentials || {};
-  let committed = false;
-  if (fs.existsSync(accountsPath)) {
-    const parsed = readJsonSafe(accountsPath);
-    const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.accounts) ? parsed.accounts : []);
-    const ownerAcc = list.find((a) => a && a.role === 'owner');
-    const cred = ownerAcc?.accountId ? creds[ownerAcc.accountId] : null;
-    const storedHash = typeof cred === 'string' ? cred : cred?.passwordHash;
-    if (typeof storedHash === 'string' && storedHash.length > 0) {
-      committed = true;
-    }
+  const parsed = readJsonSafe(accountsPath);
+  const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.accounts) ? parsed.accounts : []);
+  const ownerAcc = list[0];
+  const matchesAttempt = tx?.state === 'pending' && typeof tx.accountId === 'string'
+    && /^acc_bootstrap_[0-9a-f]{32}$/.test(tx.accountId) && list.length === 1
+    && ownerAcc?.role === 'owner' && ownerAcc.accountId === tx.accountId && ownerAcc.username === tx.username;
+  if (!matchesAttempt) {
+    fs.rmSync(txPath, { force: true });
+    return { recovered: true, action: 'discarded_unmatched_bootstrap' };
   }
-  if (committed) {
+  const storedHash = runtimeState?.accountCredentials?.[tx.accountId]?.passwordHash;
+  if (typeof storedHash === 'string' && storedHash.length > 0) {
     fs.rmSync(txPath, { force: true });
     return { recovered: true, action: 'cleaned_committed_bootstrap' };
   }
-  if (fs.existsSync(accountsPath)) {
-    fs.rmSync(accountsPath, { force: true });
-  }
+  fs.rmSync(accountsPath, { force: true });
   fs.rmSync(txPath, { force: true });
   return { recovered: true, action: 'rolled_back_interrupted_bootstrap' };
 }
@@ -525,26 +523,26 @@ export class NodeHubService {
     const accountsPath = path.join(this.dataDir, 'accounts.json');
     const txPath = path.join(this.dataDir, BOOTSTRAP_TX_FILENAME);
     const prevAccountsBytes = fs.existsSync(accountsPath) ? fs.readFileSync(accountsPath) : null;
-    let createdAccountId = null;
+    const accountId = `acc_bootstrap_${randomBytes(16).toString('hex')}`;
+    const cleanUsername = String(username || '').trim().toLowerCase();
     let acc;
     try {
       // Persist crash-recovery WAL BEFORE writing accounts.json (never stores password or hash).
       writeJsonAtomic(txPath, {
         state: 'pending',
-        txId: `boot_${Date.now()}_${randomBytes(4).toString('hex')}`,
-        username,
-        startedAt: new Date().toISOString(),
+        accountId,
+        username: cleanUsername,
       });
       acc = hub.createAccount({
+        accountId,
         role: 'owner',
-        username,
+        username: cleanUsername,
         profile: {
           name: String(name || '').trim() || '群主',
           avatar: avatar || null,
           remark: String(remark || '').trim() || '统筹多条主线与最终拍板',
         },
       });
-      createdAccountId = acc.accountId;
       // >>> COMMIT POINT: durable password hash write in .hub-runtime.json <<<
       this.setAccountPasswordHash(acc.accountId, passwordHash);
     } catch (err) {
@@ -558,9 +556,7 @@ export class NodeHubService {
           fs.writeFileSync(tmp, prevAccountsBytes);
           fs.renameSync(tmp, accountsPath);
         }
-        if (createdAccountId && this.state?.accountCredentials) {
-          delete this.state.accountCredentials[createdAccountId];
-        }
+        delete this.state.accountCredentials[accountId];
         fs.rmSync(txPath, { force: true });
       } catch {
         // Best-effort rollback; if interrupted mid-rollback, next-boot recoverInterruptedBootstrap() finishes cleanup.

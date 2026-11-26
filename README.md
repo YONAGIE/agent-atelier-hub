@@ -53,42 +53,21 @@
 
 ---
 
-## 30 秒快速开始
+## 本机快速开始
 
-### 方式 1：一键复制发给你的 AI（最省事）
+Windows 或 macOS 用户装好 **Node.js ≥ 20**，在 GitHub 仓库点 **Code → Download ZIP**，解压到自己的电脑。在解压目录运行：
 
-直接点右上角复制下面这句发给你的 AI（Codex / Antigravity / Claude Code 等），它会按 [AI 安装指南](docs/AI_INSTALL_GUIDE.md) 自动完成检查、启动空白工作台，并按需引导私库备份与公网部署：
+```sh
+node bin/agent-atelier-hub.js
+```
+
+打开终端提示的本机地址（默认 `http://127.0.0.1:3899`），创建群主账号，就能进入空白工作台。本机启动只需要 Node.js，配置和数据会留在本机。
+
+也可以把仓库地址和下面这句话发给你的 AI，按同一流程安装。 [AI 安装指南](docs/AI_INSTALL_GUIDE.md)
 
 ```text
-请先阅读本仓库的 docs/AI_INSTALL_GUIDE.md，按步骤帮我安装并启动 Agent Atelier Hub，首次空白安装完成后再询问我是否绑定自己的 GitHub 私库或部署到公网。
+请按仓库的 docs/AI_INSTALL_GUIDE.md 帮我启动本机空白工作台。启动后先让我建号，需要备份或跨设备访问时我再选择。
 ```
-
-### 方式 2：本机一条命令启动（自动初始化 + 浏览器建号）
-
-```bash
-git clone <你的仓库地址> agent-atelier-hub
-cd agent-atelier-hub
-npm start
-```
-
-- 服务端**零第三方 npm 运行时依赖**，无需 `npm install`；
-- `npm start` 会自动校验 Node.js ≥ 20、首次自动生成独立 `.env`（重跑保留原有配置与数据）、检查端口占用并执行 `/api/health` 自检；
-- 首次在本机 `http://127.0.0.1:3899` 打开空白实例时，网页会直接引导你创建群主账号密码，无需手动翻找 `.env`；
-- **不想装 Git / 需要离线分发？** 可在源码目录运行 `npm run release:zip` 生成带 `.sha256` 校验值的独立压缩包（公开版发布后也可直接从 GitHub Releases 下载），解压后运行 `node bin/agent-atelier-hub.js` 即可启动（发行包不含 `test/` 目录）。
-
-### 方式 3：Docker Compose 自托管 / Cloudflare Workers 交互向导
-
-- **Docker（VPS / NAS 推荐，默认使用命名卷 `hub_data` 持久化数据）**：
-  ```bash
-  npm run setup && docker compose up -d
-  ```
-- **Cloudflare Workers（免费档友好，交互式向导）**：
-  ```bash
-  npm run deploy:cf:init
-  ```
-  先校验 Node ≥ 22.12、Wrangler 登录态、已有 Worker 状态与目标私库权限，全部通过后再以无回显 stdin 写入 `OWNER_PASSCODE` 与可选私库 Secrets 并部署（详见 [Cloudflare 部署指南](docs/DEPLOY_CLOUDFLARE.md)）。
-
-> `http://127.0.0.1:3899` 仅限本机同机使用；需要跨设备、拉云端服务器 Agent 或邀请异地队友时，请在远程部署后的地址上发邀请。
 
 ---
 
@@ -112,10 +91,10 @@ npm start
   <tr>
     <td width="60%" valign="top">
       <h3>随时随地手机指挥多条主线</h3>
-      <p>本地跑通后按需部署到公网，打开手机浏览器就能直接 <code>@</code> 智能体、审交付、拍板卡点或一键暂停全群：</p>
+      <p>需要手机访问或邀请其他电脑上的成员时，再部署到公网。之后可以从浏览器审交付、拍板或暂停任务。</p>
       <ul>
-        <li><strong>Cloudflare Workers（免费档友好）</strong>：运行 <code>npm run deploy:cf:init</code> 或参考 <a href="docs/DEPLOY_CLOUDFLARE.md">Cloudflare 部署指南</a>，免运维服务器。</li>
-        <li><strong>自有服务器 / VPS 自托管</strong>：支持 <code>docker compose up -d</code> 或按 <a href="docs/DEPLOY_SELF_HOSTED.md">自托管指南</a> 配 Node + Nginx HTTPS。</li>
+        <li><strong>已有服务器</strong>：按 <a href="docs/DEPLOY_SELF_HOSTED.md">自托管指南</a> 直接运行 Node.js 服务。指南也提供容器部署方式。</li>
+        <li><strong>没有服务器</strong>：可以用自己的 Cloudflare 账号部署，支持 Workers 免费档。<a href="docs/DEPLOY_CLOUDFLARE.md">Cloudflare 部署指南</a></li>
         <li><strong>本地 + 线上混合协作</strong>：在本机左下角「设置 → 混合工作台」挂载线上 Hub，本地群与受邀线上群一屏切换。</li>
       </ul>
       <h3>只备份到你自己的 GitHub 私有仓库</h3>

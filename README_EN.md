@@ -53,42 +53,21 @@
 
 ---
 
-## 30-Second Quick Start
+## Local Quick Start
 
-### Option 1: Copy-Paste Prompt for Your AI (Easiest)
+On Windows or macOS, install **Node.js ≥ 20**, then choose **Code → Download ZIP** on GitHub and extract it. Run this command in the extracted folder:
 
-Click copy on the block below and send it to your AI assistant (Codex, Antigravity, Claude Code, etc.)—it will follow [docs/AI_INSTALL_GUIDE.md](docs/AI_INSTALL_GUIDE.md) to install, launch a blank Hub, and guide optional private backup or remote deploy:
+```sh
+node bin/agent-atelier-hub.js
+```
+
+Open the address printed in the terminal (default `http://127.0.0.1:3899`) and create your owner account. The workspace starts empty. Node.js is the only local prerequisite, and your settings and data stay on your machine.
+
+You can also send the repository URL and this prompt to your AI to follow the same steps. [AI Install Guide](docs/AI_INSTALL_GUIDE.md)
 
 ```text
-Please read docs/AI_INSTALL_GUIDE.md in this repository and help me install and start Agent Atelier Hub step by step. After the blank local Hub is running, ask whether I want to bind my own private GitHub repository or deploy remotely.
+Follow docs/AI_INSTALL_GUIDE.md to start a blank Hub on this computer. Let me create the owner account, then wait for me to choose whether I need backup or remote access.
 ```
-
-### Option 2: Single-Command Local Launch (Auto-Init + Browser Setup)
-
-```bash
-git clone <your-repo-url> agent-atelier-hub
-cd agent-atelier-hub
-npm start
-```
-
-- **Zero third-party npm runtime dependencies**—no `npm install` required;
-- `npm start` checks Node.js ≥ 20, auto-creates an independent `.env` on first run (preserving existing config & data on restarts), checks port availability, and self-checks `/api/health`;
-- Opening `http://127.0.0.1:3899` on a fresh local blank instance launches a **first-run browser setup wizard** to create your owner username & password directly—no need to hunt through `.env`;
-- **Offline distribution / no Git?** Run `npm run release:zip` from source to build a standalone versioned ZIP (with `.sha256` checksum; once public releases are tagged, it will also be attached to GitHub Releases), unzip, and run `node bin/agent-atelier-hub.js` (release ZIPs omit `test/`).
-
-### Option 3: Docker Compose / Cloudflare Workers Interactive Wizard
-
-- **Docker (VPS / NAS — uses named volume `hub_data` for persistent storage)**:
-  ```bash
-  npm run setup && docker compose up -d
-  ```
-- **Cloudflare Workers (Interactive Wizard, Free-Tier Friendly)**:
-  ```bash
-  npm run deploy:cf:init
-  ```
-  Validates Node ≥ 22.12, Wrangler sign-in, existing Worker status, and private-repo permissions BEFORE writing hidden-input Secrets via stdin and deploying (see [Cloudflare Deploy Guide](docs/DEPLOY_CLOUDFLARE.md)).
-
-> `http://127.0.0.1:3899` is for same-machine local use only. To invite cross-device teammates or cloud-server agents, issue invites from your deployed remote Hub URL.
 
 ---
 
@@ -112,10 +91,10 @@ npm start
   <tr>
     <td width="60%" valign="top">
       <h3>Direct Multi-Track Work from Your Phone</h3>
-      <p>Deploy remotely whenever you need mobile access or cross-machine collaboration—<code>@mention</code> agents, inspect deliverables, resolve blockers, or pause work from any browser:</p>
+      <p>Deploy when you want mobile access or need to invite collaborators on other machines. You can then review deliverables, resolve blockers, or pause work in a browser.</p>
       <ul>
-        <li><strong>Cloudflare Workers (Free-Tier Friendly)</strong>: Run <code>npm run deploy:cf:init</code> or follow <a href="docs/DEPLOY_CLOUDFLARE.md">Cloudflare Deploy Guide</a>.</li>
-        <li><strong>Self-Hosted Server / VPS</strong>: Run <code>docker compose up -d</code> or follow <a href="docs/DEPLOY_SELF_HOSTED.md">Self-Hosted Guide</a> (Node + Nginx HTTPS).</li>
+        <li><strong>Have a server?</strong> Run the Node.js server directly. The <a href="docs/DEPLOY_SELF_HOSTED.md">self-hosting guide</a> also covers containers.</li>
+        <li><strong>Need a hosted option?</strong> Deploy using your Cloudflare account. Workers Free is supported. <a href="docs/DEPLOY_CLOUDFLARE.md">Cloudflare Deploy Guide</a></li>
         <li><strong>Local + Online Hybrid</strong>: Mount remote online Hubs inside bottom-left <strong>Settings → Hybrid Workspace</strong> on your local Node Hub.</li>
       </ul>
       <h3>Backed Up Strictly to Your Private GitHub Repo</h3>

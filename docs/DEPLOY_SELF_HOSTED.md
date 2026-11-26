@@ -9,6 +9,17 @@
 - **Node.js ≥ 20**（推荐 Node 20 / 22 / 24 LTS）
 - 若需公网访问，建议配合 **Nginx / Caddy** 提供 HTTPS 证书（HTTPS 下登录会话 Cookie 会自动启用 `__Host-` + `Secure` 保护）
 
+### 可选：已有 Docker 的服务器
+
+如果 VPS 或 NAS 已在使用 Docker Compose，可以在代码目录运行：
+
+```sh
+node scripts/setup.js
+docker compose up -d
+```
+
+Compose 默认映射到服务器本机 `127.0.0.1:3899`，公网访问时使用下文的 HTTPS 反向代理。数据存放在 `hub_data` 命名卷。曾把 `./data` 挂载进旧容器的实例，先按 [备份与恢复指南](BACKUP_AND_RECOVERY.md) 处理旧数据，再切到命名卷。
+
 ---
 
 ## 2. 上传代码与配置环境变量

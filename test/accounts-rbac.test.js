@@ -631,11 +631,15 @@ test('Local-only first-run browser bootstrap: loopback Host/port guard, sync-rea
     //     Restart MUST roll back partial accounts.json and re-arm localBootstrap cleanly!
     const crashPreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-boot-crash-pre-'));
     try {
+      const pendingAccountId = `acc_bootstrap_${'a'.repeat(32)}`;
       fs.writeFileSync(path.join(crashPreDir, '.hub-bootstrap-tx.json'), JSON.stringify({
-        state: 'pending', txId: 'boot_crash_1', username: 'crashedowner', startedAt: new Date().toISOString(),
+        state: 'pending', accountId: pendingAccountId, username: 'crashedowner',
       }));
       fs.writeFileSync(path.join(crashPreDir, 'accounts.json'), JSON.stringify({
-        accounts: [{ accountId: 'acc_crashed', username: 'crashedowner', role: 'owner', profile: { name: '中断群主' } }],
+        accounts: [{ accountId: pendingAccountId, username: 'crashedowner', role: 'owner', profile: { name: '中断群主' } }],
+      }));
+      fs.writeFileSync(path.join(crashPreDir, '.hub-runtime.json'), JSON.stringify({
+        accountCredentials: { acc_owner: { passwordHash: 'historical-credential' } },
       }));
       const crashPreSrv = await startTestServer(crashPreDir, 'unused-pass-123', { localBootstrap: true });
       try {
@@ -653,7 +657,7 @@ test('Local-only first-run browser bootstrap: loopback Host/port guard, sync-rea
     // 7b. Crash right AFTER password hash committed, BEFORE .hub-bootstrap-tx.json deleted:
     //     Restart MUST preserve committed owner account and clean WAL marker!
     fs.writeFileSync(path.join(tmpDir, '.hub-bootstrap-tx.json'), JSON.stringify({
-      state: 'pending', txId: 'boot_crash_post', username: 'localowner', startedAt: new Date().toISOString(),
+      state: 'pending', accountId: bootData.account.accountId, username: 'localowner',
     }));
     await srv.close();
     srv = await startTestServer(tmpDir, 'unused-bootstrap-pass-123', { localBootstrap: true });
@@ -661,18 +665,21 @@ test('Local-only first-run browser bootstrap: loopback Host/port guard, sync-rea
     assert.equal(srv.service.hub().listAccounts().length, 1, 'Committed owner must be preserved on restart');
     assert.equal(srv.service.canLocalBootstrap(), false);
 
-    // 7c. Legitimate backup-restored passwordless owner account (NO .hub-bootstrap-tx.json):
-    //     Restart MUST preserve accounts.json untouched and NOT re-enable bootstrap wizard!
+    // 7c. A legitimate restored owner must survive an unrelated or legacy bootstrap journal.
     const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-boot-backup-'));
     try {
       fs.writeFileSync(path.join(backupDir, 'accounts.json'), JSON.stringify({
         accounts: [{ accountId: 'acc_backup_owner', username: 'recoveredowner', role: 'owner', profile: { name: '灾备恢复群主' } }],
+      }));
+      fs.writeFileSync(path.join(backupDir, '.hub-bootstrap-tx.json'), JSON.stringify({
+        state: 'pending', accountId: `acc_bootstrap_${'b'.repeat(32)}`, username: 'someoneelse',
       }));
       const backupSrv = await startTestServer(backupDir, 'recovery-pass-123', { localBootstrap: true });
       try {
         assert.equal(backupSrv.service.hub().listAccounts().length, 1, 'Legitimate backup-restored passwordless owner must be preserved');
         assert.equal(backupSrv.service.hub().getOwnerAccount()?.accountId, 'acc_backup_owner');
         assert.equal(backupSrv.service.canLocalBootstrap(), false, 'Backup-restored instance must keep wizard disabled');
+        assert.equal(fs.existsSync(path.join(backupDir, '.hub-bootstrap-tx.json')), false);
       } finally {
         await backupSrv.close();
       }

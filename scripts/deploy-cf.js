@@ -233,9 +233,15 @@ function updateWranglerVars(repo, branch, tomlPath = WRANGLER_TOML) {
     throw new Error('仓库格式无效，应为 owner/repo');
   }
   const cleanBranch = validateGitBranchName(branch);
-  let content = fs.readFileSync(tomlPath, 'utf8');
-  content = content.replace(/^GITHUB_SYNC_REPO\s*=\s*"[^"]*"/m, `GITHUB_SYNC_REPO = ${serializeTomlString(cleanRepo)}`);
-  content = content.replace(/^GITHUB_SYNC_BRANCH\s*=\s*"[^"]*"/m, `GITHUB_SYNC_BRANCH = ${serializeTomlString(cleanBranch)}`);
+  const current = fs.readFileSync(tomlPath, 'utf8');
+  const repoLine = /^GITHUB_SYNC_REPO[ \t]*=[ \t]*"[^"\r\n]*"/m;
+  const branchLine = /^GITHUB_SYNC_BRANCH[ \t]*=[ \t]*"[^"\r\n]*"/m;
+  if (!repoLine.test(current) || !branchLine.test(current)) {
+    throw new Error('wrangler.toml 缺少可更新的 GITHUB_SYNC_REPO 或 GITHUB_SYNC_BRANCH');
+  }
+  const content = current
+    .replace(repoLine, () => `GITHUB_SYNC_REPO = ${serializeTomlString(cleanRepo)}`)
+    .replace(branchLine, () => `GITHUB_SYNC_BRANCH = ${serializeTomlString(cleanBranch)}`);
   fs.writeFileSync(tomlPath, content, 'utf8');
 }
 

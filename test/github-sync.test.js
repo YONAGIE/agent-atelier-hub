@@ -1117,6 +1117,12 @@ test('GitHubSync: avoids Workers Illegal invocation, retries transient failures 
   deployCf.updateWranglerVars('tester/flip-visibility', 'release/v1.0', tmpToml);
   assert.match(fs.readFileSync(tmpToml, 'utf8'), /GITHUB_SYNC_REPO = "tester\/flip-visibility"/);
   assert.match(fs.readFileSync(tmpToml, 'utf8'), /GITHUB_SYNC_BRANCH = "release\/v1\.0"/);
+  deployCf.updateWranglerVars('tester/flip-visibility', 'release/$&', tmpToml);
+  assert.ok(fs.readFileSync(tmpToml, 'utf8').includes('GITHUB_SYNC_BRANCH = "release/$&"'));
+  const incompleteToml = '[vars]\nGITHUB_SYNC_REPO = ""\n';
+  fs.writeFileSync(tmpToml, incompleteToml, 'utf8');
+  assert.throws(() => deployCf.updateWranglerVars('tester/flip-visibility', 'main', tmpToml), /缺少可更新/);
+  assert.equal(fs.readFileSync(tmpToml, 'utf8'), incompleteToml);
 
   // 2. Non-retryable 401 fails fast on 1st attempt without wasting retries
   let authCalls = 0;
