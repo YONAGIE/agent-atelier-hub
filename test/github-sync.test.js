@@ -754,3 +754,140 @@ test('NodeHubService unified replayable tx: crash after directory swap before sa
   rebootNonEmpty.dispose();
 });
 
+test('NodeHubService commit-point fault injection: pre-baseline failure rolls back; post-baseline committed/cleanup failures NEVER roll back or overwrite newer baseline', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const mock = createMockGitHub({ mode: 'zero-commit' });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+
+  const dirPeer = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-fi-peer-'));
+  const dirPreFail = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-fi-pre-'));
+  const dirCommitMarkFail = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-fi-mark-'));
+  const dirCleanupFail = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-fi-clean-'));
+
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    fs.rmSync(dirPeer, { recursive: true, force: true });
+    fs.rmSync(dirPreFail, { recursive: true, force: true });
+    fs.rmSync(dirCommitMarkFail, { recursive: true, force: true });
+    fs.rmSync(dirCleanupFail, { recursive: true, force: true });
+  });
+
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  };
+
+  // Seed v1 group on remote and pull into all three test directories.
+  const peer = new NodeHubService({ dataDir: dirPeer, env });
+  await peer.startupSync();
+  await peer.run((hub) => hub.createGroup({ id: 'fi-group', name: 'v1旧名称', trackTitle: '主线一', goal: 'v1' }));
+  assert.ok(!(await peer.push()).error);
+
+  for (const d of [dirPreFail, dirCommitMarkFail, dirCleanupFail]) {
+    const init = new NodeHubService({ dataDir: d, env });
+    await init.startupSync();
+    assert.equal(init.hub().getGroup('fi-group')?.meta?.name, 'v1旧名称');
+    init.dispose();
+  }
+
+  // Advance remote to v2.
+  await peer.run((hub) => hub.updateGroupMeta('fi-group', { name: 'v2新名称' }));
+  assert.ok(!(await peer.push()).error);
+  peer.dispose();
+
+  // Fault Injection 1: I/O error BEFORE baseline commits (writeSyncState throws EIO).
+  // Must roll back live groups/ to v1, keep old baseline intact, and produce 0 pending overwrites on reboot.
+  const svcPre = new NodeHubService({
+    dataDir: dirPreFail,
+    env,
+    txHooks: {
+      writeSyncState() {
+        throw new Error('EIO: simulated sync-state write failure');
+      },
+    },
+  });
+  await svcPre.startupSync();
+  // Reset dirPreFail back to v1 state before testing pull with injected writeSyncState error:
+  // (startupSync above already failed on writeSyncState and rolled back!)
+  assert.equal(svcPre.hub().getGroup('fi-group')?.meta?.name, 'v1旧名称');
+  svcPre.dispose();
+
+  const rebootPre = new NodeHubService({ dataDir: dirPreFail, env });
+  assert.equal((await rebootPre.status()).pending, 0, 'Pre-commit rollback must leave 0 pending changes');
+  assert.equal(rebootPre.hub().getGroup('fi-group')?.meta?.name, 'v1旧名称');
+  assert.equal(JSON.parse(mock.getBranchFiles('main')['data/groups/fi-group/meta.json'].toString('utf8')).name, 'v2新名称');
+  rebootPre.dispose();
+
+  // Fault Injection 2: Baseline succeeds, then writing `committed` tx marker throws EIO!
+  // MUST NOT roll back live groups/ to v1! Subsequent reboot MUST keep v2 with 0 pending and NEVER overwrite remote!
+  const svcMark = new NodeHubService({
+    dataDir: dirCommitMarkFail,
+    env,
+    txHooks: {
+      writeTx(filePath, data) {
+        if (data?.state === 'committed') throw new Error('EIO: simulated committed marker write failure');
+        fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+      },
+    },
+  });
+  const pullMark = await svcMark.startupSync();
+  assert.equal(pullMark.restored, true);
+  assert.equal(svcMark.hub().getGroup('fi-group')?.meta?.name, 'v2新名称');
+  svcMark.dispose();
+
+  // Reboot after committed-marker failure: live groups/ & baseline both match v2, pending=0, push does NOT overwrite remote!
+  const rebootMark = new NodeHubService({ dataDir: dirCommitMarkFail, env });
+  assert.equal((await rebootMark.status()).pending, 0, 'Post-commit marker failure must not produce pending overwrites');
+  assert.equal(rebootMark.hub().getGroup('fi-group')?.meta?.name, 'v2新名称');
+  await rebootMark.startupSync();
+  const pushMark = await rebootMark.push();
+  assert.equal(pushMark.changed, 0);
+  assert.equal(JSON.parse(mock.getBranchFiles('main')['data/groups/fi-group/meta.json'].toString('utf8')).name, 'v2新名称');
+  rebootMark.dispose();
+
+  // Fault Injection 3: Baseline & committed marker succeed, then removing backupDir AND txPath throws EIO!
+  // Plus: before next reboot, user performs a new local write advancing `.hub-sync-state.json` stateSeq.
+  // Next reboot MUST clean stale backup/tx WITHOUT rolling back directory AND WITHOUT overwriting the newer baseline!
+  const svcClean = new NodeHubService({
+    dataDir: dirCleanupFail,
+    env,
+    txHooks: {
+      rmSync() {
+        throw new Error('EIO: simulated backup/tx cleanup failure');
+      },
+    },
+  });
+  const pullClean = await svcClean.startupSync();
+  assert.equal(pullClean.restored, true);
+  assert.equal(svcClean.hub().getGroup('fi-group')?.meta?.name, 'v2新名称');
+  assert.equal(fs.existsSync(path.join(dirCleanupFail, '.hub-swap-tx.json')), true, 'Residual tx should remain after injected cleanup error');
+
+  // Simulate tx file stuck in applying_state even though user already moved baseline forward via a new local edit:
+  const oldTxPath = path.join(dirCleanupFail, '.hub-swap-tx.json');
+  const staleTx = JSON.parse(fs.readFileSync(oldTxPath, 'utf8'));
+  const seqAfterPull = JSON.parse(fs.readFileSync(path.join(dirCleanupFail, '.hub-sync-state.json'), 'utf8')).stateSeq;
+  await svcClean.run((hub) => hub.sendMessage('fi-group', { memberId: 'owner', type: 'command', content: '新基线之后的本地消息' }));
+  const seqAfterNewWrite = JSON.parse(fs.readFileSync(path.join(dirCleanupFail, '.hub-sync-state.json'), 'utf8')).stateSeq;
+  assert.ok(seqAfterNewWrite > seqAfterPull);
+  // Put stale applying_state tx with older stateSeq back to verify recovery NEVER overwrites newer baseline!
+  fs.writeFileSync(oldTxPath, JSON.stringify({
+    state: 'applying_state',
+    txId: 'stale_tx_id',
+    backupDir: staleTx.backupDir,
+    nextSyncState: { stateSeq: seqAfterPull, syncedDigests: {}, pendingPaths: {} },
+  }));
+  svcClean.dispose();
+
+  const rebootClean = new NodeHubService({ dataDir: dirCleanupFail, env });
+  const persistedAfterReboot = JSON.parse(fs.readFileSync(path.join(dirCleanupFail, '.hub-sync-state.json'), 'utf8'));
+  assert.equal(persistedAfterReboot.stateSeq, seqAfterNewWrite, 'Recovery replay MUST NOT overwrite a newer baseline');
+  assert.equal(fs.existsSync(oldTxPath), false);
+  assert.equal(fs.existsSync(staleTx.backupDir), false);
+  assert.ok((await rebootClean.status()).pending > 0, 'Pending local message written after restore must be preserved');
+  assert.ok(rebootClean.hub().getGroup('fi-group').messages.some((m) => m.content === '新基线之后的本地消息'));
+  rebootClean.dispose();
+});
+

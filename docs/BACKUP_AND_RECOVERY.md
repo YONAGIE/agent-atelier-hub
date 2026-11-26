@@ -46,7 +46,9 @@ data/
   - 纯新增/更新使用轻量 `base_tree` 增量提交；
   - 当批次包含删除操作（如解散群组）时，为规避 GitHub `POST /git/trees` 在 `base_tree` 下删空嵌套子目录或清空整个仓库返回 HTTP 404 的限制，`src/github-sync.js` 会**不使用 `base_tree` 而是重建完整根 Tree**：完整保留仓库中所有非 `data/` 顶级条目（如用户的 `README.md`）与剩余存活的 `data/` 文件；若整个仓库即将变为 0 文件，则自动写入极轻量的 `data/.hub-keep` 占位文件。
   - 删除最后一个群并推送归零后，远端不再存在任何 `data/groups/*/meta.json`；新实例或旧本地实例再次同步时，已解散的群不会复活。
-- **硬崩溃统一事务保护（`.hub-swap-tx.json`）**：目录切换与新 `.hub-sync-state.json` 基线落盘封装在同一笔可重放事务（`swapping` → `applying_state` → `committed`）中，**新基线落盘前保留事务记录和 `.groups-backup-*` 备份**。无论进程在目录改名中途（`swapping`）还是目录已切换但新基线未落盘前（`applying_state`）被强制终止，下次启动都会在计算任何 `pending` 差异之前，先按事务日志回滚目录或幂等重放 `nextSyncState` 完成整笔恢复，绝不会出现目录与旧基线错位导致误删远端群或把旧快照误排为本地修改。
+- **单点提交硬崩溃事务保护（`.hub-swap-tx.json`）**：目录切换与新 `.hub-sync-state.json`（带单调 `stateSeq` 与 `restoreTxId`）封装在同一笔可重放事务中，严格以 `.hub-sync-state.json` 原子落盘为唯一提交点（Commit Point）：
+  - **提交点前失败**（目录改名或写基线本身抛错）：自动回滚 `groups/` 为旧备份，目录与旧基线保持严格一致；
+  - **提交点后失败**（写 `committed` 标记或删除备份/日志时发生 I/O 错或强杀）：**绝不回滚目录**；下次启动按 `stateSeq`/`restoreTxId` 识别基线已提交（或已被后续写入推进，绝不覆写更新基线），仅完成残余备份与事务日志清理。
 - **手动触发**：群主可在网页左下角 **设置 → 私库同步** 点击：
   - **立即同步**（`POST /api/sync`）：立刻将当前待同步队列推送至 GitHub；
   - **从私库恢复**（`POST /api/sync/pull`）：在无待推变更时，从 GitHub 私库拉取最新全量备份并原子替换当前视图（若远端为空而本地已有群数据，会保护本地数据不被误清空）。
