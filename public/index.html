@@ -1253,6 +1253,7 @@
 
 <div id="messageActions" class="message-actions hidden" role="menu" aria-label="消息操作">
   <button id="quoteMessageAction" type="button" role="menuitem">引用</button>
+  <button id="copyMessageAction" type="button" role="menuitem">复制</button>
 </div>
 
 <!-- Image Lightbox -->
@@ -1748,11 +1749,35 @@ window.openSelfHostGuideModal = () => {
     </div>`);
 };
 
+async function writeClipboardText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch { /* Try the fallback when Clipboard API permission is denied. */ }
+  }
+  const previousFocus = document.activeElement;
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.readOnly = true;
+  field.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+  document.body.appendChild(field);
+  try {
+    field.focus({ preventScroll: true });
+    field.select();
+    field.setSelectionRange(0, field.value.length);
+    if (!document.execCommand('copy')) throw new Error('复制失败');
+  } finally {
+    field.remove();
+    if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+  }
+}
+
 window.copyTextValue = async (elId, toastMsg) => {
   const txt = $(elId)?.value || $(elId)?.textContent || '';
   if (!txt) return;
   try {
-    await navigator.clipboard.writeText(txt);
+    await writeClipboardText(txt);
     showToast(toastMsg || '已复制到剪贴板');
   } catch {
     showToast('复制失败，请手动选中复制', true);
@@ -2898,7 +2923,7 @@ function renderStage(keepScroll) {
     decision: '群主拍板',
   };
 
-  messageQuoteMenu.close();
+  messageActionsMenu.close();
   $('msgList').innerHTML = scopedMsgs.map((m) => {
     if (m.type === 'system') {
       const hi = m.eventMeta && ['profile_change', 'member_joined', 'track_created', 'track_updated'].includes(m.eventMeta.eventKind);
@@ -3550,9 +3575,10 @@ window.jumpToMessage = (msgId) => {
   setTimeout(() => el.classList.remove('flash'), 1200);
 };
 
-function installMessageQuoteMenu() {
+function installMessageActionsMenu() {
   const menu = $('messageActions');
   const quote = $('quoteMessageAction');
+  const copy = $('copyMessageAction');
   const messages = $('msgList');
   const bubbleSelector = '.bubble[data-msg-id], .att-box[data-msg-id]';
   const interactive = 'a, button, input, select, textarea, summary, [contenteditable], .quote-box, .att-img';
@@ -3563,6 +3589,16 @@ function installMessageQuoteMenu() {
   function getBubble(target) {
     if (target.closest?.(interactive)) return null;
     return target.closest?.(bubbleSelector) || null;
+  }
+
+  function getCopyText(bubble) {
+    if (!bubble?.isConnected) return '';
+    const id = Number(bubble.dataset.msgId);
+    const message = state.currentGroup?.messages?.find((item) => item.id === id);
+    const text = String(message?.content || '');
+    const trimmed = text.trim();
+    if (!trimmed || (message.attachments?.length && /^\[发送了 \d+ 个附件\]$/.test(trimmed))) return '';
+    return text;
   }
 
   function hasSelection(bubble) {
@@ -3593,6 +3629,7 @@ function installMessageQuoteMenu() {
     close();
     anchor = bubble;
     anchor.setAttribute('aria-expanded', 'true');
+    copy.classList.toggle('hidden', !getCopyText(bubble));
 
     const viewport = window.visualViewport;
     const left = viewport?.offsetLeft || 0;
@@ -3670,6 +3707,14 @@ function installMessageQuoteMenu() {
       close(true);
     } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
       event.preventDefault();
+      const items = copy.classList.contains('hidden') ? [quote] : [quote, copy];
+      const index = items.indexOf(document.activeElement);
+      if (event.key === 'Home') items[0].focus();
+      else if (event.key === 'End') items[items.length - 1].focus();
+      else {
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        items[(index + step + items.length) % items.length].focus();
+      }
     }
   });
 
@@ -3680,10 +3725,22 @@ function installMessageQuoteMenu() {
     if (canQuote) startReplyTo(messageId);
   });
 
+  copy.addEventListener('click', async () => {
+    const text = getCopyText(anchor);
+    close(true);
+    if (!text) return;
+    try {
+      await writeClipboardText(text);
+      showToast('已复制到剪贴板');
+    } catch {
+      showToast('复制失败，请手动选中复制', true);
+    }
+  });
+
   return { close };
 }
 
-const messageQuoteMenu = installMessageQuoteMenu();
+const messageActionsMenu = installMessageActionsMenu();
 
 // ===== ACTIONS & MODALS =====
 window.openLightbox = (url) => { $('lightboxImg').src = url; $('lightbox').classList.remove('hidden'); };
@@ -4417,18 +4474,7 @@ document.addEventListener('click', async (e) => {
   const codeText = btn.closest('.md-code-block')?.querySelector('pre code')?.textContent || '';
   if (!codeText) return;
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(codeText);
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = codeText;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-    }
+    await writeClipboardText(codeText);
     const prev = btn.textContent;
     btn.textContent = '已复制';
     setTimeout(() => { btn.textContent = prev; }, 1400);
