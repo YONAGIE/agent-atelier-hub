@@ -218,12 +218,33 @@ async function resolveAndPinTarget(targetUrl, lookupFn) {
   };
 }
 
-function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null, timeoutMs = REMOTE_TIMEOUT_MS } = {}) {
+async function requestRemote(targetUrl, lookupFn, options, timeoutMs) {
+  const controller = new AbortController();
+  let deadlineTimer;
+  const deadline = new Promise((_, reject) => {
+    deadlineTimer = setTimeout(() => {
+      const err = Object.assign(new Error('远程 Hub 请求超时'), { status: 504 });
+      reject(err);
+      controller.abort(err);
+    }, timeoutMs);
+    deadlineTimer.unref?.();
+  });
+  try {
+    const response = resolveAndPinTarget(targetUrl, lookupFn).then((target) => {
+      controller.signal.throwIfAborted();
+      return sendPinnedRequest(target, { ...options, signal: controller.signal });
+    });
+    return await Promise.race([response, deadline]);
+  } finally {
+    clearTimeout(deadlineTimer);
+  }
+}
+
+function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null, signal } = {}) {
   const { parsed, address, family } = target;
   const isHttps = parsed.protocol === 'https:';
   const transport = isHttps ? https : http;
   const port = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80);
-  const effectiveTimeout = Math.max(50, Number(timeoutMs) || REMOTE_TIMEOUT_MS);
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -231,13 +252,11 @@ function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null, 
     const finishResolve = (val) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
       resolve(val);
     };
     const finishReject = (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
       reject(err);
     };
 
@@ -262,7 +281,7 @@ function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null, 
             callback(null, address, family);
           }
         },
-        timeout: effectiveTimeout,
+        signal,
       },
       (res) => {
         const chunks = [];
@@ -309,18 +328,6 @@ function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null, 
       },
     );
 
-    const deadlineTimer = setTimeout(() => {
-      const err = Object.assign(new Error('远程 Hub 请求超时'), { status: 504 });
-      req.destroy(err);
-      finishReject(err);
-    }, effectiveTimeout);
-    deadlineTimer.unref?.();
-
-    req.on('timeout', () => {
-      const err = Object.assign(new Error('远程 Hub 请求超时'), { status: 504 });
-      req.destroy(err);
-      finishReject(err);
-    });
     req.on('error', (err) => finishReject(err));
     if (body && body.byteLength > 0) {
       req.write(Buffer.isBuffer(body) ? body : Buffer.from(body));
@@ -376,19 +383,17 @@ export class RemoteHubManager {
       throw Object.assign(new Error('请输入远程 Hub 的账号和密码'), { status: 400 });
     }
 
-    const target = await resolveAndPinTarget(`${cleanOrigin}/api/auth/login`, this.lookupFn);
     const payload = Buffer.from(JSON.stringify({ username: cleanUser, password: cleanPass }), 'utf8');
     let res;
     try {
-      res = await sendPinnedRequest(target, {
+      res = await requestRemote(`${cleanOrigin}/api/auth/login`, this.lookupFn, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': String(payload.byteLength),
         },
         body: payload,
-        timeoutMs: this.timeoutMs,
-      });
+      }, this.timeoutMs);
     } catch (err) {
       if (err.status) throw err;
       throw Object.assign(new Error(`无法连接到远程 Hub（${cleanOrigin}）：${err.message}`), { status: 502 });
@@ -443,11 +448,10 @@ export class RemoteHubManager {
     const [removed] = this.remotes.splice(idx, 1);
     this.#save();
     try {
-      const target = await resolveAndPinTarget(`${removed.origin}/api/auth/logout`, this.lookupFn);
-      await sendPinnedRequest(target, {
+      await requestRemote(`${removed.origin}/api/auth/logout`, this.lookupFn, {
         method: 'POST',
         headers: { Authorization: `Bearer ${removed.token}` },
-      });
+      }, this.timeoutMs);
     } catch {
       // Best-effort remote session revocation
     }
@@ -463,8 +467,6 @@ export class RemoteHubManager {
     }
 
     const targetUrl = `${remote.origin}${apiPath}${search || ''}`;
-    const target = await resolveAndPinTarget(targetUrl, this.lookupFn);
-
     const headers = {
       Authorization: `Bearer ${remote.token}`,
     };
@@ -479,7 +481,11 @@ export class RemoteHubManager {
 
     let upstream;
     try {
-      upstream = await sendPinnedRequest(target, { method: cleanMethod, headers, body: reqBody, timeoutMs: this.timeoutMs });
+      upstream = await requestRemote(targetUrl, this.lookupFn, {
+        method: cleanMethod,
+        headers,
+        body: reqBody,
+      }, this.timeoutMs);
     } catch (err) {
       if (err.status) throw err;
       throw Object.assign(new Error(`远程 Hub 请求失败：${err.message}`), { status: 502 });

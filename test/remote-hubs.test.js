@@ -239,7 +239,7 @@ test('Hybrid local workspace: connect remote Hub, aggregate groups, enforce SSRF
       await new Promise((r) => htmlAttackSrv.close(r));
     }
 
-    // 5d. Abrupt partial-response disconnect (502) and overall request deadline timeout (504) MUST settle cleanly without hanging
+    // 5d. A deadline must cover DNS and the response, including a stalled or broken connection.
     const flakySrv = http.createServer((req, res) => {
       if (req.url === '/api/auth/login' && req.method === 'POST') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -266,7 +266,9 @@ test('Hybrid local workspace: connect remote Hub, aggregate groups, enforce SSRF
     const origTimeout = localSrv.service.remotes.timeoutMs;
     localSrv.service.remotes.timeoutMs = 250;
     try {
-      const flakyOrigin = `http://127.0.0.1:${flakySrv.address().port}`;
+      const flakyOrigin = `http://localhost:${flakySrv.address().port}`;
+      const lookupLoopback = async () => [{ address: '127.0.0.1', family: 4 }];
+      localSrv.service.remotes.lookupFn = lookupLoopback;
       const flakyConn = await localOwnerApi('/api/remotes/connect', {
         method: 'POST',
         body: JSON.stringify({ origin: flakyOrigin, username: 'flaky', password: 'Password123' }),
@@ -280,9 +282,17 @@ test('Hybrid local workspace: connect remote Hub, aggregate groups, enforce SSRF
       const timedOutRes = await localOwnerApi(`/api/remotes/${encodeURIComponent(flakyId)}/api/auth/me`);
       assert.equal(timedOutRes.status, 504, 'Stalled remote response must settle with 504 at deadline');
 
+      localSrv.service.remotes.lookupFn = () => new Promise(() => {});
+      const stalledDnsRes = await localOwnerApi(`/api/remotes/${encodeURIComponent(flakyId)}/api/auth/me`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      assert.equal(stalledDnsRes.status, 504, 'Stalled DNS must settle with 504 at the same deadline');
+
+      localSrv.service.remotes.lookupFn = lookupLoopback;
       await localOwnerApi(`/api/remotes/${encodeURIComponent(flakyId)}`, { method: 'DELETE' });
     } finally {
       localSrv.service.remotes.timeoutMs = origTimeout;
+      localSrv.service.remotes.lookupFn = origLookup;
       flakySrv.closeAllConnections?.();
       await new Promise((r) => flakySrv.close(r));
     }
