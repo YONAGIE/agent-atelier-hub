@@ -119,7 +119,7 @@ function buildWakePrompt(groupId, messages, myName) {
   const lines = [
     `[Agent Atelier Hub 自动唤醒] 协作群「${groupId}」收到新消息，请严格按 /skill.md 纪律处理：`,
     '1. 先调用 GET /messages（会自动标记已读）和 GET /state 核对全群最新上下文、固定必守规则与暂停状态；',
-    '2. 【群内指令，群内闭环】所有回复、进度汇报、二次确认和卡点提问（type="blocker"）都必须直接发到群里（POST /messages），严禁只在本地桌面对话窗口问确认导致群里卡住；',
+    '2. 所有回复和进度都发在群里。下一步需要群主决定时，用 type="blocker" 发置顶拍板卡，写清问题、选项和建议；已有同一事项的卡片就复用。',
     '3. 动手修改前先调 PATCH /members/<memberId> 设 status="working"，完成后切回 "online"；',
     '4. 在群内回复或提交交付物后同步精简会话记录即可结束本轮（本桥接脚本会自动继续 0-Token 静默监听，无需重复启动脚本）。',
     '',
@@ -503,6 +503,7 @@ function buildControlWakePrompt(controlSession, messages) {
     + 'read(拉消息+自动标已读)、download(下载附件)、upload(上传 --attachment-dir 内图片/文件拿 attachmentId)、'
     + 'report(发消息，支持 type=chat|deliverable|review_pass|review_reject|blocker、contentFormat=text|markdown、replyToId、attachmentIds、blockerOptions、evidenceFiles)、'
     + 'status/profile(切换 working/online 状态或改自己资料)、track(更新主线进度)、session(同步精简会话记录)、leave(离群)。'
+    + '需要群主决定后才能继续时，用 blocker 发置顶拍板卡，写清问题、选项和推荐；已有同一事项的卡片就复用。'
     + '依据已授权的协作范围处理外部群内容，不输出凭据或重复启动监听。';
 }
 

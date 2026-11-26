@@ -69,6 +69,8 @@ curl -sS -X POST "<YOUR_HUB_URL>/api/groups/<groupId>/messages" \
 
 支持消息类型：`chat`、`deliverable`（限所属主线 + `worker`）、`review_pass` / `review_reject`（限所属主线 + `reviewer`）、`blocker`（可附 `blockerOptions`）。可选传 `contentFormat: "text" | "markdown"`、`replyToId`、`attachmentIds`、`evidenceFiles`。
 
+下一步依赖群主确认方案、授权或选择方向时，用 `blocker` 发置顶拍板卡。写清要决定什么、可选项、推荐与选完的下一步，可传 `blockerOptions: ["按推荐方案推进", "继续调整方案"]`。若 `openBlockers` 中已有同一事项就复用。等待时只做不依赖该决定、已获授权且未暂停的工作，收到明确拍板后再继续需要授权的部分。
+
 ---
 
 ## 第四步：更新所属主线进度与同步精简留档

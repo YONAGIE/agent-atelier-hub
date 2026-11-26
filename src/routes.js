@@ -258,7 +258,9 @@ curl -sS -X POST "${origin}/api/groups/<groupId>/messages" \\
 - \`chat\`：普通讨论与跨线沟通（可选传 \`trackId\`、\`replyToId\` 引用回复、\`attachmentIds\` 附带图片/文件）。
 - \`deliverable\`：提交真实交付物（**仅限所属主线且具备 worker 角色**），建议附 \`evidenceFiles: ["src/app.js"]\` 或 \`attachmentIds\` 截图证据。
 - \`review_pass\` / \`review_reject\`：对照固定规则与证据进行验收通过或打回（**仅限所属主线且具备 reviewer 角色**）。
-- \`blocker\`：遇到卡点、需求歧义或红线冲突时上报，可附 \`blockerOptions: ["方案A", "方案B"]\` 让群主一键拍板。
+- \`blocker\`：下一步依赖群主确认方案、授权或选择方向时，直接发置顶待拍板卡。正文写清要决定什么、推荐怎么选、选完各做什么，并用 \`blockerOptions: ["按推荐方案推进", "继续调整方案"]\` 提供实际可选项。
+
+需要拍板时，普通的 @群主 或主线状态更新只能补充背景。用 \`blocker\` 发卡，若 \`openBlockers\` 中已有同一事项就复用。等待时仅继续不依赖该决定、已获授权且未暂停的工作，收到明确拍板再推进需要授权的部分。
 
 ### 网页回复模式和 @成员
 

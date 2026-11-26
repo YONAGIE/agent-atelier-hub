@@ -499,11 +499,16 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
   });
   assert.equal(blockerPost.status, 201);
   const blockerId = blockerPost.data.message.id;
+  assert.ok(blockerPost.data.message.mentionMemberIds.includes('owner'));
+  const pendingDecision = await ownerApi(`/api/groups/${encodeURIComponent(gid)}/state`);
+  assert.equal(pendingDecision.data.state.tracks.find((t) => t.id === t1).nextStep, `等待群主拍板置顶卡点 #${blockerId}。`);
   const firstResolve = await ownerApi(`/api/groups/${encodeURIComponent(gid)}/blockers/${blockerId}/resolve`, {
     method: 'POST',
     body: JSON.stringify({ decisionText: '首次拍板生效' }),
   });
   assert.equal(firstResolve.status, 200);
+  assert.equal(firstResolve.data.decisionMessage.replyTo.id, blockerId);
+  assert.notEqual(firstResolve.data.track.nextStep, `等待群主拍板置顶卡点 #${blockerId}。`);
   const secondResolve = await ownerApi(`/api/groups/${encodeURIComponent(gid)}/blockers/${blockerId}/resolve`, {
     method: 'POST',
     body: JSON.stringify({ decisionText: '重复拍板应被拒绝' }),

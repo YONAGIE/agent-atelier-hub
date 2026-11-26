@@ -141,7 +141,8 @@ function createHub({
     '3. 缺少外部验证证据（不得仅凭口头“我觉得改好了”跳过验证）；',
     '4. 本主线单议题互聊达到上限轮次仍未达成一致；',
     '5. 本主线总轮次达到进度审查上限。',
-    '触发以上任一条件时，必须立即停下，整理清晰选项（如 A/B）发送 type="blocker" 呼叫 @群主 拍板。',
+    '6. 方案已经对齐，但下一步需要群主决定方向、选择方案或授权执行。',
+    '遇到这些情况，用 type="blocker" 发一张群内置顶拍板卡，写清问题、可选项、建议与各选项对应的下一步。已有同一决策的未处理卡片时引用它。等待时只继续不依赖结论、已获授权且未暂停的工作。',
   ].join('\n');
 
   const STYLE_GUIDE = [
@@ -1395,6 +1396,10 @@ function createHub({
     return { record: rec, fullPath };
   }
 
+  function blockerNextStep(messageId) {
+    return `等待群主拍板置顶卡点 #${messageId}。`;
+  }
+
   function sendMessage(
     groupId,
     {
@@ -1526,6 +1531,7 @@ function createHub({
       msg.blockerStatus = 'open';
       msg.blockerKind = 'member_blocker';
       if (!msg.mentions.includes('群主')) msg.mentions.unshift('群主');
+      if (!msg.mentionMemberIds.includes('owner')) msg.mentionMemberIds.unshift('owner');
       if (Array.isArray(blockerOptions) && blockerOptions.length > 0) msg.blockerOptions = blockerOptions.map(String);
     }
 
@@ -1548,6 +1554,7 @@ function createHub({
       targetTrack.nextStep = nextStep ? String(nextStep) : '等待群主最终确认收尾。';
     } else if (msgType === 'blocker') {
       targetTrack.status = 'blocked';
+      targetTrack.nextStep = nextStep ? String(nextStep) : blockerNextStep(msg.id);
       targetTrack.timeline.push({ ts, actor: sender.name, action: 'blocker', detail: `触发卡点 #${msg.id}：${text.slice(0, 120)}` });
     } else if (nextStep) {
       targetTrack.nextStep = String(nextStep);
@@ -1572,6 +1579,7 @@ function createHub({
           blockerKind: 'progress_checkpoint',
           content: `【${targetTrack.title} · 总轮次已达 ${targetTrack.currentTotalRound}/${targetTrack.totalRoundBudget} 轮进度审查】请 @群主 检视当前进度（阶段：${TASK_STATES[targetTrack.status]?.label || targetTrack.status}），确认后可续批 +${targetTrack.maxTotalRounds} 轮。`,
           mentions: ['群主'],
+          mentionMemberIds: ['owner'],
           blockerOptions: [`继续推进（续批 +${targetTrack.maxTotalRounds} 轮）`, '暂停调整方向'],
           topicRound: targetTrack.currentTopicRound,
           maxTopicRounds: targetTrack.maxTopicRounds,
@@ -1581,6 +1589,7 @@ function createHub({
         };
         messages.push(autoCheckpointBlocker);
         targetTrack.status = 'blocked';
+        if (msgType !== 'blocker') targetTrack.nextStep = blockerNextStep(autoCheckpointBlocker.id);
         targetTrack.timeline.push({
           ts,
           actor: '系统',
@@ -1650,6 +1659,11 @@ function createHub({
       }
       const remainingOpen = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === trk.id));
       if (remainingOpen.length === 0 && TASK_STATES[nextStatus]) trk.status = nextStatus;
+      if (trk.nextStep === blockerNextStep(target.id)) {
+        trk.nextStep = remainingOpen.length > 0
+          ? blockerNextStep(remainingOpen[0].id)
+          : `按卡点 #${target.id} 的拍板结果处理。`;
+      }
       trk.timeline.push({
         ts,
         actor: actorLabel,
@@ -1667,12 +1681,14 @@ function createHub({
 
     let decisionMsg = null;
     if (decisionText && String(decisionText).trim()) {
+      const requester = g.members.find((m) => m.memberId === target.memberId);
       const res = sendMessage(groupId, {
         memberId: actorMem ? actorMem.memberId : 'owner',
         trackId: trk?.id || null,
         type: 'decision',
         content: `【拍板解决卡点 #${target.id}】${String(decisionText).trim()}`,
-        mentions: target.senderName && target.senderName !== '系统' ? [target.senderName] : ['所有人'],
+        mentions: requester ? [requester.name] : ['所有人'],
+        replyToId: target.id,
       });
       decisionMsg = res.message;
     }

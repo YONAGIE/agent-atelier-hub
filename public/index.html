@@ -2143,6 +2143,7 @@ function renderGroupList() {
     const active = g.id === state.currentGroupId;
     const unread = !active ? Number(g.unreadCount || 0) : 0;
     const last = g.lastMessage ? `${g.lastMessage.senderName}：${g.lastMessage.content}` : g.goal;
+    const blockerLabel = g.myMemberId === 'owner' || g.isGroupAdmin ? '待拍板' : '卡点';
     const dots = (g.tracksSummary || []).map((t) => `<span class="dot-ind ${t.status === 'blocked' ? 'blocked' : t.status === 'reviewing' ? 'reviewing' : ''}" title="${esc(t.title)}"></span>`).join('');
     return `
       <div class="group-tile ${active ? 'active' : ''}" onclick="selectGroup('${esc(g.id)}', true)">
@@ -2717,12 +2718,12 @@ function renderStage(keepScroll) {
   }
 
   // Pinned Blocker Dock (independent signature so status/round polls never wipe user's typed decision!)
-  const scopedBlockers = state.selectedTrackId === 'ALL'
+  const canResolveBlockers = isGroupManager();
+  const scopedBlockers = canResolveBlockers || state.selectedTrackId === 'ALL'
     ? (openBlockers || [])
     : (openBlockers || []).filter((b) => !b.trackId || b.trackId === state.selectedTrackId);
-  const canResolveBlockers = isGroupManager();
   const blockerSig = JSON.stringify([
-    gid, canResolveBlockers, state.selectedTrackId,
+    gid, canResolveBlockers,
     scopedBlockers.map((b) => [b.id, b.content, b.contentFormat, b.blockerKind, b.blockerOptions, b.senderName, b.trackTitle]),
   ]);
 
