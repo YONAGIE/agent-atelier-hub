@@ -34,6 +34,14 @@ function writeJsonSecure(filePath, data) {
   try { fs.chmodSync(filePath, 0o600); } catch { /* ignore on Windows */ }
 }
 
+function isBlockedRemoteHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === '0.0.0.0' || host === '::' || host === 'metadata.google.internal') return true;
+  if (/^169\.254\./.test(host) || /^fe80:/i.test(host) || /^fc00:/i.test(host) || /^fd[0-9a-f]{2}:/i.test(host)) return true;
+  return false;
+}
+
 export function normalizeRemoteOrigin(rawUrl, selfOrigin = null) {
   let parsed;
   try {
@@ -46,6 +54,9 @@ export function normalizeRemoteOrigin(rawUrl, selfOrigin = null) {
   }
   if (parsed.username || parsed.password) {
     throw Object.assign(new Error('远程 Hub 地址中禁止嵌入用户名或密码'), { status: 400 });
+  }
+  if (isBlockedRemoteHost(parsed.hostname)) {
+    throw Object.assign(new Error('远程 Hub 地址指向受限制的链路本地或元数据地址，已拒绝连接'), { status: 400 });
   }
   if (selfOrigin && parsed.origin === selfOrigin) {
     throw Object.assign(new Error('不能把当前本地 Hub 自身添加为远程连接'), { status: 400 });
@@ -116,11 +127,15 @@ export class RemoteHubManager {
     try {
       res = await fetch(`${cleanOrigin}/api/auth/login`, {
         method: 'POST',
+        redirect: 'manual',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: cleanUser, password: cleanPass }),
       });
     } catch (err) {
       throw Object.assign(new Error(`无法连接到远程 Hub（${cleanOrigin}）：${err.message}`), { status: 502 });
+    }
+    if (res.status >= 300 && res.status < 400) {
+      throw Object.assign(new Error('远程 Hub 返回了重定向响应，已为保护凭证自动拦截'), { status: 502 });
     }
     const text = await res.text();
     let data = {};
@@ -163,6 +178,7 @@ export class RemoteHubManager {
     try {
       await fetch(`${removed.origin}/api/auth/logout`, {
         method: 'POST',
+        redirect: 'manual',
         headers: { Authorization: `Bearer ${removed.token}` },
       });
     } catch {
@@ -186,7 +202,7 @@ export class RemoteHubManager {
     const ct = request.headers.get('Content-Type');
     if (ct) headers['Content-Type'] = ct;
 
-    const init = { method: cleanMethod, headers };
+    const init = { method: cleanMethod, redirect: 'manual', headers };
     if (!['GET', 'HEAD'].includes(cleanMethod) && request.body) {
       init.body = await request.arrayBuffer();
     }
@@ -196,6 +212,9 @@ export class RemoteHubManager {
       upstream = await fetch(targetUrl, init);
     } catch (err) {
       throw Object.assign(new Error(`远程 Hub 请求失败：${err.message}`), { status: 502 });
+    }
+    if (upstream.status >= 300 && upstream.status < 400) {
+      throw Object.assign(new Error('远程 Hub 返回了重定向响应，已为保护凭证自动拦截'), { status: 502 });
     }
 
     const outHeaders = new Headers({

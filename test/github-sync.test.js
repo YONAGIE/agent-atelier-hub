@@ -891,3 +891,51 @@ test('NodeHubService commit-point fault injection: pre-baseline failure rolls ba
   rebootClean.dispose();
 });
 
+
+test('NodeHubService accounts-only backup restore: restores data/accounts.json with 0 groups cleanly and updates sync baseline', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const mock = createMockGitHub({ mode: 'zero-commit' });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-acconly-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-acconly-b-'));
+
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  });
+
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  };
+
+  // Seed instance A with ONLY an owner account (0 groups) and push to empty repo
+  const svcA = new NodeHubService({ dataDir: dirA, env });
+  await svcA.startupSync();
+  await svcA.run((hub) => hub.createAccount({
+    username: 'soloowner',
+    role: 'owner',
+    profile: { name: '独立群主', remark: '零群备份测试' },
+  }));
+  const pushed = await svcA.push();
+  assert.ok(!pushed.error);
+  assert.ok(mock.getBranchFiles('main')['data/accounts.json'], 'accounts.json must be pushed to remote');
+  svcA.dispose();
+
+  // Fresh instance B starts up and restores ONLY accounts.json (0 groups)
+  const svcB = new NodeHubService({ dataDir: dirB, env });
+  const restored = await svcB.startupSync();
+  assert.equal(restored.restored, true);
+  assert.equal(restored.emptyRemote, false);
+  assert.equal(svcB.hub().listGroups().length, 0);
+  const accs = svcB.hub().listAccounts();
+  assert.equal(accs.length, 1);
+  assert.equal(accs[0].username, 'soloowner');
+  assert.equal(accs[0].profile.name, '独立群主');
+  assert.equal((await svcB.status()).pending, 0, 'Sync baseline must include restored accounts.json with 0 pending');
+  svcB.dispose();
+});

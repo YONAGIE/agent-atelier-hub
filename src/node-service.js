@@ -56,6 +56,7 @@ function collectDataFiles(dataDir) {
 const SWAP_TX_FILENAME = '.hub-swap-tx.json';
 const SYNC_STATE_FILENAME = '.hub-sync-state.json';
 const BACKUP_DIR_PREFIX = '.groups-backup-';
+const ACCOUNTS_BACKUP_PREFIX = '.accounts-backup-';
 
 function isInsideDataDir(dataDir, targetPath) {
   if (!targetPath) return false;
@@ -115,6 +116,7 @@ export function recoverInterruptedSwap(dataDir) {
   const root = path.resolve(dataDir);
   if (!fs.existsSync(root)) return { recovered: false };
   const liveGroupsDir = path.join(root, 'groups');
+  const liveAccountsFile = path.join(root, 'accounts.json');
   const txPath = path.join(root, SWAP_TX_FILENAME);
   const syncStatePath = path.join(root, SYNC_STATE_FILENAME);
 
@@ -123,54 +125,72 @@ export function recoverInterruptedSwap(dataDir) {
     const currentState = readJsonSafe(syncStatePath);
     const backupDir = tx && isInsideDataDir(root, tx.backupDir) ? path.resolve(tx.backupDir) : null;
     const replacementDir = tx && isInsideDataDir(root, tx.replacementDir) ? path.resolve(tx.replacementDir) : null;
+    const accountsBackupFile = tx && isInsideDataDir(root, tx.accountsBackupFile) ? path.resolve(tx.accountsBackupFile) : null;
+    const replacementAccountsFile = tx && isInsideDataDir(root, tx.replacementAccountsFile) ? path.resolve(tx.replacementAccountsFile) : null;
+
+    const cleanupBackupFiles = () => {
+      if (backupDir && fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
+      if (accountsBackupFile && fs.existsSync(accountsBackupFile)) fs.rmSync(accountsBackupFile, { force: true });
+    };
+    const cleanupReplacementFiles = () => {
+      if (replacementDir && fs.existsSync(replacementDir)) fs.rmSync(replacementDir, { recursive: true, force: true });
+      if (replacementAccountsFile && fs.existsSync(replacementAccountsFile)) fs.rmSync(replacementAccountsFile, { force: true });
+    };
 
     if (tx?.state === 'committed') {
-      if (backupDir && fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
+      cleanupBackupFiles();
       fs.rmSync(txPath, { force: true });
       return { recovered: true, action: 'cleaned_committed_backup' };
     }
 
     if (tx?.state === 'applying_state') {
       if (isBaselineAlreadyAtOrBeyond(currentState, tx)) {
-        // Baseline was already durably committed (or even advanced further by subsequent local writes).
-        // NEVER overwrite the newer baseline and NEVER roll back live groups/.
-        if (backupDir && fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
-        if (replacementDir && fs.existsSync(replacementDir)) fs.rmSync(replacementDir, { recursive: true, force: true });
+        cleanupBackupFiles();
+        cleanupReplacementFiles();
         fs.rmSync(txPath, { force: true });
         return { recovered: true, action: 'kept_committed_or_newer_baseline' };
       }
       if (tx.nextSyncState && typeof tx.nextSyncState === 'object') {
-        // Directory was already swapped, baseline had not landed yet -> replay nextSyncState atomically.
         writeJsonAtomic(syncStatePath, tx.nextSyncState);
-        writeJsonAtomic(txPath, { state: 'committed', txId: tx.txId || null, backupDir, committedAt: new Date().toISOString() });
-        if (backupDir && fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
-        if (replacementDir && fs.existsSync(replacementDir)) fs.rmSync(replacementDir, { recursive: true, force: true });
+        writeJsonAtomic(txPath, { state: 'committed', txId: tx.txId || null, backupDir, accountsBackupFile, committedAt: new Date().toISOString() });
+        cleanupBackupFiles();
+        cleanupReplacementFiles();
         fs.rmSync(txPath, { force: true });
         return { recovered: true, action: 'replayed_sync_state' };
       }
       if (backupDir && fs.existsSync(backupDir)) {
         if (fs.existsSync(liveGroupsDir)) fs.rmSync(liveGroupsDir, { recursive: true, force: true });
         moveOrCopyDir(backupDir, liveGroupsDir);
-        fs.rmSync(txPath, { force: true });
-        return { recovered: true, action: 'rolled_back_missing_next_state' };
       }
+      if (accountsBackupFile && fs.existsSync(accountsBackupFile)) {
+        fs.rmSync(liveAccountsFile, { force: true });
+        moveOrCopyDir(accountsBackupFile, liveAccountsFile);
+      }
+      fs.rmSync(txPath, { force: true });
+      return { recovered: true, action: 'rolled_back_missing_next_state' };
     }
 
     // State is 'swapping' (or corrupt tx): only roll back if baseline was NOT already committed for this tx.
-    if (!isBaselineAlreadyAtOrBeyond(currentState, tx) && backupDir && fs.existsSync(backupDir)) {
-      if (fs.existsSync(liveGroupsDir)) {
-        fs.rmSync(liveGroupsDir, { recursive: true, force: true });
+    if (!isBaselineAlreadyAtOrBeyond(currentState, tx) && ((backupDir && fs.existsSync(backupDir)) || (accountsBackupFile && fs.existsSync(accountsBackupFile)))) {
+      if (backupDir && fs.existsSync(backupDir)) {
+        if (fs.existsSync(liveGroupsDir)) fs.rmSync(liveGroupsDir, { recursive: true, force: true });
+        moveOrCopyDir(backupDir, liveGroupsDir);
       }
-      moveOrCopyDir(backupDir, liveGroupsDir);
-      if (replacementDir && fs.existsSync(replacementDir)) {
-        fs.rmSync(replacementDir, { recursive: true, force: true });
+      if (accountsBackupFile && fs.existsSync(accountsBackupFile)) {
+        fs.rmSync(liveAccountsFile, { force: true });
+        moveOrCopyDir(accountsBackupFile, liveAccountsFile);
       }
+      cleanupReplacementFiles();
       fs.rmSync(txPath, { force: true });
       return { recovered: true, action: 'rolled_back_from_tx' };
     }
 
     if (!fs.existsSync(liveGroupsDir) && replacementDir && fs.existsSync(replacementDir)) {
       moveOrCopyDir(replacementDir, liveGroupsDir);
+      if (replacementAccountsFile && fs.existsSync(replacementAccountsFile)) {
+        fs.rmSync(liveAccountsFile, { force: true });
+        moveOrCopyDir(replacementAccountsFile, liveAccountsFile);
+      }
       if (tx?.nextSyncState && typeof tx.nextSyncState === 'object' && !isBaselineAlreadyAtOrBeyond(currentState, tx)) {
         writeJsonAtomic(syncStatePath, tx.nextSyncState);
       }
@@ -178,8 +198,8 @@ export function recoverInterruptedSwap(dataDir) {
       return { recovered: true, action: 'completed_from_replacement' };
     }
 
-    if (backupDir && fs.existsSync(backupDir) && isBaselineAlreadyAtOrBeyond(currentState, tx)) {
-      fs.rmSync(backupDir, { recursive: true, force: true });
+    if (isBaselineAlreadyAtOrBeyond(currentState, tx)) {
+      cleanupBackupFiles();
     }
     fs.rmSync(txPath, { force: true });
   }
@@ -213,14 +233,17 @@ export function recoverInterruptedSwap(dataDir) {
  *    the `committed` marker or cleaning `backupDir`/`txPath` MUST NEVER roll back `liveGroupsDir` — next boot sees
  *    `stateSeq`/`restoreTxId` already committed and finishes cleanup without touching live data or overwriting newer baselines.
  */
-function commitRestoreTransaction(dataDir, { replacementDir = null, swapDirectory = true, nextSyncState = null, hooks = {} } = {}) {
+function commitRestoreTransaction(dataDir, { replacementDir = null, replacementAccountsFile = null, swapDirectory = true, nextSyncState = null, hooks = {} } = {}) {
   const root = path.resolve(dataDir);
   const liveGroupsDir = path.join(root, 'groups');
+  const liveAccountsFile = path.join(root, 'accounts.json');
   const txPath = path.join(root, SWAP_TX_FILENAME);
   const syncStatePath = path.join(root, SYNC_STATE_FILENAME);
   const txId = nextSyncState?.restoreTxId || `tx_${Date.now()}_${randomBytes(4).toString('hex')}`;
   const backupDir = path.join(root, `${BACKUP_DIR_PREFIX}${process.pid}-${Date.now()}`);
+  const accountsBackupFile = path.join(root, `${ACCOUNTS_BACKUP_PREFIX}${process.pid}-${Date.now()}.json`);
   const hadLive = swapDirectory && fs.existsSync(liveGroupsDir);
+  const hadLiveAccounts = swapDirectory && fs.existsSync(liveAccountsFile);
 
   const writeBaseline = hooks.writeSyncState || writeJsonAtomic;
   const writeTx = hooks.writeTx || writeJsonAtomic;
@@ -234,13 +257,16 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, swapDirector
   // === PHASE A: BEFORE COMMIT POINT (rollback-safe) ===
   let baselineCommitted = false;
   let movedOldToBackup = false;
+  let movedOldAccountsToBackup = false;
   try {
     writeTx(txPath, {
       state: 'swapping',
       txId,
       backupDir: hadLive ? backupDir : null,
       replacementDir: replacementDir ? path.resolve(replacementDir) : null,
-      targetEmpty: !replacementDir,
+      accountsBackupFile: hadLiveAccounts ? accountsBackupFile : null,
+      replacementAccountsFile: replacementAccountsFile ? path.resolve(replacementAccountsFile) : null,
+      targetEmpty: !replacementDir && !replacementAccountsFile,
       nextSyncState,
       startedAt: new Date().toISOString(),
     });
@@ -252,13 +278,22 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, swapDirector
     if (replacementDir && fs.existsSync(replacementDir)) {
       moveOrCopyDir(replacementDir, liveGroupsDir);
     }
+    if (hadLiveAccounts) {
+      moveOrCopyDir(liveAccountsFile, accountsBackupFile);
+      movedOldAccountsToBackup = true;
+    }
+    if (replacementAccountsFile && fs.existsSync(replacementAccountsFile)) {
+      moveOrCopyDir(replacementAccountsFile, liveAccountsFile);
+    }
     if (nextSyncState) {
       writeTx(txPath, {
         state: 'applying_state',
         txId,
         backupDir: hadLive ? backupDir : null,
         replacementDir: null,
-        targetEmpty: !replacementDir,
+        accountsBackupFile: hadLiveAccounts ? accountsBackupFile : null,
+        replacementAccountsFile: null,
+        targetEmpty: !replacementDir && !replacementAccountsFile,
         nextSyncState,
         swappedAt: new Date().toISOString(),
       });
@@ -273,6 +308,10 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, swapDirector
           fs.rmSync(liveGroupsDir, { recursive: true, force: true });
           if (fs.existsSync(backupDir)) moveOrCopyDir(backupDir, liveGroupsDir);
         }
+        if (movedOldAccountsToBackup) {
+          fs.rmSync(liveAccountsFile, { force: true });
+          if (fs.existsSync(accountsBackupFile)) moveOrCopyDir(accountsBackupFile, liveAccountsFile);
+        }
         fs.rmSync(txPath, { force: true });
       } catch {
         // Leave tx/backup in place so next-boot recoverInterruptedSwap() completes rollback.
@@ -281,13 +320,14 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, swapDirector
     }
   }
 
-  // === PHASE B: AFTER COMMIT POINT (NEVER roll back liveGroupsDir!) ===
+  // === PHASE B: AFTER COMMIT POINT (NEVER roll back liveGroupsDir or liveAccountsFile!) ===
   const cleanupWarnings = [];
   try {
     writeTx(txPath, {
       state: 'committed',
       txId,
       backupDir: hadLive ? backupDir : null,
+      accountsBackupFile: hadLiveAccounts ? accountsBackupFile : null,
       committedAt: new Date().toISOString(),
     });
   } catch (err) {
@@ -296,6 +336,9 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, swapDirector
   try {
     if (hadLive && fs.existsSync(backupDir)) {
       removePath(backupDir, { recursive: true, force: true });
+    }
+    if (hadLiveAccounts && fs.existsSync(accountsBackupFile)) {
+      removePath(accountsBackupFile, { force: true });
     }
   } catch (err) {
     cleanupWarnings.push(`remove_backup: ${err.message}`);
@@ -515,12 +558,14 @@ export class NodeHubService {
     try {
       const inspection = await this.github.inspect();
       const localGroups = this.hub().listGroups();
+      const localAccounts = this.hub().listAccounts();
+      const localHasData = localGroups.length > 0 || localAccounts.length > 0;
 
-      if (!inspection.hasGroups) {
-        // Case 1: Remote has a real committed empty snapshot (e.g., last group was deleted on another instance).
+      if (!inspection.hasData) {
+        // Case 1: Remote has a real committed empty snapshot (e.g., last group/accounts were deleted on another instance).
         if (!inspection.emptyRepo) {
           const hadSyncedBefore = this.syncedCommit !== null || this.syncedDigests.size > 0;
-          if (manual && localGroups.length > 0 && !hadSyncedBefore) {
+          if (manual && localHasData && !hadSyncedBefore) {
             this.syncMeta.emptyRemote = true;
             this.syncMeta.lastPullAt = new Date().toISOString();
             this.syncMeta.lastError = null;
@@ -529,11 +574,11 @@ export class NodeHubService {
               restored: false,
               emptyRemote: true,
               skipped: true,
-              reason: '远端私库目前暂无群组备份，已保留本地数据（如需上传请点击“立即同步”）',
+              reason: '远端私库目前暂无可恢复备份，已保留本地数据（如需上传请点击“立即同步”）',
             };
           }
           const now = new Date().toISOString();
-          const shouldClearLocal = hadSyncedBefore && localGroups.length > 0;
+          const shouldClearLocal = hadSyncedBefore && localHasData;
           const nextSeq = this.stateSeq + 1;
           const restoreTxId = `tx_${Date.now()}_${randomBytes(4).toString('hex')}`;
           const nextSyncState = {
@@ -550,6 +595,7 @@ export class NodeHubService {
           };
           commitRestoreTransaction(this.dataDir, {
             replacementDir: null,
+            replacementAccountsFile: null,
             swapDirectory: shouldClearLocal,
             nextSyncState,
             hooks: this.txHooks,
@@ -558,8 +604,7 @@ export class NodeHubService {
           this.syncedCommit = inspection.head;
           this.syncedDigests.clear();
           this.pendingPaths.clear();
-          if (!hadSyncedBefore && localGroups.length > 0 && !manual) {
-            // First time connecting an existing local workspace to a README-only empty repo.
+          if (!hadSyncedBefore && localHasData && !manual) {
             this.#refreshPendingFromDisk();
           }
           this.syncMeta.ready = true;
@@ -573,7 +618,7 @@ export class NodeHubService {
         }
 
         // Case 2: Remote is a true 0-commit empty repository.
-        if (manual && localGroups.length > 0) {
+        if (manual && localHasData) {
           this.syncMeta.emptyRemote = true;
           this.syncMeta.lastPullAt = new Date().toISOString();
           this.syncMeta.lastError = null;
@@ -588,7 +633,7 @@ export class NodeHubService {
         this.syncedCommit = null;
         this.syncedDigests.clear();
         this.pendingPaths.clear();
-        if (localGroups.length > 0) {
+        if (localHasData) {
           this.#refreshPendingFromDisk();
         }
         this.syncMeta.ready = true;
@@ -599,7 +644,7 @@ export class NodeHubService {
         return { restored: true, emptyRemote: true, emptyRepo: true, pulled: 0 };
       }
 
-      // Case 3: Remote has group data -> stage, validate, then atomically commit directory swap + new sync baseline.
+      // Case 3: Remote has group and/or account data -> stage, validate, then atomically commit groups/ + accounts.json + sync baseline.
       const stageDir = path.join(this.dataDir, `.restore-${process.pid}-${Date.now()}`);
       fs.mkdirSync(stageDir, { recursive: true });
       const nextDigests = new Map();
@@ -615,7 +660,9 @@ export class NodeHubService {
           nextDigests.set(file.path, sha256Hex(bytes));
         }
         const stageHub = core.createHub({ dataDir: stageDir });
-        if (!stageHub.listGroups().length) throw new Error('恢复的群组文件无法读取');
+        if (!stageHub.listGroups().length && !stageHub.listAccounts().length) {
+          throw new Error('恢复的备份文件无法读取');
+        }
 
         const stageGroupsDir = path.join(stageDir, 'groups');
         const stageAccountsFile = path.join(stageDir, 'accounts.json');
@@ -634,14 +681,12 @@ export class NodeHubService {
           lastSyncAt: this.syncMeta.lastSyncAt,
         };
         commitRestoreTransaction(this.dataDir, {
-          replacementDir: stageGroupsDir,
+          replacementDir: fs.existsSync(stageGroupsDir) ? stageGroupsDir : null,
+          replacementAccountsFile: fs.existsSync(stageAccountsFile) ? stageAccountsFile : null,
           swapDirectory: true,
           nextSyncState,
           hooks: this.txHooks,
         });
-        if (fs.existsSync(stageAccountsFile)) {
-          fs.copyFileSync(stageAccountsFile, path.join(this.dataDir, 'accounts.json'));
-        }
         this.stateSeq = nextSeq;
       } finally {
         fs.rmSync(stageDir, { recursive: true, force: true });
@@ -818,6 +863,88 @@ export class NodeHubService {
       delete this.state.memberTokens[`${groupId}::${cid}`];
     }
     this.#saveRuntimeState();
+  }
+
+  revokeLegacyHumanPasscodeAndSessions(groupId, memberId) {
+    for (const [k, v] of Object.entries(this.state.humanPasscodes)) {
+      if (v.groupId === groupId && v.memberId === memberId) delete this.state.humanPasscodes[k];
+    }
+    for (const [k, v] of Object.entries(this.state.humanSessions)) {
+      if (v.groupId === groupId && v.memberId === memberId) delete this.state.humanSessions[k];
+    }
+    this.#saveRuntimeState();
+  }
+
+  async redeemHumanInviteCard(code, opts = {}) {
+    if (!this.syncMeta.ready || this.restoring) {
+      if (!this.github.enabled) {
+        this.syncMeta.ready = true;
+      } else {
+        const restored = await this.startupSync();
+        if (!this.syncMeta.ready) throw unavailable(restored?.error || '正在从 GitHub 私库初始化或恢复，请稍后重试');
+      }
+    }
+    // Synchronous atomic block (zero awaits) ensures concurrent single-use redeems can never double-grant!
+    const cleanCode = String(code || '').trim().toUpperCase();
+    const card = this.getHumanInviteCard(cleanCode);
+    if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
+    const hub = this.hub();
+    if (!hub.getGroup(card.groupId)) throw Object.assign(new Error('目标群组不存在或已解散'), { status: 404 });
+
+    let result;
+    if (opts.mode === 'register') {
+      if (hub.findAccountByUsername(opts.username)) {
+        throw Object.assign(new Error(`账号「${opts.username}」已被占用，若这是你的账号请切换「已有账号登录入群」`), { status: 409 });
+      }
+      const acc = hub.createAccount({
+        username: opts.username,
+        role: 'member',
+        profile: { name: opts.displayName, avatar: opts.avatar || null, remark: opts.remark || '' },
+      });
+      const joined = hub.joinGroup(card.groupId, {
+        accountId: acc.accountId,
+        name: acc.profile.name,
+        avatar: acc.profile.avatar,
+        remark: acc.profile.remark || '协作群成员',
+        clientType: 'human',
+        isHuman: true,
+        isGroupAdmin: card.isGroupAdmin,
+        roles: ['worker'],
+        invitedBy: card.createdBy || 'owner',
+        initialStatus: 'online',
+      });
+      this.setAccountPasswordHash(acc.accountId, opts.passwordHash);
+      this.consumeHumanInviteCard(cleanCode);
+      result = { groupId: card.groupId, account: acc, member: joined.member };
+    } else {
+      const acc = hub.getAccount(opts.existingAccountId);
+      if (!acc) throw Object.assign(new Error('账号不存在'), { status: 401 });
+      let member = null;
+      if (acc.role !== 'owner') {
+        const joined = hub.joinGroup(card.groupId, {
+          accountId: acc.accountId,
+          name: acc.profile?.name || acc.username,
+          avatar: acc.profile?.avatar || null,
+          remark: acc.profile?.remark || '协作群成员',
+          clientType: 'human',
+          isHuman: true,
+          isGroupAdmin: card.isGroupAdmin,
+          roles: ['worker'],
+          invitedBy: card.createdBy || 'owner',
+          initialStatus: 'online',
+        });
+        member = joined.member;
+      }
+      this.consumeHumanInviteCard(cleanCode);
+      result = { groupId: card.groupId, account: acc, member };
+    }
+
+    this.broadcast({ groupId: result.groupId, kind: 'member_joined' });
+    if (this.github.enabled) {
+      this.#refreshPendingFromDisk();
+      if (this.pendingPaths.size > 0) this.#schedulePush(2500);
+    }
+    return result;
   }
 
   revokeGroupAccess(groupId) {
@@ -1130,9 +1257,28 @@ export class NodeHubService {
     return true;
   }
 
+  canClientReceiveEvent(client, change) {
+    if (!change || !client) return false;
+    if (client.isOwner) return true;
+    const targetGid = change.groupId;
+    if (!targetGid || targetGid === '*') return true;
+    if (client.groupId && client.groupId !== '*') {
+      return client.groupId === targetGid;
+    }
+    if (client.accountId) {
+      try {
+        return Boolean(this.hub().findAccountMembership(targetGid, client.accountId));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   broadcast(change) {
     const data = encoder.encode('event: hub_update\ndata: ' + JSON.stringify({ ...change, ts: new Date().toISOString() }) + '\n\n');
     for (const client of this.clients) {
+      if (!this.canClientReceiveEvent(client, change)) continue;
       try {
         if (client.controller.desiredSize <= 0) client.close();
         else client.controller.enqueue(data);
@@ -1272,7 +1418,7 @@ export class NodeHubService {
     });
   }
 
-  events(request, { memberId = null, groupId = null } = {}) {
+  events(request, { memberId = null, groupId = null, isOwner = false, accountId = null } = {}) {
     let client;
     const stream = new ReadableStream({
       start: controller => {
@@ -1290,7 +1436,7 @@ export class NodeHubService {
           if (controller.desiredSize > 0) controller.enqueue(encoder.encode(': ping\n\n'));
         }, 25_000);
         timer.unref?.();
-        client = { controller, timer, close, memberId, groupId: groupId || '*' };
+        client = { controller, timer, close, memberId, groupId: groupId || '*', isOwner: Boolean(isOwner), accountId: accountId || null };
         this.clients.add(client);
         if (memberId) this.touchHumanPresence(groupId, memberId);
         request?.signal?.addEventListener('abort', close, { once: true });

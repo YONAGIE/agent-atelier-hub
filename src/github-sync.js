@@ -229,9 +229,12 @@ export class GitHubSync {
     const snap = await this.#snapshot();
     const files = snap.files.map(({ path, sha, size }) => ({ path, sha, size }));
     const hasGroups = files.some(file => /^data\/groups\/[^/]+\/meta\.json$/u.test(file.path));
+    const hasAccounts = files.some(file => file.path === 'data/accounts.json');
     return {
       emptyRepo: snap.emptyRepo,
       hasGroups,
+      hasAccounts,
+      hasData: hasGroups || hasAccounts,
       head: snap.head || null,
       files,
     };

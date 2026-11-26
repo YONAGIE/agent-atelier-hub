@@ -122,7 +122,7 @@ test('Hybrid local workspace: connect remote Hub, aggregate groups, enforce SSRF
     assert.equal(remoteSend.status, 201);
     assert.equal(remoteSend.data.message.senderName, '小明');
 
-    // 5. Security red lines: SSRF / non-allowlisted endpoints & path traversal MUST be rejected
+    // 5. Security red lines: SSRF / metadata host / redirect refusal / non-allowlisted endpoints & path traversal
     assert.equal((await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/sync`, { method: 'POST', body: '{}' })).status, 403);
     assert.equal((await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/groups/..%2Fauth%2Fme`)).status, 403);
     assert.equal((await localOwnerApi('/api/remotes/rem_nonexistent/api/groups')).status, 404);
@@ -130,6 +130,28 @@ test('Hybrid local workspace: connect remote Hub, aggregate groups, enforce SSRF
       method: 'POST',
       body: JSON.stringify({ origin: localSrv.baseUrl, username: 'xiaoming', password: 'abc' }),
     })).status, 400, 'Must reject connecting local Hub to itself');
+    assert.equal((await localOwnerApi('/api/remotes/connect', {
+      method: 'POST',
+      body: JSON.stringify({ origin: 'http://169.254.169.254', username: 'xiaoming', password: 'abc' }),
+    })).status, 400, 'Must block link-local / cloud metadata addresses');
+
+    // Redirect refusal test: spin up a mock server returning 302 on /api/auth/login
+    const http = require('node:http');
+    const redirSrv = http.createServer((req, res) => {
+      res.writeHead(302, { Location: 'http://127.0.0.1:9/steal' });
+      res.end();
+    });
+    await new Promise((r) => redirSrv.listen(0, '127.0.0.1', r));
+    try {
+      const redirOrigin = `http://127.0.0.1:${redirSrv.address().port}`;
+      const redirTry = await localOwnerApi('/api/remotes/connect', {
+        method: 'POST',
+        body: JSON.stringify({ origin: redirOrigin, username: 'xiaoming', password: 'abc' }),
+      });
+      assert.equal(redirTry.status, 502, 'Must refuse automatic redirect when connecting remote Hub');
+    } finally {
+      await new Promise((r) => redirSrv.close(r));
+    }
 
     // 6. Immediate revocation when removed from online group: local proxy loses access immediately
     assert.equal((await remoteOwnerApi(`/api/groups/${encodeURIComponent(remoteGroup)}/members/${xmMemberId}`, { method: 'DELETE' })).status, 200);

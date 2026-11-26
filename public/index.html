@@ -2462,11 +2462,41 @@ async function fetchHumanInviteCards(groupId) {
 
 async function loadGroupDetail(groupId, keepScroll) {
   const seq = ++state.detailReqSeq;
-  const [data, invites, humanCards] = await Promise.all([
-    api(groupApiUrl(groupId)),
-    fetchInvites(groupId),
-    fetchHumanInviteCards(groupId),
-  ]);
+  let data, invites, humanCards;
+  try {
+    [data, invites, humanCards] = await Promise.all([
+      api(groupApiUrl(groupId)),
+      fetchInvites(groupId),
+      fetchHumanInviteCards(groupId),
+    ]);
+  } catch (e) {
+    if (seq !== state.detailReqSeq || groupId !== state.currentGroupId) return;
+    if (e?.status === 401 || e?.status === 403 || e?.status === 404) {
+      state.groupLoading = false;
+      state.currentGroupId = null;
+      state.currentGroup = null;
+      state.isOwner = state.localIsOwner;
+      state.isGroupAdmin = false;
+      state.canManageGroup = false;
+      state.lastHeaderSig = '';
+      state.lastBlockerSig = '';
+      state.lastMsgSig = '';
+      state.lastInspectorSig = '';
+      $('blockerDock').classList.add('hidden');
+      $('blockerDock').innerHTML = '';
+      $('msgList').innerHTML = '';
+      $('inspectorBody').innerHTML = '';
+      $('studioShell').classList.remove('mobile-in-chat');
+      updateGroupMoreVisibility();
+      showToast(e.message || '已失去该群访问权限', true);
+      await loadGroups();
+      if (state.groups.length > 0 && !isMobile()) {
+        await selectGroup(state.groups[0].id, false);
+      }
+      return;
+    }
+    throw e;
+  }
   if (seq !== state.detailReqSeq || groupId !== state.currentGroupId) return;
   state.groupLoading = false;
   $('sendBtn').disabled = false;

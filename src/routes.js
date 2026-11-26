@@ -705,7 +705,7 @@ async function handleRequest(request, env, service) {
     });
   }
 
-  // Public human invite card redeem (register new account OR login existing account to join without resetting profile)
+  // Public human invite card redeem (atomic check + consume + account/member write)
   if (method === 'POST' && pathname === '/api/human-invites/redeem') {
     const address = clientAddress(request);
     if (!await service.allowLogin(`hinv:${address}`)) {
@@ -714,8 +714,6 @@ async function handleRequest(request, env, service) {
     const body = await readJson(request, 64 * 1024);
     const code = String(body.code || '').trim().toUpperCase();
     if (!code) throw new RouteError(400, '缺少邀请码');
-    const card = service.getHumanInviteCard(code);
-    if (!card) throw new RouteError(410, '邀请卡片无效、已过期或已用完');
     const mode = body.mode === 'login' ? 'login' : 'register';
     const username = normalizeUsername(body.username);
     const password = String(body.password || '');
@@ -724,44 +722,29 @@ async function handleRequest(request, env, service) {
       validatePassword(password);
       const displayName = String(body.name || '').trim();
       if (!displayName) throw new RouteError(400, '请填写你的昵称');
-      const existingAcc = await service.run((hub) => hub.findAccountByUsername(username));
-      if (existingAcc) throw new RouteError(409, `账号「${username}」已被占用，若这是你的账号请切换「已有账号登录入群」`);
+      // Pre-check card and hash password BEFORE entering synchronous atomic transaction
+      if (!service.getHumanInviteCard(code)) throw new RouteError(410, '邀请卡片无效、已过期或已用完');
       const passwordHash = await hashPassword(password);
-      const out = await service.run((hub) => {
-        requireGroup(hub, card.groupId);
-        const acc = hub.createAccount({
-          username,
-          role: 'member',
-          profile: { name: displayName, avatar: body.avatar || null, remark: String(body.remark || '').trim() },
-        });
-        const joined = hub.joinGroup(card.groupId, {
-          accountId: acc.accountId,
-          name: acc.profile.name,
-          avatar: acc.profile.avatar,
-          remark: acc.profile.remark || '协作群成员',
-          clientType: 'human',
-          isHuman: true,
-          isGroupAdmin: card.isGroupAdmin,
-          roles: ['worker'],
-          invitedBy: card.createdBy || 'owner',
-          initialStatus: 'online',
-        });
-        return { account: acc, member: joined.member };
-      }, { changed: { groupId: card.groupId, kind: 'member_joined' } });
-      await service.setAccountPasswordHash(out.account.accountId, passwordHash);
-      service.consumeHumanInviteCard(code);
+      const out = await service.redeemHumanInviteCard(code, {
+        mode: 'register',
+        username,
+        passwordHash,
+        displayName,
+        avatar: body.avatar || null,
+        remark: String(body.remark || '').trim(),
+      });
       const token = 'acc.' + newToken();
       await service.createAccountSession(hex(await digest(token)), out.account.accountId, out.account.role, Date.now() + OWNER_SESSION_SECONDS * 1000);
       return json(201, {
         ok: true,
-        groupId: card.groupId,
+        groupId: out.groupId,
         account: out.account,
         member: out.member,
         token,
       }, { 'Set-Cookie': ownerCookie(token, secure) });
     }
 
-    // Existing account login + join group (keeps account profile intact!)
+    // Existing account login + atomic join group (keeps account profile intact!)
     if (!password) throw new RouteError(400, '请输入密码');
     const acc = await service.run((hub) => hub.findAccountByUsername(username));
     if (!acc) throw new RouteError(401, '账号或密码错误');
@@ -770,33 +753,17 @@ async function handleRequest(request, env, service) {
       throw new RouteError(403, '该账号尚未在当前实例设置密码，请联系群主获取重设链接');
     }
     if (!await verifyPassword(password, storedHash)) throw new RouteError(401, '账号或密码错误');
-    let joinedMember = null;
-    if (acc.role !== 'owner') {
-      const joined = await service.run((hub) => {
-        requireGroup(hub, card.groupId);
-        return hub.joinGroup(card.groupId, {
-          accountId: acc.accountId,
-          name: acc.profile?.name || acc.username,
-          avatar: acc.profile?.avatar || null,
-          remark: acc.profile?.remark || '协作群成员',
-          clientType: 'human',
-          isHuman: true,
-          isGroupAdmin: card.isGroupAdmin,
-          roles: ['worker'],
-          invitedBy: card.createdBy || 'owner',
-          initialStatus: 'online',
-        });
-      }, { changed: { groupId: card.groupId, kind: 'member_joined' } });
-      joinedMember = joined.member;
-    }
-    service.consumeHumanInviteCard(code);
+    const out = await service.redeemHumanInviteCard(code, {
+      mode: 'login',
+      existingAccountId: acc.accountId,
+    });
     const token = 'acc.' + newToken();
-    await service.createAccountSession(hex(await digest(token)), acc.accountId, acc.role, Date.now() + OWNER_SESSION_SECONDS * 1000);
+    await service.createAccountSession(hex(await digest(token)), out.account.accountId, out.account.role, Date.now() + OWNER_SESSION_SECONDS * 1000);
     return json(200, {
       ok: true,
-      groupId: card.groupId,
-      account: acc,
-      member: joinedMember,
+      groupId: out.groupId,
+      account: out.account,
+      member: out.member,
       token,
     }, { 'Set-Cookie': ownerCookie(token, secure) });
   }
@@ -951,6 +918,7 @@ async function handleRequest(request, env, service) {
       return { account: acc, member: updated };
     }, { changed: { groupId: humanSession.groupId, kind: 'member_updated' } });
     await service.setAccountPasswordHash(out.account.accountId, passwordHash);
+    service.revokeLegacyHumanPasscodeAndSessions(humanSession.groupId, humanSession.memberId);
     const token = 'acc.' + newToken();
     await service.createAccountSession(hex(await digest(token)), out.account.accountId, 'member', Date.now() + OWNER_SESSION_SECONDS * 1000);
     return json(200, { ok: true, account: out.account, member: out.member, token }, { 'Set-Cookie': ownerCookie(token, secure) });
@@ -1005,6 +973,8 @@ async function handleRequest(request, env, service) {
       throw new RouteError(403, '单会话凭证请直接轮询所属群的 /messages 与 /state 接口');
     }
     return service.events(request, {
+      isOwner: owner || hasAgentKey,
+      accountId: memberAccount ? memberAccount.accountId : null,
       memberId: owner ? 'owner' : (memberAccount ? memberAccount.accountId : (humanSession ? humanSession.memberId : null)),
       groupId: humanSession ? humanSession.groupId : '*',
     });

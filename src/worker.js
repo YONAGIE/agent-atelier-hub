@@ -104,12 +104,11 @@ export class HubRoomDO extends DurableObject {
         await this.alarmAfter(25_000);
         const inspection = await this.github.inspect();
         const files = inspection.files;
-        if (!inspection.hasGroups) {
+        if (!inspection.hasData) {
           const hadReady = this.meta('ready') === true;
-          const localHasGroups = hadReady && this.hub('live').listGroups().length > 0;
-          if (manual && localHasGroups) {
-            // Manual pull on an empty remote must not wipe existing local groups unexpectedly;
-            // allow clean clear only if remote explicitly has no groups AND local is also empty.
+          const localHasData = hadReady && (this.hub('live').listGroups().length > 0 || this.hub('live').listAccounts().length > 0);
+          if (manual && localHasData) {
+            // Manual pull on an empty remote must not wipe existing local data unexpectedly;
             this.ctx.storage.transactionSync(() => {
               this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
               this.sql.exec('DELETE FROM restore_files');
@@ -123,14 +122,14 @@ export class HubRoomDO extends DurableObject {
               restored: false,
               emptyRemote: true,
               skipped: true,
-              reason: '远端私库目前暂无群组备份，已保留本地数据（如需将本地同步到私库请点击“立即同步”）',
+              reason: '远端私库目前暂无可恢复备份，已保留本地数据（如需将本地同步到私库请点击“立即同步”）',
             };
           }
-          // Fresh blank startup on a 0-commit repo or a valid empty snapshot (no data/groups/*/meta.json).
+          // Fresh blank startup on a 0-commit repo or a valid empty snapshot.
           this.ctx.storage.transactionSync(() => {
             this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
             this.sql.exec('DELETE FROM restore_files');
-            if (!localHasGroups) {
+            if (!localHasData) {
               this.sql.exec("DELETE FROM files WHERE scope = 'live'");
               this.sql.exec("DELETE FROM chunks WHERE scope = 'live'");
             }
@@ -167,7 +166,10 @@ export class HubRoomDO extends DurableObject {
         await this.alarmAfter(1000);
         return { restored: false, remaining };
       }
-      if (!this.hub('incoming').listGroups().length) throw new Error('恢复的群组文件无法读取');
+      const incomingHub = this.hub('incoming');
+      if (!incomingHub.listGroups().length && !incomingHub.listAccounts().length) {
+        throw new Error('恢复的备份文件无法读取');
+      }
       this.ctx.storage.transactionSync(() => {
         this.sql.exec("DELETE FROM files WHERE scope = 'live'");
         this.sql.exec("INSERT INTO files SELECT 'live', path, size, digest FROM files WHERE scope = 'incoming'");
@@ -307,6 +309,84 @@ export class HubRoomDO extends DurableObject {
     for (const cid of cascadedIds) {
       this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, cid);
     }
+  }
+
+  revokeLegacyHumanPasscodeAndSessions(groupId, memberId) {
+    this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ? AND member_id = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM human_sessions WHERE group_id = ? AND member_id = ?', groupId, memberId);
+  }
+
+  async redeemHumanInviteCard(code, opts = {}) {
+    if (!this.meta('ready') || this.meta('restoring')) {
+      if (!this.github.enabled) {
+        this.setMeta('ready', true);
+      } else {
+        const restored = await this.restore();
+        if (!restored.restored) throw unavailable(restored.error || '正在从 GitHub 私库初始化或恢复，请稍后重试');
+      }
+    }
+    const cleanCode = String(code || '').trim().toUpperCase();
+    let result;
+    this.ctx.storage.transactionSync(() => {
+      const card = this.getHumanInviteCard(cleanCode);
+      if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
+      const hub = this.hub();
+      const group = hub.getGroup(card.groupId);
+      if (!group) throw Object.assign(new Error('目标群组不存在或已解散'), { status: 404 });
+
+      if (opts.mode === 'register') {
+        if (hub.findAccountByUsername(opts.username)) {
+          throw Object.assign(new Error(`账号「${opts.username}」已被占用，若这是你的账号请切换「已有账号登录入群」`), { status: 409 });
+        }
+        const acc = hub.createAccount({
+          username: opts.username,
+          role: 'member',
+          profile: { name: opts.displayName, avatar: opts.avatar || null, remark: opts.remark || '' },
+        });
+        const joined = hub.joinGroup(card.groupId, {
+          accountId: acc.accountId,
+          name: acc.profile.name,
+          avatar: acc.profile.avatar,
+          remark: acc.profile.remark || '协作群成员',
+          clientType: 'human',
+          isHuman: true,
+          isGroupAdmin: card.isGroupAdmin,
+          roles: ['worker'],
+          invitedBy: card.createdBy || 'owner',
+          initialStatus: 'online',
+        });
+        this.setAccountPasswordHash(acc.accountId, opts.passwordHash);
+        this.consumeHumanInviteCard(cleanCode);
+        result = { groupId: card.groupId, account: acc, member: joined.member };
+        return;
+      }
+
+      const acc = hub.getAccount(opts.existingAccountId);
+      if (!acc) throw Object.assign(new Error('账号不存在'), { status: 401 });
+      let member = null;
+      if (acc.role !== 'owner') {
+        const joined = hub.joinGroup(card.groupId, {
+          accountId: acc.accountId,
+          name: acc.profile?.name || acc.username,
+          avatar: acc.profile?.avatar || null,
+          remark: acc.profile?.remark || '协作群成员',
+          clientType: 'human',
+          isHuman: true,
+          isGroupAdmin: card.isGroupAdmin,
+          roles: ['worker'],
+          invitedBy: card.createdBy || 'owner',
+          initialStatus: 'online',
+        });
+        member = joined.member;
+      }
+      this.consumeHumanInviteCard(cleanCode);
+      result = { groupId: card.groupId, account: acc, member };
+    });
+    this.broadcast({ groupId: result.groupId, kind: 'member_joined' });
+    if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+      await this.alarmAfter(2500);
+    }
+    return result;
   }
 
   revokeGroupAccess(groupId) {
@@ -643,9 +723,28 @@ export class HubRoomDO extends DurableObject {
       RETURNING attempts`, address, window));
   }
 
+  canClientReceiveEvent(client, change) {
+    if (!change || !client) return false;
+    if (client.isOwner) return true;
+    const targetGid = change.groupId;
+    if (!targetGid || targetGid === '*') return true;
+    if (client.groupId && client.groupId !== '*') {
+      return client.groupId === targetGid;
+    }
+    if (client.accountId) {
+      try {
+        return Boolean(this.hub().findAccountMembership(targetGid, client.accountId));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   broadcast(change) {
     const data = encoder.encode('event: hub_update\ndata: ' + JSON.stringify({ ...change, ts: new Date().toISOString() }) + '\n\n');
     for (const client of this.clients) {
+      if (!this.canClientReceiveEvent(client, change)) continue;
       if (client.controller.desiredSize <= 0) client.close();
       else client.controller.enqueue(data);
     }
@@ -780,7 +879,7 @@ export class HubRoomDO extends DurableObject {
     });
   }
 
-  events(request, { memberId = null, groupId = null } = {}) {
+  events(request, { memberId = null, groupId = null, isOwner = false, accountId = null } = {}) {
     let client;
     const stream = new ReadableStream({
       start: controller => {
@@ -797,7 +896,7 @@ export class HubRoomDO extends DurableObject {
           if (memberId) this.humanPresence.set(this.presenceKey(groupId, memberId), Date.now());
           if (controller.desiredSize > 0) controller.enqueue(encoder.encode(': ping\n\n'));
         }, 25_000);
-        client = { controller, timer, close, memberId, groupId: groupId || '*' };
+        client = { controller, timer, close, memberId, groupId: groupId || '*', isOwner: Boolean(isOwner), accountId: accountId || null };
         this.clients.add(client);
         if (memberId) this.touchHumanPresence(groupId, memberId);
         request.signal.addEventListener('abort', close, { once: true });

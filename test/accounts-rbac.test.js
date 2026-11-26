@@ -271,7 +271,54 @@ test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), 
     assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gA)}`)).status, 403);
     assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gB)}`)).status, 200);
 
-    // 5. Legacy HM- member upgrades to full account preserving memberId & invitedBy
+    // 4b. Concurrent redemption of a single-use admin invite card -> strictly 1 succeeds (201), others fail (410), only 1 admin created
+    const raceCard = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}/human-invite-cards`, {
+      method: 'POST', body: JSON.stringify({ isGroupAdmin: true, maxUses: 1 }),
+    })).data.card.code;
+    const beforeAdmins = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}`)).data.members.filter((m) => m.isGroupAdmin).length;
+    const raceResults = await Promise.all([1, 2, 3, 4, 5].map((n) => anon('/api/human-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: raceCard,
+        mode: 'register',
+        username: `racer${n}`,
+        password: 'RacePassword123',
+        name: `并发者${n}`,
+      }),
+    })));
+    assert.equal(raceResults.filter((r) => r.status === 201).length, 1, 'Strictly one concurrent redeem must succeed');
+    assert.equal(raceResults.filter((r) => r.status === 410).length, 4, 'Remaining concurrent redeems must return 410');
+    const afterAdmins = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}`)).data.members.filter((m) => m.isGroupAdmin).length;
+    assert.equal(afterAdmins, beforeAdmins + 1, 'Exactly one new admin must be added to the group');
+
+    // 4c. SSE event filtering: Alice (only in Group B after removal from A) must NOT receive Group A events
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/events`, {
+      headers: { Authorization: `Bearer ${aliceReg.data.token}` },
+      signal: sseController.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const sseReader = sseRes.body.getReader();
+    const sseDecoder = new TextDecoder();
+    let sseBuf = '';
+    const readChunk = async () => {
+      const { value } = await sseReader.read();
+      if (value) sseBuf += sseDecoder.decode(value, { stream: true });
+    };
+    await readChunk(); // connected
+    // Emit message in Group A (Alice is NOT a member) then Group B (Alice IS a member)
+    await ownerApi(`/api/groups/${encodeURIComponent(gA)}/messages`, {
+      method: 'POST', body: JSON.stringify({ type: 'chat', content: 'A群机密事件' }),
+    });
+    await ownerApi(`/api/groups/${encodeURIComponent(gB)}/messages`, {
+      method: 'POST', body: JSON.stringify({ type: 'chat', content: 'B群可见事件' }),
+    });
+    await readChunk();
+    sseController.abort();
+    assert.ok(!sseBuf.includes(gA), 'SSE must not leak events for groups the account is not in');
+    assert.ok(sseBuf.includes(gB), 'SSE must deliver events for groups the account belongs to');
+
+    // 5. Legacy HM- member upgrades to full account preserving memberId & invitedBy AND revoking old passcode/session
     const legacyHm = await ownerApi(`/api/groups/${encodeURIComponent(gA)}/human-invites`, {
       method: 'POST', body: JSON.stringify({ name: '旧成员小周', remark: '历史留存' }),
     });
@@ -287,6 +334,11 @@ test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), 
     });
     assert.equal(upgraded.status, 200);
     assert.equal(upgraded.data.member.memberId, oldMemberId);
+    // Old HM- passcode & old human. session MUST be revoked immediately!
+    assert.equal((await anon('/api/auth/login', {
+      method: 'POST', body: JSON.stringify({ passcode: legacyHm.data.passcode }),
+    })).status, 401, 'Old HM- passcode must be revoked after upgrade');
+    assert.equal((await legacyApi(`/api/groups/${encodeURIComponent(gA)}`)).status, 401, 'Old legacy session must be revoked after upgrade');
 
     // 6. Verify public accounts.json contains ZERO password hashes or tokens
     const rawAccountsFile = fs.readFileSync(path.join(tmpDir, 'accounts.json'), 'utf8');
