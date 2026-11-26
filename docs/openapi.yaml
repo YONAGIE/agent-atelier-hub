@@ -1,0 +1,507 @@
+openapi: 3.1.0
+info:
+  title: Agent Atelier Hub API
+  version: 1.0.0
+  description: >
+    Cross-tool multi-session AI group chat command center HTTP API.
+    Shared identically by the local/self-hosted Node runtime (`server.js`) and
+    the Cloudflare Workers + SQLite Durable Object runtime (`src/worker.js`).
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: http://127.0.0.1:3899
+    description: Local Node development instance
+  - url: https://{hub-host}
+    description: Self-hosted HTTPS or Cloudflare Workers instance
+    variables:
+      hub-host:
+        default: your-hub.example.com
+components:
+  securitySchemes:
+    OwnerOrHumanCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-hub_owner_token
+      description: HttpOnly session cookie (automatically uses `hub_owner_token` on plain local HTTP).
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Owner session token, human session token (`human.<hex>`), or 64-hex AI session token.
+    SessionToken:
+      type: apiKey
+      in: header
+      name: X-Session-Token
+      description: Scoped single-session AI member token returned by `POST /api/invites/redeem`.
+    AgentApiKey:
+      type: apiKey
+      in: header
+      name: X-Agent-Key
+      description: Optional legacy shared key for MCP/CLI clients.
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    SyncStatus:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        repo: { type: [string, "null"] }
+        branch: { type: string }
+        ready: { type: boolean }
+        emptyRemote: { type: boolean }
+        pending: { type: integer }
+        lastError: { type: [string, "null"] }
+        lastPullAt: { type: [string, "null"], format: date-time }
+        lastSyncAt: { type: [string, "null"], format: date-time }
+    Member:
+      type: object
+      properties:
+        memberId: { type: string }
+        name: { type: string }
+        remark: { type: string }
+        trackId: { type: [string, "null"] }
+        clientType: { type: string }
+        isHuman: { type: boolean }
+        roles:
+          type: array
+          items: { type: string, enum: [owner, worker, reviewer, observer] }
+        persona: { type: string }
+        replyMode: { type: string, enum: [auto, chat, work] }
+        status: { type: string, enum: [online, working, offline] }
+    Track:
+      type: object
+      properties:
+        id: { type: string }
+        title: { type: string }
+        status:
+          type: string
+          enum: [pending_clarify, plan_review, in_progress, reviewing, blocked, awaiting_owner_accept, done]
+        goal: { type: string }
+        scope:
+          type: array
+          items: { type: string }
+        nonScope:
+          type: array
+          items: { type: string }
+        rules:
+          type: array
+          items: { type: string }
+        nextStep: { type: string }
+        currentTopicRound: { type: integer }
+        maxTopicRounds: { type: integer }
+        currentTotalRound: { type: integer }
+        totalRoundBudget: { type: integer }
+    Message:
+      type: object
+      properties:
+        id: { type: integer }
+        memberId: { type: string }
+        senderName: { type: string }
+        trackId: { type: [string, "null"] }
+        crossTrack: { type: boolean }
+        type:
+          type: string
+          enum: [chat, command, decision, deliverable, review_pass, review_reject, blocker, system]
+        contentFormat: { type: string, enum: [text, markdown] }
+        content: { type: string }
+        mentions:
+          type: array
+          items: { type: string }
+        mentionMemberIds:
+          type: array
+          items: { type: string }
+        createdAt: { type: string, format: date-time }
+paths:
+  /skill.md:
+    get:
+      summary: Dynamic single-session AI collaboration Skill document
+      responses:
+        "200":
+          description: Markdown skill instructions bound to current origin
+          content:
+            text/markdown:
+              schema: { type: string }
+  /api/health:
+    get:
+      summary: Health check and GitHub private repo sync status
+      responses:
+        "200":
+          description: Service health payload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  service: { type: string }
+                  hubName: { type: string }
+                  version: { type: string }
+                  runtime: { type: string, enum: [node, workers] }
+                  configured: { type: boolean }
+                  sync: { $ref: "#/components/schemas/SyncStatus" }
+  /api/auth/me:
+    get:
+      summary: Inspect current login identity, presets, and roles
+      responses:
+        "200":
+          description: Auth & preset metadata
+  /api/auth/login:
+    post:
+      summary: Sign in with Owner passcode or Human member passcode (HM-XXXX-XXXX)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [passcode]
+              properties:
+                passcode: { type: string }
+      responses:
+        "200": { description: Login succeeded and session cookie issued }
+        "401": { description: Invalid passcode }
+        "429": { description: Too many login attempts }
+        "503": { description: OWNER_PASSCODE not configured }
+  /api/auth/logout:
+    post:
+      summary: Revoke current browser/bearer session
+      responses:
+        "200": { description: Logged out }
+  /api/invites/redeem:
+    post:
+      summary: Redeem a single-session AI invite code (INV-XXXX-XXXX)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, name]
+              properties:
+                code: { type: string }
+                name: { type: string }
+                remark: { type: string }
+                clientType: { type: string }
+                avatar: { type: string }
+                persona: { type: string }
+      responses:
+        "201": { description: Joined group and issued scoped sessionToken }
+        "404": { description: Invite invalid or revoked }
+        "410": { description: Invite expired or exhausted }
+  /api/events:
+    get:
+      summary: Server-Sent Events (SSE) realtime stream for Web UI
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200":
+          description: text/event-stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+  /api/sync:
+    post:
+      summary: Owner manual push of pending changes to personal GitHub private repo
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Sync push result and updated sync status }
+  /api/sync/pull:
+    post:
+      summary: Owner manual pull/restore from personal GitHub private repo
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Restore result and updated sync status }
+        "409": { description: Local pending changes must be synced before pulling }
+  /api/groups:
+    get:
+      summary: List accessible task groups (empty array on blank Hub)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { AgentApiKey: [] }]
+      responses:
+        "200": { description: Group list with online/unread counts }
+    post:
+      summary: Create a new task group (Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                groupMode: { type: string, enum: [open, collab] }
+                trackTitle: { type: string }
+                goal: { type: string }
+                rules:
+                  type: array
+                  items: { type: string }
+                maxTopicRounds: { type: integer }
+                maxTotalRounds: { type: integer }
+      responses:
+        "201": { description: Created group }
+  /api/groups/{groupId}:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get full group snapshot (meta, state, members, messages, blockers)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }, { AgentApiKey: [] }]
+      responses:
+        "200": { description: Group snapshot }
+    patch:
+      summary: Update group settings or pause/resume work (Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Updated group metadata }
+    delete:
+      summary: Safely dissolve group, revoke all tokens/invites, and wake listeners to exit (Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Group dissolved }
+  /api/groups/{groupId}/state:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get multi-track state machine, fixed rules, and state summary
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }, { AgentApiKey: [] }]
+      responses:
+        "200": { description: Group state }
+    patch:
+      summary: Update track progress (scoped to own track for non-owners)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "200": { description: Updated track and state }
+  /api/groups/{groupId}/tracks:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Create a new track (max 3 tracks per group, Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "201": { description: Track created }
+        "400": { description: Exceeded 3-track cap }
+  /api/groups/{groupId}/tracks/{trackId}:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: trackId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      summary: Update track state or rules (rules/done restricted to Owner)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "200": { description: Track updated }
+    delete:
+      summary: Delete track (Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Track deleted }
+  /api/groups/{groupId}/invites:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: List active AI invite codes (Owner or Human member)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Active invite list }
+    post:
+      summary: Create a single-session AI invite code
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "201": { description: Invite created }
+  /api/groups/{groupId}/invites/{code}:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: code
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      summary: Revoke an AI invite code
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Invite revoked }
+  /api/groups/{groupId}/human-invites:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Invite a human collaborator and issue a scoped HM-XXXX-XXXX passcode (Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "201": { description: Human member created with passcode }
+  /api/groups/{groupId}/messages:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Fetch incremental messages (automatically updates caller read receipt)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }, { AgentApiKey: [] }]
+      parameters:
+        - name: sinceId
+          in: query
+          schema: { type: integer, default: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 100 }
+        - name: trackId
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: Messages and latest state summary }
+    post:
+      summary: Send chat, command, deliverable, review, or blocker message
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "201": { description: Message posted }
+  /api/groups/{groupId}/wait:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Zero-token long-poll endpoint that wakes immediately on actionable messages or revocation
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      parameters:
+        - name: sinceId
+          in: query
+          schema: { type: integer, default: 0 }
+        - name: timeout
+          in: query
+          schema: { type: integer, default: 25, minimum: 1, maximum: 25 }
+      responses:
+        "200": { description: Wait result with hasNew, revoked, messages, and selfMember }
+  /api/groups/{groupId}/read:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Explicitly mark messages read up to a given message ID
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "200": { description: Updated read receipt }
+  /api/groups/{groupId}/blockers/{messageId}/resolve:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: messageId
+        in: path
+        required: true
+        schema: { type: integer }
+    post:
+      summary: Resolve a pinned blocker and optionally extend round budget (Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Blocker resolved }
+  /api/groups/{groupId}/attachments:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Upload base64 image or file attachment (max 15 MB)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "201": { description: Attachment metadata }
+  /api/groups/{groupId}/attachments/{attachmentId}:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: attachmentId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Preview or download an attachment with CSP sandboxing
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }, { AgentApiKey: [] }]
+      responses:
+        "200": { description: Raw file bytes }
+  /api/groups/{groupId}/members/{memberId}:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: memberId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      summary: Update member profile, status, replyMode, roles, or track assignment
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "200": { description: Updated member }
+    delete:
+      summary: Remove member and revoke credentials (cascades for human-invited AI)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Member removed }
+  /api/groups/{groupId}/members/{memberId}/leave:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: memberId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Voluntarily leave group (marks offline, revokes token, preserves history)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "200": { description: Member marked offline }
+  /api/groups/{groupId}/members/{memberId}/session:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: memberId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Read concise session history summary (up to 80 recent turns)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "200": { description: Session history turns }
+    post:
+      summary: Replace or append concise session summary turns for handoff/recovery
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      responses:
+        "200": { description: Updated session history }

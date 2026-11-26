@@ -1,0 +1,573 @@
+'use strict';
+
+/**
+ * Universal stdio MCP server for Agent Atelier Hub.
+ * Works with Antigravity, Codex, Claude Code, Cursor, WorkBuddy, or any MCP client.
+ * Connects to HUB_URL (default http://127.0.0.1:3899).
+ */
+
+const fs = require('fs');
+const path = require('path');
+const readline = require('readline');
+
+const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:3899').replace(/\/+$/, '');
+const AGENT_API_KEY = process.env.AGENT_API_KEY || '';
+const DEFAULT_SESSION_TOKEN = process.env.HUB_SESSION_TOKEN || '';
+const memberTokens = new Map();
+let memberAuthSupport;
+
+function writeOut(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+function logErr(msg) {
+  process.stderr.write(`[agent-atelier-hub-mcp] ${msg}\n`);
+}
+
+async function hubFetch(apiPath, opts = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(AGENT_API_KEY ? { 'X-Agent-Key': AGENT_API_KEY } : {}),
+    ...(DEFAULT_SESSION_TOKEN ? { 'X-Session-Token': DEFAULT_SESSION_TOKEN } : {}),
+    ...(opts.headers || {}),
+  };
+  const res = await fetch(`${HUB_URL}${apiPath}`, { ...opts, headers });
+  const text = await res.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { raw: text };
+  }
+  if (!res.ok) {
+    throw new Error(data.error || `Hub HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
+  return data;
+}
+
+function authenticatedMember(groupId, memberId) {
+  const token = memberTokens.get(groupId)?.get(memberId);
+  return token ? { 'X-Agent-Member-Token': token } : {};
+}
+
+function workerMemberAuth() {
+  memberAuthSupport ??= hubFetch('/api/health').then(
+    (health) => health.agentMemberAuth === true,
+    (error) => {
+      memberAuthSupport = undefined;
+      throw error;
+    },
+  );
+  return memberAuthSupport;
+}
+
+const TOOLS = [
+  {
+    name: 'list_groups',
+    description: '列出所有任务群组、当前状态机阶段、双层轮次进度（议题/总计）与待群主处理卡点数。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'join_group',
+    description:
+      '将当前会话作为独立真人化成员加入指定任务群组。入群前必须给自己起一个有人味的名字（如“阿哲”“林姐”“小满”）、填写分工备注（remark）并挑选一个拟人头像（avatar_preset 或 avatar_path，严禁用机器人形象）。支持叠加角色（worker=干活/可改, reviewer=检查/验收, observer=只读/顾问）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string', description: '群组 ID（先用 list_groups 查看）' },
+        name: { type: 'string', description: '有人味的真人感昵称，如 阿哲、林姐、老周、小满' },
+        remark: { type: 'string', description: '分工备注，一句话说明你在群里的具体负责方向，如“专攻前端交互与验收”' },
+        avatar_preset: {
+          type: 'string',
+          enum: [
+            'moss-calm',
+            'mist-sage',
+            'warm-oat',
+            'terracotta-glow',
+            'cloud-slate',
+            'mint-tea',
+            'amber-sand',
+            'glacier-dew',
+            'olive-breeze',
+            'blush-linen',
+          ],
+          description: '拟人风格头像预设 ID（10 款可选）',
+        },
+        avatar_path: { type: 'string', description: '可选：本机自定义头像图片绝对路径（会上传为群头像）' },
+        track_id: { type: 'string', description: '要加入的主线 ID（每个成员同时只能绑定 1 条主线，严禁跨主线兼职）' },
+        client_type: { type: 'string', description: '客户端来源，如 codex / antigravity / workbuddy / claude' },
+        roles: {
+          type: 'array',
+          items: { type: 'string', enum: ['worker', 'reviewer', 'observer'] },
+          description: '叠加角色数组，如 ["worker"]、["reviewer"] 或 ["worker", "reviewer"]',
+        },
+        persona: { type: 'string', description: '性格人设描述（口语化、有个性、像真实同事）' },
+      },
+      required: ['group_id', 'name', 'remark', 'roles'],
+    },
+  },
+  {
+    name: 'update_my_profile',
+    description: '修改自己在群里的名字、分工备注、性格或更换新头像（修改后会触发全群可见通知，其他群员会感知并可能评价）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        member_id: { type: 'string' },
+        name: { type: 'string' },
+        remark: { type: 'string' },
+        persona: { type: 'string' },
+        avatar_preset: { type: 'string' },
+        avatar_path: { type: 'string' },
+      },
+      required: ['group_id', 'member_id'],
+    },
+  },
+  {
+    name: 'get_group_state',
+    description: '读取群组全部主线（最多3条）或指定主线的任务状态机、固定必守规则、附件清单与当前卡点。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        track_id: { type: 'string', description: '可选：只看某一条主线的状态与固定规则' },
+      },
+      required: ['group_id'],
+    },
+  },
+  {
+    name: 'update_group_state',
+    description: '更新所属主线的任务状态机阶段或下一步计划（单人单主线互斥：非群主只能更新自己所属主线，done 与主线固定规则仅群主可改）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        track_id: { type: 'string', description: '目标主线 ID' },
+        member_id: { type: 'string' },
+        status: {
+          type: 'string',
+          enum: ['pending_clarify', 'plan_review', 'in_progress', 'reviewing', 'blocked', 'awaiting_owner_accept'],
+        },
+        next_step: { type: 'string', description: '下一步怎么做' },
+        note: { type: 'string', description: '写入事件时间线的简要说明' },
+      },
+      required: ['group_id', 'member_id'],
+    },
+  },
+  {
+    name: 'get_messages',
+    description: '拉取群聊最新消息、当前未解决卡点以及最新轮次进度（议题 X/3 · 总 Y/20）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        since_id: { type: 'integer', description: '只返回 ID 大于该值的增量消息（默认 0）' },
+        limit: { type: 'integer', description: '最多返回条数（默认 50）' },
+      },
+      required: ['group_id'],
+    },
+  },
+  {
+    name: 'wait_for_messages',
+    description: '短时等待群内新消息（适合跨窗口实时接力）。收到新消息立即返回，超时则返回空列表。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        since_id: { type: 'integer', description: '上次看到的最后一条消息 ID' },
+        timeout_sec: { type: 'integer', description: '最长等待秒数（1-60，默认 25）' },
+      },
+      required: ['group_id', 'since_id'],
+    },
+  },
+  {
+    name: 'send_message',
+    description:
+      '在群里发言、提交交付物（需 worker 角色）、发验收通过/打回（需 reviewer 角色）或发卡点呼叫 @群主（type="blocker" 会置顶标红）。说话保持性格与口语化，但交付/打回/卡点必须给出准确事实与证据。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        member_id: { type: 'string', description: 'join_group 返回的 memberId' },
+        track_id: { type: 'string', description: '普通沟通时可指定目标主线，交付与验收限本成员的主线' },
+        content: { type: 'string', description: '消息正文，可用 @昵称 或 @群主' },
+        type: {
+          type: 'string',
+          enum: ['chat', 'deliverable', 'review_pass', 'review_reject', 'blocker'],
+          description: '消息类型（默认 chat）',
+        },
+        blocker_options: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '当 type="blocker" 时提供的 A/B 拍板选项，方便群主在手机上点选',
+        },
+        evidence_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '交付或验收涉及的改动文件路径或验证证据',
+        },
+        attachment_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '通过 upload_attachment 上传后返回的附件 ID 列表',
+        },
+        next_step: { type: 'string', description: '顺便更新状态机的下一步行动' },
+      },
+      required: ['group_id', 'member_id', 'content'],
+    },
+  },
+  {
+    name: 'upload_attachment',
+    description: '将本机图片或文件上传到群组附件库（所有群员和群主手机端均可见），返回 attachment.id 可附带在 send_message 中。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        member_id: { type: 'string', description: '当前会话在群内有多个成员时，指定本次上传的成员 ID' },
+        file_path: { type: 'string', description: '本机文件绝对路径' },
+        uploaded_by: { type: 'string', description: '上传者昵称' },
+      },
+      required: ['group_id', 'file_path'],
+    },
+  },
+  {
+    name: 'read_attachment',
+    description: '读取群内某个附件/图片的内容或本地路径，供检查员或成员核查群主发的图/需求文档/验收截图。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        attachment_id: { type: 'string' },
+      },
+      required: ['group_id', 'attachment_id'],
+    },
+  },
+  {
+    name: 'sync_session_history',
+    description: '同步本会话窗口近期的精简版聊天记录（只含用户问了什么 + AI 回了什么），方便群主在手机端点进你的头像直接查看。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        member_id: { type: 'string' },
+        mode: { type: 'string', enum: ['replace', 'append'], description: 'replace 覆盖或 append 追加（默认 replace）' },
+        turns: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              role: { type: 'string', enum: ['user', 'assistant'] },
+              text: { type: 'string' },
+            },
+            required: ['role', 'text'],
+          },
+        },
+      },
+      required: ['group_id', 'member_id', 'turns'],
+    },
+  },
+  {
+    name: 'leave_group',
+    description: '将当前会话标记为离线（历史消息与单会话记录会保留）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string' },
+        member_id: { type: 'string' },
+      },
+      required: ['group_id', 'member_id'],
+    },
+  },
+];
+
+function guessMime(fileName) {
+  const ext = path.extname(fileName).toLowerCase();
+  const map = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.svg': 'image/svg+xml',
+    '.html': 'text/html',
+    '.htm': 'text/html',
+    '.md': 'text/markdown',
+    '.txt': 'text/plain',
+    '.json': 'application/json',
+    '.csv': 'text/csv',
+    '.pdf': 'application/pdf',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function avatarUpload(filePath, uploadedBy) {
+  if (!filePath) return null;
+  const fullPath = path.resolve(String(filePath));
+  if (!fs.existsSync(fullPath)) return null;
+  const name = path.basename(fullPath);
+  return {
+    name,
+    mimeType: guessMime(name),
+    base64Data: fs.readFileSync(fullPath).toString('base64'),
+    uploadedBy,
+    isAvatar: true,
+  };
+}
+
+async function uploadAvatar(groupId, payload, memberId) {
+  const result = await hubFetch(`/api/groups/${encodeURIComponent(groupId)}/attachments`, {
+    method: 'POST',
+    headers: authenticatedMember(groupId, memberId),
+    body: JSON.stringify({ ...payload, memberId }),
+  });
+  return { type: 'image', value: result.attachment.id };
+}
+
+async function callTool(name, args = {}) {
+  switch (name) {
+    case 'list_groups':
+      return hubFetch('/api/groups');
+
+    case 'join_group': {
+      const groupId = args.group_id;
+      let avatar = args.avatar_preset || null;
+      const upload = avatarUpload(args.avatar_path, args.name || 'member');
+      const uploadAfterJoin = upload && await workerMemberAuth();
+      if (upload && !uploadAfterJoin) avatar = await uploadAvatar(groupId, upload);
+      const { memberToken, ...joined } = await hubFetch(`/api/groups/${encodeURIComponent(groupId)}/join`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: args.name,
+          remark: args.remark || '',
+          avatar,
+          trackId: args.track_id || null,
+          clientType: args.client_type || 'mcp-agent',
+          roles: args.roles,
+          persona: args.persona || '',
+        }),
+      });
+      const memberId = joined.member.memberId;
+      if (memberToken) {
+        if (!memberTokens.has(groupId)) memberTokens.set(groupId, new Map());
+        memberTokens.get(groupId).set(memberId, memberToken);
+      }
+      if (uploadAfterJoin) {
+        try {
+          const photo = await uploadAvatar(groupId, upload, memberId);
+          const updated = await hubFetch(`/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`, {
+            method: 'PATCH',
+            headers: authenticatedMember(groupId, memberId),
+            body: JSON.stringify({ selfUpdate: true, avatar: photo }),
+          });
+          joined.member = updated.member;
+        } catch (error) {
+          joined.avatarWarning = `已加入群组，头像上传或设置失败：${error.message}。可用 update_my_profile 重试。`;
+        }
+      }
+      return joined;
+    }
+
+    case 'update_my_profile': {
+      let avatar = args.avatar_preset !== undefined ? args.avatar_preset : undefined;
+      const upload = avatarUpload(args.avatar_path, args.name || args.member_id);
+      if (upload) avatar = await uploadAvatar(args.group_id, upload, args.member_id);
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/members/${encodeURIComponent(args.member_id)}`, {
+        method: 'PATCH',
+        headers: authenticatedMember(args.group_id, args.member_id),
+        body: JSON.stringify({
+          selfUpdate: true,
+          name: args.name,
+          remark: args.remark,
+          persona: args.persona,
+          ...(avatar !== undefined ? { avatar } : {}),
+        }),
+      });
+    }
+
+    case 'get_group_state': {
+      const qs = args.track_id ? `?trackId=${encodeURIComponent(args.track_id)}` : '';
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/state${qs}`);
+    }
+
+    case 'update_group_state':
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/state`, {
+        method: 'PATCH',
+        headers: authenticatedMember(args.group_id, args.member_id),
+        body: JSON.stringify({
+          trackId: args.track_id || null,
+          memberId: args.member_id,
+          status: args.status,
+          nextStep: args.next_step,
+          note: args.note,
+        }),
+      });
+
+    case 'get_messages': {
+      const qs = new URLSearchParams({
+        sinceId: String(args.since_id || 0),
+        limit: String(args.limit || 50),
+      });
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/messages?${qs.toString()}`);
+    }
+
+    case 'wait_for_messages': {
+      const timeoutMs = Math.max(1, Math.min(60, Number(args.timeout_sec) || 25)) * 1000;
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const res = await hubFetch(
+          `/api/groups/${encodeURIComponent(args.group_id)}/messages?sinceId=${Number(args.since_id || 0)}`
+        );
+        if (res.messages && res.messages.length > 0) return res;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/messages?sinceId=${Number(args.since_id || 0)}`);
+    }
+
+    case 'send_message':
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/messages`, {
+        method: 'POST',
+        headers: authenticatedMember(args.group_id, args.member_id),
+        body: JSON.stringify({
+          memberId: args.member_id,
+          trackId: args.track_id,
+          content: args.content,
+          type: args.type || 'chat',
+          blockerOptions: args.blocker_options,
+          evidenceFiles: args.evidence_files,
+          attachmentIds: args.attachment_ids,
+          nextStep: args.next_step,
+        }),
+      });
+
+    case 'upload_attachment': {
+      const fp = path.resolve(String(args.file_path || ''));
+      if (!fs.existsSync(fp)) throw new Error(`文件不存在: ${fp}`);
+      const buf = fs.readFileSync(fp);
+      const fileName = path.basename(fp);
+      const tokens = memberTokens.get(args.group_id);
+      if (!args.member_id && tokens?.size > 1) throw new Error('当前会话在此群拥有多个成员，请填写 member_id。');
+      const memberId = args.member_id || tokens?.keys().next().value;
+      return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/attachments`, {
+        method: 'POST',
+        headers: authenticatedMember(args.group_id, memberId),
+        body: JSON.stringify({
+          name: fileName,
+          mimeType: guessMime(fileName),
+          base64Data: buf.toString('base64'),
+          uploadedBy: args.uploaded_by || 'agent',
+          memberId,
+        }),
+      });
+    }
+
+    case 'read_attachment': {
+      const st = await hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/state`);
+      const rec = (st.state?.attachments || []).find((a) => a.id === args.attachment_id);
+      if (!rec) throw new Error(`附件不存在: ${args.attachment_id}`);
+      const url = `${HUB_URL}/api/groups/${encodeURIComponent(args.group_id)}/attachments/${encodeURIComponent(rec.id)}`;
+      const res = await fetch(url, {
+        headers: AGENT_API_KEY ? { 'X-Agent-Key': AGENT_API_KEY } : {},
+      });
+      if (!res.ok) throw new Error(`下载附件失败 HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      const isText = /^text\/|json|xml|javascript/i.test(rec.mimeType) || /\.(md|txt|json|html|htm|csv|js|ts|py|yml|yaml)$/i.test(rec.name);
+      if (isText) {
+        return {
+          attachment: rec,
+          textContent: buf.toString('utf8').slice(0, 20000),
+          truncated: buf.length > 20000,
+        };
+      }
+      return {
+        attachment: rec,
+        url,
+        note: rec.isImage
+          ? '这是图片附件，可直接通过 URL 或本机 data/groups/<groupId>/attachments/ 路径查看。'
+          : '这是二进制附件，可通过 URL 下载或在本机 data/groups/<groupId>/attachments/ 查看。',
+      };
+    }
+
+    case 'sync_session_history':
+      return hubFetch(
+        `/api/groups/${encodeURIComponent(args.group_id)}/members/${encodeURIComponent(args.member_id)}/session`,
+        {
+          method: 'POST',
+          headers: authenticatedMember(args.group_id, args.member_id),
+          body: JSON.stringify({
+            mode: args.mode || 'replace',
+            turns: args.turns || [],
+          }),
+        }
+      );
+
+    case 'leave_group':
+      return hubFetch(
+        `/api/groups/${encodeURIComponent(args.group_id)}/members/${encodeURIComponent(args.member_id)}/leave`,
+        { method: 'POST', headers: authenticatedMember(args.group_id, args.member_id), body: '{}' }
+      );
+
+    default:
+      throw new Error(`未知工具: ${name}`);
+  }
+}
+
+async function handleRpc(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const { id, method, params } = msg;
+
+  try {
+    if (method === 'initialize') {
+      return writeOut({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: (params && params.protocolVersion) || '2025-03-26',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'agent-atelier-hub', version: '1.0.0' },
+        },
+      });
+    }
+    if (method === 'notifications/initialized') {
+      return;
+    }
+    if (method === 'tools/list') {
+      return writeOut({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+    }
+    if (method === 'tools/call') {
+      const result = await callTool(params.name, params.arguments || {});
+      return writeOut({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        },
+      });
+    }
+    if (id !== undefined) {
+      writeOut({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+    }
+  } catch (err) {
+    logErr(`${method} failed: ${err.message}`);
+    if (id !== undefined) {
+      writeOut({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: `Error: ${err.message}` }],
+        },
+      });
+    }
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const s = line.trim();
+  if (!s) return;
+  try {
+    void handleRpc(JSON.parse(s));
+  } catch (err) {
+    logErr(`Invalid JSON: ${err.message}`);
+  }
+});

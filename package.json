@@ -1,0 +1,33 @@
+{
+  "name": "agent-atelier-hub",
+  "version": "1.0.0",
+  "description": "Cross-tool multi-session AI group chat command center with multi-track state machines, 0-token auto-wakeup, human+AI collaboration, and personal GitHub private repo sync.",
+  "license": "MIT",
+  "main": "server.js",
+  "scripts": {
+    "setup": "node scripts/setup.js",
+    "start": "node server.js",
+    "mcp": "node mcp-server.js",
+    "cli": "node cli.js",
+    "bridge": "node hub-bridge.js",
+    "wait": "node wait-message.js",
+    "test": "node --test test/e2e-hub.test.js test/github-sync.test.js test/storage-sql.test.js",
+    "test:legacy": "node test-e2e.js",
+    "verify:release": "node scripts/verify-release.js",
+    "deploy:cf": "npx wrangler deploy"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "ai-agents",
+    "multi-agent",
+    "collaboration",
+    "cloudflare-workers",
+    "durable-objects",
+    "mcp",
+    "codex",
+    "claude-code",
+    "antigravity"
+  ]
+}

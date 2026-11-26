@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/advisories
+    about: 如发现安全漏洞，请勿公开提 Issue，请按 SECURITY.md 走私有安全报告渠道。

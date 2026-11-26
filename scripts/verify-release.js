@@ -1,0 +1,170 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * Release hygiene & security scanner for Agent Atelier Hub.
+ * Uses strictly generic detection rules (no hardcoded legacy secrets/identities)
+ * and scans ALL publishable files including this script itself.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const ROOT = path.resolve(__dirname, '..');
+
+const IGNORED_DIRS = new Set(['.git', 'node_modules', '.wrangler', 'data']);
+const SKIP_CONTENT_DIRS = new Set([path.join('public', 'vendor')]);
+
+const REQUIRED_FILES = [
+  'LICENSE',
+  'THIRD_PARTY_NOTICES.md',
+  'README.md',
+  'CONTRIBUTING.md',
+  'CODE_OF_CONDUCT.md',
+  'SECURITY.md',
+  'CHANGELOG.md',
+  'package.json',
+  'wrangler.toml',
+  '.env.example',
+  '.gitignore',
+  'server.js',
+  'hub-core.js',
+  'hub-bridge.js',
+  'public/hub-bridge.js',
+  'public/index.html',
+  'public/vendor/markdown-it-15.0.3.min.js',
+  'public/vendor/markdown-it-15.0.3.LICENSE.txt',
+  'public/vendor/highlight-11.12.0.min.js',
+  'public/vendor/highlight-11.12.0.LICENSE.txt',
+  'src/worker.js',
+  'src/routes.js',
+  'src/storage.js',
+  'src/github-sync.js',
+  'src/node-service.js',
+  'skill/SKILL.md',
+  'docs/AI_INSTALL_GUIDE.md',
+  'docs/DEPLOY_SELF_HOSTED.md',
+  'docs/DEPLOY_CLOUDFLARE.md',
+  'docs/BACKUP_AND_RECOVERY.md',
+  'docs/AGENT_PROTOCOL.md',
+  'docs/openapi.yaml',
+  '.github/ci.example.yml',
+  '.github/PULL_REQUEST_TEMPLATE.md',
+  '.github/ISSUE_TEMPLATE/bug_report.yml',
+  '.github/ISSUE_TEMPLATE/feature_request.yml',
+  '.github/ISSUE_TEMPLATE/config.yml',
+];
+
+const PLACEHOLDER_WORKERS_URL = /https:\/\/(?:<[a-z0-9_-]+>|your-[a-z0-9-]+)(?:\.(?:<[a-z0-9_-]+>|your-[a-z0-9-]+))*\.workers\.dev/i;
+
+const GENERIC_RULES = [
+  {
+    name: 'Hardcoded workers.dev URL',
+    test(line) {
+      const m = line.match(/https:\/\/[^\s"'`)]+\.workers\.dev/gi);
+      if (!m) return false;
+      return m.some((url) => !PLACEHOLDER_WORKERS_URL.test(url));
+    },
+  },
+  {
+    name: 'GitHub token pattern',
+    test(line) {
+      return /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/.test(line);
+    },
+  },
+  {
+    name: 'Personal home directory path',
+    test(line) {
+      return /(?:[A-Za-z]:\\Users\\(?!<)[A-Za-z0-9._-]+|\/Users\/(?!<)[A-Za-z0-9._-]+)/.test(line);
+    },
+  },
+  {
+    name: 'Personal Windows drive workspace path',
+    test(line) {
+      return /[A-Za-z]:\\(?:antigravity|Claude)\\/i.test(line);
+    },
+  },
+  {
+    name: 'Unbundled static avatar image reference',
+    test(line) {
+      return /\/avatars\/[a-z0-9_-]+\.(?:jpg|jpeg|png|webp)/i.test(line);
+    },
+  },
+];
+
+const FORBIDDEN_FILES = ['.env', 'hub-config.json', '.dev.vars'];
+
+function walk(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (IGNORED_DIRS.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    const rel = path.relative(ROOT, full);
+    if (entry.isDirectory()) {
+      if (SKIP_CONTENT_DIRS.has(rel)) continue;
+      walk(full, out);
+    } else if (entry.isFile()) {
+      out.push({ full, rel });
+    }
+  }
+  return out;
+}
+
+function main() {
+  const errors = [];
+
+  for (const rel of REQUIRED_FILES) {
+    if (!fs.existsSync(path.join(ROOT, rel))) {
+      errors.push(`缺少必需文件: ${rel}`);
+    }
+  }
+
+  for (const forbidden of FORBIDDEN_FILES) {
+    if (fs.existsSync(path.join(ROOT, forbidden))) {
+      errors.push(`发现不应提交的本地配置文件: ${forbidden}`);
+    }
+  }
+
+  // Ensure wrangler.toml keeps GITHUB_SYNC_REPO empty (placeholder) in the publishable package.
+  const wranglerPath = path.join(ROOT, 'wrangler.toml');
+  if (fs.existsSync(wranglerPath)) {
+    const wranglerText = fs.readFileSync(wranglerPath, 'utf8');
+    const repoMatch = wranglerText.match(/^\s*GITHUB_SYNC_REPO\s*=\s*"([^"]*)"/m);
+    if (!repoMatch || repoMatch[1].trim() !== '') {
+      errors.push('wrangler.toml 中的 GITHUB_SYNC_REPO 必须保持空字符串占位符');
+    }
+  }
+
+  // Ensure hub-bridge.js and public/hub-bridge.js are byte-identical.
+  const bridgeA = path.join(ROOT, 'hub-bridge.js');
+  const bridgeB = path.join(ROOT, 'public', 'hub-bridge.js');
+  if (fs.existsSync(bridgeA) && fs.existsSync(bridgeB)) {
+    const bufA = fs.readFileSync(bridgeA);
+    const bufB = fs.readFileSync(bridgeB);
+    if (!bufA.equals(bufB)) {
+      errors.push('hub-bridge.js 与 public/hub-bridge.js 内容不一致');
+    }
+  }
+
+  const files = walk(ROOT);
+  for (const { full, rel } of files) {
+    const text = fs.readFileSync(full, 'utf8');
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      for (const rule of GENERIC_RULES) {
+        if (rule.test(lines[i])) {
+          errors.push(`[${rule.name}] ${rel}:${i + 1}`);
+        }
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    console.error('❌ 发布合规检查未通过：');
+    for (const e of errors) console.error('  - ' + e);
+    process.exit(1);
+  }
+
+  console.log(`✅ 发布合规检查通过：已全量扫描 ${files.length} 个文件（含扫描器自身），核对 ${REQUIRED_FILES.length} 个必需交付文件，无硬编码地址或敏感信息泄漏。`);
+}
+
+main();

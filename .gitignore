@@ -1,0 +1,19 @@
+# Local secrets & runtime data
+.env
+.env.*
+!.env.example
+data/
+hub-config.json
+
+# Node & Cloudflare tooling caches
+node_modules/
+.wrangler/
+.dev.vars
+*.log
+*.tmp
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

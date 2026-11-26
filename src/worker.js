@@ -1,0 +1,677 @@
+import { DurableObject } from 'cloudflare:workers';
+import { posix } from 'node:path';
+import core from '../hub-core.js';
+import { GitHubSync } from './github-sync.js';
+import { createSchema, first, SqlFiles } from './storage.js';
+import { routeRequest, buildSkillMarkdown } from './routes.js';
+
+const RESTORE_BATCH = 20;
+const PUSH_BYTES = 24 * 1024 * 1024;
+const encoder = new TextEncoder();
+
+function unavailable(message, status = 503) {
+  return Object.assign(new Error(message), { status });
+}
+
+export class HubRoomDO extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.runtime = 'workers';
+    this.sql = ctx.storage.sql;
+    this.clients = new Set();
+    this.waiters = new Set();
+    this.humanPresence = new Map();
+    this.github = new GitHubSync(env);
+    this.local = env.HUB_LOCAL_TEST === '1';
+    createSchema(this.sql);
+    if ((this.local || !this.github.enabled) && !this.meta('ready')) {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('DELETE FROM pending');
+        this.setMeta('ready', true);
+      });
+    }
+  }
+
+  meta(key) {
+    const row = first(this.sql, 'SELECT value FROM metadata WHERE key = ?', key);
+    return row ? JSON.parse(row.value) : null;
+  }
+
+  setMeta(key, value) {
+    this.sql.exec(`INSERT INTO metadata (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, JSON.stringify(value));
+  }
+
+  hub(scope = 'live') {
+    const fs = new SqlFiles(this.sql, scope, scope === 'live' && !this.local && this.github.enabled);
+    return core.createHub({ fs, path: posix, dataDir: '/data' });
+  }
+
+  authInfo() {
+    return {
+      roles: core.ROLES,
+      taskStates: core.TASK_STATES,
+      avatarPresets: core.AVATAR_PRESETS,
+      personaPresets: core.PERSONA_PRESETS,
+    };
+  }
+
+  async alarmAfter(ms) {
+    const when = Date.now() + ms;
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > when) await this.ctx.storage.setAlarm(when);
+  }
+
+  async alarm() {
+    if (!this.github.enabled) return;
+    if (!this.meta('ready') || this.meta('restoring')) await this.restore();
+    else await this.push();
+  }
+
+  async status() {
+    if (this.github.enabled && !this.meta('ready') && !this.meta('lastError')) {
+      this.ctx.waitUntil(this.restore());
+    }
+    return {
+      enabled: this.github.enabled,
+      repo: this.github.repo || null,
+      branch: this.github.branch,
+      ready: this.meta('ready') === true && !this.meta('restoring'),
+      emptyRemote: this.meta('emptyRemote') === true,
+      pending: first(this.sql, 'SELECT COUNT(*) AS count FROM pending').count,
+      lastError: this.meta('lastError'),
+      lastPullAt: this.meta('lastPullAt'),
+      lastSyncAt: this.meta('lastSyncAt'),
+    };
+  }
+
+  async restore({ manual = false } = {}) {
+    if (!this.github.enabled) return { skipped: true };
+    if (!this.restoring) {
+      this.restoring = this.restoreBatch({ manual }).finally(() => { this.restoring = null; });
+    }
+    return this.restoring;
+  }
+
+  async restoreBatch({ manual = false } = {}) {
+    try {
+      if (!this.meta('restoring')) {
+        this.setMeta('restoring', true);
+        this.setMeta('manifest', false);
+      }
+      if (!this.meta('manifest')) {
+        // A cold-start background request can end before a large restore completes.
+        await this.alarmAfter(25_000);
+        const inspection = await this.github.inspect();
+        const files = inspection.files;
+        if (!inspection.hasGroups) {
+          const hadReady = this.meta('ready') === true;
+          const localHasGroups = hadReady && this.hub('live').listGroups().length > 0;
+          if (manual && localHasGroups) {
+            // Manual pull on an empty remote must not wipe existing local groups unexpectedly;
+            // allow clean clear only if remote explicitly has no groups AND local is also empty.
+            this.ctx.storage.transactionSync(() => {
+              this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+              this.sql.exec('DELETE FROM restore_files');
+              this.setMeta('manifest', false);
+              this.setMeta('restoring', false);
+              this.setMeta('emptyRemote', true);
+              this.setMeta('lastPullAt', new Date().toISOString());
+              this.setMeta('lastError', null);
+            });
+            return {
+              restored: false,
+              emptyRemote: true,
+              skipped: true,
+              reason: '远端私库目前暂无群组备份，已保留本地数据（如需将本地同步到私库请点击“立即同步”）',
+            };
+          }
+          // Fresh blank startup on a 0-commit repo or a valid empty snapshot (no data/groups/*/meta.json).
+          this.ctx.storage.transactionSync(() => {
+            this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+            this.sql.exec('DELETE FROM restore_files');
+            if (!localHasGroups) {
+              this.sql.exec("DELETE FROM files WHERE scope = 'live'");
+              this.sql.exec("DELETE FROM chunks WHERE scope = 'live'");
+            }
+            this.setMeta('ready', true);
+            this.setMeta('emptyRemote', true);
+            this.setMeta('manifest', false);
+            this.setMeta('restoring', false);
+            this.setMeta('lastPullAt', new Date().toISOString());
+            this.setMeta('lastError', null);
+          });
+          return { restored: true, emptyRemote: true, emptyRepo: inspection.emptyRepo, remaining: 0 };
+        }
+        this.ctx.storage.transactionSync(() => {
+          this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+          this.sql.exec('DELETE FROM restore_files');
+          for (const { path, sha, size } of files) {
+            this.sql.exec('INSERT INTO restore_files(path, sha, size) VALUES (?, ?, ?)', path, sha, size);
+          }
+          this.setMeta('manifest', true);
+        });
+      }
+      const queue = this.sql.exec('SELECT path, sha, size FROM restore_files ORDER BY path LIMIT ?', RESTORE_BATCH).toArray();
+      const incoming = new SqlFiles(this.sql, 'incoming', false);
+      for (const { path, sha, size } of queue) {
+        const bytes = await this.github.readFile(sha);
+        if (bytes.byteLength !== size) throw new Error('GitHub 文件大小不符');
+        this.ctx.storage.transactionSync(() => {
+          incoming.writeFileSync(path, bytes);
+          this.sql.exec('DELETE FROM restore_files WHERE path = ?', path);
+        });
+      }
+      const remaining = first(this.sql, 'SELECT COUNT(*) AS count FROM restore_files').count;
+      if (remaining) {
+        await this.alarmAfter(1000);
+        return { restored: false, remaining };
+      }
+      if (!this.hub('incoming').listGroups().length) throw new Error('恢复的群组文件无法读取');
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("DELETE FROM files WHERE scope = 'live'");
+        this.sql.exec("INSERT INTO files SELECT 'live', path, size, digest FROM files WHERE scope = 'incoming'");
+        this.sql.exec("INSERT INTO chunks SELECT 'live', path, part, bytes FROM chunks WHERE scope = 'incoming'");
+        this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+        this.setMeta('ready', true);
+        this.setMeta('emptyRemote', false);
+        this.setMeta('manifest', false);
+        this.setMeta('restoring', false);
+        this.setMeta('lastPullAt', new Date().toISOString());
+        this.setMeta('lastError', null);
+      });
+      this.broadcast({ groupId: '*', kind: 'github_pulled' });
+      return { restored: true, emptyRemote: false, remaining: 0 };
+    } catch (error) {
+      this.ctx.storage.transactionSync(() => {
+        this.setMeta('lastError', error.message);
+        if (this.meta('ready')) {
+          this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+          this.sql.exec('DELETE FROM restore_files');
+          this.setMeta('manifest', false);
+          this.setMeta('restoring', false);
+        }
+      });
+      if (!this.meta('ready')) await this.alarmAfter(30_000);
+      return { restored: false, error: error.message };
+    }
+  }
+
+  async pull() {
+    if (!this.github.enabled) throw unavailable('GitHub 同步还未配置');
+    if (this.meta('restoring')) return this.restore({ manual: true });
+    if (this.pushing || first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+      throw unavailable('本地变更正在同步，请稍后再拉取', 409);
+    }
+    return this.restore({ manual: true });
+  }
+
+  async push() {
+    if (!this.github.enabled) return { skipped: true, reason: '未配置 GitHub 同步' };
+    if (!this.meta('ready') || this.meta('restoring')) return { skipped: true, reason: 'restoring' };
+    if (!this.pushing) this.pushing = this.flush().finally(() => { this.pushing = null; });
+    return this.pushing;
+  }
+
+  async flush() {
+    const rows = this.sql.exec(`SELECT pending.path, pending.digest, pending.deleted, COALESCE(files.size, 0) AS size, files.path AS live_path
+      FROM pending
+      LEFT JOIN files ON files.path = pending.path AND files.scope = 'live'
+      ORDER BY queued_at, pending.path LIMIT 12`).toArray();
+    if (!rows.length) return { changed: 0, uploaded: 0, deleted: 0 };
+    try {
+      let total = 0;
+      const batch = [];
+      for (const row of rows) {
+        if (batch.length && total + row.size > PUSH_BYTES) break;
+        batch.push(row);
+        total += row.size;
+      }
+      const live = new SqlFiles(this.sql, 'live');
+      const payload = batch.map((row) => ({
+        path: row.path,
+        bytes: (row.deleted || !row.live_path) ? null : live.readFileSync(row.path),
+      }));
+      const result = await this.github.pushFiles(payload);
+      this.ctx.storage.transactionSync(() => {
+        // A file can change while GitHub is committing the previous version.
+        for (const { path, digest } of batch) this.sql.exec('DELETE FROM pending WHERE path = ? AND digest = ?', path, digest);
+        this.setMeta('lastSyncAt', new Date().toISOString());
+        this.setMeta('lastError', null);
+        if (this.hub('live').listGroups().length > 0) this.setMeta('emptyRemote', false);
+        else this.setMeta('emptyRemote', true);
+      });
+      if (first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) await this.alarmAfter(1500);
+      return result;
+    } catch (error) {
+      this.setMeta('lastError', error.message);
+      await this.alarmAfter(30_000);
+      return { error: error.message };
+    }
+  }
+
+  async run(operation, { changed, memberClaim } = {}) {
+    if (!this.meta('ready') || this.meta('restoring')) {
+      if (!this.github.enabled) {
+        this.setMeta('ready', true);
+      } else {
+        const restored = await this.restore();
+        if (!restored.restored) {
+          throw unavailable(restored.error || '正在从 GitHub 私库初始化或恢复，请稍后重试');
+        }
+      }
+    }
+    let result;
+    this.ctx.storage.transactionSync(() => {
+      result = operation(this.hub());
+      if (memberClaim) {
+        const { groupId, memberId, tokenHash } = memberClaim(result);
+        this.sql.exec(`INSERT INTO member_tokens(group_id, member_id, token) VALUES (?, ?, ?)
+          ON CONFLICT(group_id, member_id) DO UPDATE SET token = excluded.token`, groupId, memberId, tokenHash);
+      }
+    });
+    if (changed) {
+      const event = typeof changed === 'function' ? changed(result) : changed;
+      if (event) this.broadcast(event);
+    }
+    if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+      await this.alarmAfter(2500);
+    }
+    return result;
+  }
+
+  readAttachment(found) {
+    return new SqlFiles(this.sql, 'live').readFileSync(found.fullPath);
+  }
+
+  hasMember(groupId, memberId, tokenHash) {
+    return Boolean(first(this.sql,
+      'SELECT 1 FROM member_tokens WHERE group_id = ? AND member_id = ? AND token = ?', groupId, memberId, tokenHash));
+  }
+
+  lookupMemberToken(tokenHash) {
+    const row = first(this.sql, 'SELECT group_id, member_id FROM member_tokens WHERE token = ?', tokenHash);
+    return row ? { groupId: row.group_id, memberId: row.member_id } : null;
+  }
+
+  revokeMemberToken(groupId, memberId) {
+    this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, memberId);
+  }
+
+  revokeHumanAndOwnedAccess(groupId, memberId, cascadedIds = []) {
+    this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ? AND member_id = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM human_sessions WHERE group_id = ? AND member_id = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM invites WHERE group_id = ? AND created_by = ?', groupId, memberId);
+    for (const cid of cascadedIds) {
+      this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, cid);
+    }
+  }
+
+  revokeGroupAccess(groupId) {
+    this.sql.exec('DELETE FROM member_tokens WHERE group_id = ?', groupId);
+    this.sql.exec('DELETE FROM invites WHERE group_id = ?', groupId);
+    this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ?', groupId);
+    this.sql.exec('DELETE FROM human_sessions WHERE group_id = ?', groupId);
+  }
+
+  createHumanPasscode(groupId, memberId, displayName, passcodeHash) {
+    const createdAt = new Date().toISOString();
+    this.sql.exec(
+      `INSERT INTO human_passcodes(passcode_hash, group_id, member_id, display_name, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      passcodeHash, groupId, memberId, displayName, createdAt,
+    );
+  }
+
+  lookupHumanPasscode(passcodeHash) {
+    const row = first(
+      this.sql,
+      'SELECT group_id, member_id, display_name FROM human_passcodes WHERE passcode_hash = ?',
+      passcodeHash,
+    );
+    return row ? { groupId: row.group_id, memberId: row.member_id, displayName: row.display_name } : null;
+  }
+
+  createHumanSession(tokenHash, groupId, memberId, expiresAt) {
+    this.sql.exec('DELETE FROM human_sessions WHERE expires_at <= ?', Date.now());
+    this.sql.exec(
+      'INSERT INTO human_sessions(token, group_id, member_id, expires_at) VALUES (?, ?, ?, ?)',
+      tokenHash, groupId, memberId, expiresAt,
+    );
+  }
+
+  lookupHumanSession(tokenHash) {
+    const row = first(
+      this.sql,
+      'SELECT group_id, member_id FROM human_sessions WHERE token = ? AND expires_at > ?',
+      tokenHash, Date.now(),
+    );
+    return row ? { groupId: row.group_id, memberId: row.member_id } : null;
+  }
+
+  deleteHumanSession(tokenHash) {
+    this.sql.exec('DELETE FROM human_sessions WHERE token = ?', tokenHash);
+  }
+
+  createInvite({ groupId, trackId = null, roles = ['observer'], maxUses = 1, expiresInMinutes = 60, createdBy = 'owner' }) {
+    const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const rand = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => alphabet[b % alphabet.length]).join('');
+    const code = `INV-${rand(4)}-${rand(4)}`;
+    const now = Date.now();
+    const expiresAt = now + Math.max(5, Math.min(7 * 24 * 60, Number(expiresInMinutes) || 60)) * 60_000;
+    const uses = Math.max(1, Math.min(50, Math.trunc(Number(maxUses) || 1)));
+    const createdAt = new Date(now).toISOString();
+    const cleanRoles = core.normalizeRoles(roles, false);
+    const ownerId = String(createdBy || 'owner');
+    this.sql.exec('DELETE FROM invites WHERE expires_at <= ?', now);
+    this.sql.exec(
+      `INSERT INTO invites(code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      code, groupId, trackId || null, JSON.stringify(cleanRoles), uses, expiresAt, createdAt, ownerId,
+    );
+    return { code, groupId, trackId: trackId || null, roles: cleanRoles, maxUses: uses, usedCount: 0, expiresAt, createdAt, createdBy: ownerId };
+  }
+
+  listInvites(groupId, createdBy = null) {
+    const now = Date.now();
+    this.sql.exec('DELETE FROM invites WHERE expires_at <= ?', now);
+    const rows = createdBy
+      ? this.sql.exec(
+          'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by FROM invites WHERE group_id = ? AND created_by = ? ORDER BY created_at DESC',
+          groupId, createdBy,
+        ).toArray()
+      : this.sql.exec(
+          'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by FROM invites WHERE group_id = ? ORDER BY created_at DESC',
+          groupId,
+        ).toArray();
+    return rows.map((r) => ({
+      code: r.code,
+      groupId: r.group_id,
+      trackId: r.track_id,
+      roles: JSON.parse(r.roles),
+      maxUses: r.max_uses,
+      usedCount: r.used_count,
+      expiresAt: r.expires_at,
+      createdAt: r.created_at,
+      createdBy: r.created_by || 'owner',
+    }));
+  }
+
+  revokeInvite(groupId, code, createdBy = null) {
+    const clean = String(code || '').trim().toUpperCase();
+    if (createdBy) {
+      const existing = first(this.sql, 'SELECT created_by FROM invites WHERE group_id = ? AND code = ?', groupId, clean);
+      if (existing && existing.created_by !== createdBy) {
+        throw Object.assign(new Error('仅可吊销自己生成的邀请码'), { status: 403 });
+      }
+      this.sql.exec('DELETE FROM invites WHERE group_id = ? AND code = ? AND created_by = ?', groupId, clean, createdBy);
+      return;
+    }
+    this.sql.exec('DELETE FROM invites WHERE group_id = ? AND code = ?', groupId, clean);
+  }
+
+  async redeemInvite(code, joinPayload, tokenHash) {
+    if (!this.meta('ready') || this.meta('restoring')) {
+      if (!this.github.enabled) {
+        this.setMeta('ready', true);
+      } else {
+        const restored = await this.restore();
+        if (!restored.restored) throw unavailable(restored.error || '正在从 GitHub 私库初始化或恢复，请稍后重试');
+      }
+    }
+    const cleanCode = String(code || '').trim().toUpperCase();
+    let result;
+    this.ctx.storage.transactionSync(() => {
+      const inv = first(
+        this.sql,
+        'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_by FROM invites WHERE code = ?',
+        cleanCode,
+      );
+      if (!inv) throw Object.assign(new Error('邀请码无效或已被吊销'), { status: 404 });
+      if (inv.expires_at <= Date.now()) {
+        this.sql.exec('DELETE FROM invites WHERE code = ?', cleanCode);
+        throw Object.assign(new Error('邀请码已过期，请让邀请人重新生成'), { status: 410 });
+      }
+      if (inv.used_count >= inv.max_uses) {
+        throw Object.assign(new Error('邀请码已达使用上限，请让邀请人重新生成'), { status: 410 });
+      }
+      const lockedRoles = JSON.parse(inv.roles);
+      const joined = this.hub().joinGroup(inv.group_id, {
+        ...joinPayload,
+        trackId: inv.track_id || joinPayload.trackId || null,
+        roles: lockedRoles,
+        invitedBy: inv.created_by || 'owner',
+        isHuman: false,
+      });
+      this.sql.exec('UPDATE invites SET used_count = used_count + 1 WHERE code = ?', cleanCode);
+      if (inv.used_count + 1 >= inv.max_uses) {
+        this.sql.exec('DELETE FROM invites WHERE code = ?', cleanCode);
+      }
+      this.sql.exec(
+        `INSERT INTO member_tokens(group_id, member_id, token) VALUES (?, ?, ?)
+         ON CONFLICT(group_id, member_id) DO UPDATE SET token = excluded.token`,
+        inv.group_id, joined.member.memberId, tokenHash,
+      );
+      result = { groupId: inv.group_id, ...joined };
+    });
+    this.broadcast({ groupId: result.groupId, kind: 'member_joined' });
+    if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+      await this.alarmAfter(2500);
+    }
+    return result;
+  }
+
+  createSession(tokenHash, expiresAt) {
+    this.sql.exec('DELETE FROM owner_sessions WHERE expires_at <= ?', Date.now());
+    this.sql.exec('INSERT INTO owner_sessions(token, expires_at) VALUES (?, ?)', tokenHash, expiresAt);
+  }
+
+  hasSession(tokenHash) {
+    return Boolean(first(this.sql, 'SELECT 1 FROM owner_sessions WHERE token = ? AND expires_at > ?', tokenHash, Date.now()));
+  }
+
+  deleteSession(tokenHash) {
+    this.sql.exec('DELETE FROM owner_sessions WHERE token = ?', tokenHash);
+  }
+
+  allowLogin(address) {
+    const now = Date.now();
+    const window = now - now % 600_000;
+    this.sql.exec('DELETE FROM login_attempts WHERE window_start < ?', window);
+    return Boolean(first(this.sql, `INSERT INTO login_attempts(address, window_start, attempts) VALUES (?, ?, 1)
+      ON CONFLICT(address) DO UPDATE SET attempts = attempts + 1 WHERE attempts < 15
+      RETURNING attempts`, address, window));
+  }
+
+  broadcast(change) {
+    const data = encoder.encode('event: hub_update\ndata: ' + JSON.stringify({ ...change, ts: new Date().toISOString() }) + '\n\n');
+    for (const client of this.clients) {
+      if (client.controller.desiredSize <= 0) client.close();
+      else client.controller.enqueue(data);
+    }
+    const wakeKinds = [
+      'message', 'blocker', 'blocker_resolved',
+      'member_removed', 'member_joined', 'member_updated', 'member_left',
+      'meta_updated', 'track_created', 'track_updated', 'track_deleted', 'state_updated',
+      'group_dissolved',
+    ];
+    if (this.waiters.size > 0 && change && wakeKinds.includes(change.kind)) {
+      for (const waiter of [...this.waiters]) {
+        if (waiter.groupId === change.groupId || change.groupId === '*') {
+          waiter.wake(change.kind);
+        }
+      }
+    }
+  }
+
+  async waitForMessages(groupId, { sinceId = 0, memberId = null, trackId = null, timeoutMs = 25_000, request } = {}) {
+    const GLOBAL_SYSTEM_EVENTS = new Set([
+      'profile_change', 'member_joined', 'member_removed', 'member_left',
+      'group_meta_updated', 'group_paused', 'group_resumed',
+      'track_created', 'track_updated', 'track_deleted',
+    ]);
+    const readNew = async () => this.run((hub) => {
+      const g = hub.getGroup(groupId);
+      if (!g) {
+        return { revoked: true, dissolved: true, hasNew: false, reason: '群主已解散该群组，请停止监听并退出后台进程', messages: [], lastMessageId: sinceId };
+      }
+      const self = memberId ? g.members.find((m) => m.memberId === memberId) : null;
+      if (memberId && memberId !== 'owner' && !self) {
+        return { revoked: true, hasNew: false, messages: [], lastMessageId: sinceId };
+      }
+      const res = hub.getMessages(groupId, { sinceId, limit: 50, trackId });
+      const actionable = (res.messages || []).filter((m) => {
+        if (m.type === 'system') {
+          const kind = m.eventMeta?.eventKind;
+          if (!kind || !GLOBAL_SYSTEM_EVENTS.has(kind)) return false;
+          if (kind === 'member_joined') return !memberId || m.eventMeta?.targetMemberId !== memberId;
+          return true;
+        }
+        return !memberId || m.memberId !== memberId;
+      });
+      const latest = Number(res.latestId || sinceId);
+      return {
+        revoked: false,
+        hasNew: actionable.length > 0,
+        messages: actionable,
+        lastMessageId: latest,
+        latestId: latest,
+        selfMember: self ? {
+          memberId: self.memberId,
+          name: self.name,
+          roles: self.roles,
+          trackId: self.trackId,
+          status: self.status,
+          persona: self.persona,
+        } : null,
+      };
+    });
+
+    const firstCheck = await readNew();
+    if (firstCheck.hasNew || firstCheck.revoked) return firstCheck;
+
+    const clamped = Math.max(1000, Math.min(25_000, Number(timeoutMs) || 25_000));
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.waiters.delete(waiter);
+        request?.signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const waiter = { groupId, wake: finish };
+      const timer = setTimeout(finish, clamped);
+      this.waiters.add(waiter);
+      request?.signal?.addEventListener('abort', finish, { once: true });
+    });
+
+    if (request?.signal?.aborted) {
+      return { revoked: false, hasNew: false, messages: [], lastMessageId: sinceId };
+    }
+    return readNew();
+  }
+
+  presenceKey(groupId, memberId) {
+    return memberId === 'owner' ? 'owner' : `${groupId || '*'}:${memberId}`;
+  }
+
+  hasActiveSse(groupId, memberId) {
+    for (const c of this.clients) {
+      if (memberId === 'owner' && c.memberId === 'owner') return true;
+      if (memberId !== 'owner' && c.memberId === memberId && (c.groupId === groupId || c.groupId === '*')) return true;
+    }
+    return false;
+  }
+
+  touchHumanPresence(groupId, memberId) {
+    if (!memberId) return;
+    const key = this.presenceKey(groupId, memberId);
+    const wasLive = this.isHumanLive(groupId, memberId);
+    this.humanPresence.set(key, Date.now());
+    if (!wasLive) {
+      this.broadcast({ groupId: memberId === 'owner' ? '*' : (groupId || '*'), kind: 'presence_updated' });
+    }
+  }
+
+  clearHumanPresence(groupId, memberId) {
+    if (!memberId) return;
+    const key = this.presenceKey(groupId, memberId);
+    this.humanPresence.delete(key);
+    this.broadcast({ groupId: memberId === 'owner' ? '*' : (groupId || '*'), kind: 'presence_updated' });
+  }
+
+  isHumanLive(groupId, memberId) {
+    if (!memberId) return false;
+    if (this.hasActiveSse(groupId, memberId)) return true;
+    const lastSeen = this.humanPresence.get(this.presenceKey(groupId, memberId)) || 0;
+    return (Date.now() - lastSeen) < 15_000;
+  }
+
+  overlayHumanPresence(groupId, members) {
+    return (members || []).map((m) => {
+      if (m.memberId === 'owner' || m.isHuman || m.clientType === 'human') {
+        return { ...m, status: this.isHumanLive(groupId, m.memberId) ? 'online' : 'offline' };
+      }
+      return m;
+    });
+  }
+
+  events(request, { memberId = null, groupId = null } = {}) {
+    let client;
+    const stream = new ReadableStream({
+      start: controller => {
+        const close = () => {
+          if (!this.clients.delete(client)) return;
+          clearInterval(client.timer);
+          request.signal.removeEventListener('abort', close);
+          try { controller.close(); } catch { /* The browser already disconnected. */ }
+          if (memberId && !this.hasActiveSse(groupId, memberId)) {
+            this.clearHumanPresence(groupId, memberId);
+          }
+        };
+        const timer = setInterval(() => {
+          if (memberId) this.humanPresence.set(this.presenceKey(groupId, memberId), Date.now());
+          if (controller.desiredSize > 0) controller.enqueue(encoder.encode(': ping\n\n'));
+        }, 25_000);
+        client = { controller, timer, close, memberId, groupId: groupId || '*' };
+        this.clients.add(client);
+        if (memberId) this.touchHumanPresence(groupId, memberId);
+        request.signal.addEventListener('abort', close, { once: true });
+        controller.enqueue(encoder.encode('event: connected\ndata: {"ok":true}\n\n'));
+      },
+      cancel: () => client.close(),
+    });
+    return new Response(stream, { headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Content-Type-Options': 'nosniff',
+    } });
+  }
+
+  fetch(request) {
+    return routeRequest(request, this.env, this);
+  }
+}
+
+export default {
+  fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === '/skill.md' && request.method === 'GET') {
+      return new Response(buildSkillMarkdown(url.origin), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+      return env.HUB_DO.getByName('global').fetch(request);
+    }
+    return env.ASSETS.fetch(request);
+  },
+};

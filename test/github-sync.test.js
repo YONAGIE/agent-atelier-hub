@@ -1,0 +1,549 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { pathToFileURL } = require('node:url');
+
+function gitBlobSha(buf) {
+  return crypto.createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${buf.length}\0`), buf])).digest('hex');
+}
+
+function fakeSha(seed) {
+  return crypto.createHash('sha1').update(String(seed)).digest('hex');
+}
+
+/**
+ * Minimal in-memory GitHub REST & Git Data API mock server for testing:
+ * - 0-commit empty repo (HTTP 409 on /git/ref, 0 branches, Contents API bootstrap)
+ * - Existing repo with wrong branch name (HTTP 404 on /git/ref, non-empty branches)
+ * - Existing repo with README only (valid empty snapshot without data/)
+ * - Atomic Tree + Commit push (including sha: null file deletions)
+ * - Full blob restore & 401/403/404 error handling
+ */
+function createMockGitHub({
+  owner = 'tester',
+  repo = 'private-data',
+  token = 'test-pat-123456',
+  defaultBranch = 'main',
+  mode = 'zero-commit', // 'zero-commit' | 'readme-only' | 'has-data'
+  writable = true,
+  initialFiles = {},
+} = {}) {
+  const blobs = new Map(); // sha -> Buffer
+  const trees = new Map(); // sha -> Map(filePath -> { sha, mode })
+  const commits = new Map(); // sha -> { treeSha, parents, message }
+  const refs = new Map(); // branch -> commitSha
+  let seq = 1;
+  let failBlobReadAfter = Infinity;
+  let blobReadCount = 0;
+
+  function storeBlob(buf) {
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    const sha = gitBlobSha(b);
+    blobs.set(sha, b);
+    return sha;
+  }
+
+  function createCommit(branch, fileMap, parents = [], message = 'init') {
+    const treeSha = fakeSha(`tree:${seq++}`);
+    trees.set(treeSha, new Map(fileMap));
+    const commitSha = fakeSha(`commit:${seq++}`);
+    commits.set(commitSha, { treeSha, parents, message });
+    refs.set(branch, commitSha);
+    return commitSha;
+  }
+
+  if (mode === 'readme-only') {
+    const files = new Map();
+    files.set('README.md', { sha: storeBlob('# Empty Data Repo\n'), mode: '100644' });
+    createCommit(defaultBranch, files);
+  } else if (mode === 'has-data') {
+    const files = new Map();
+    for (const [p, content] of Object.entries(initialFiles)) {
+      files.set(p, { sha: storeBlob(content), mode: '100644' });
+    }
+    createCommit(defaultBranch, files);
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const send = (status, body, contentType = 'application/json') => {
+      res.writeHead(status, { 'Content-Type': contentType });
+      if (Buffer.isBuffer(body)) res.end(body);
+      else res.end(typeof body === 'string' ? body : JSON.stringify(body));
+    };
+
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      return send(401, { message: 'Bad credentials' });
+    }
+
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const prefix = `/repos/${owner}/${repo}`;
+    if (!url.pathname.startsWith(prefix)) {
+      return send(404, { message: 'Not Found' });
+    }
+    const sub = url.pathname.slice(prefix.length);
+
+    let body = {};
+    if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (raw) body = JSON.parse(raw);
+    }
+
+    // Repo info
+    if (req.method === 'GET' && sub === '') {
+      return send(200, {
+        full_name: `${owner}/${repo}`,
+        private: true,
+        default_branch: defaultBranch,
+        permissions: { pull: true, push: writable },
+      });
+    }
+
+    // Branches list
+    if (req.method === 'GET' && sub === '/branches') {
+      return send(200, [...refs.keys()].map((name) => ({ name, commit: { sha: refs.get(name) } })));
+    }
+
+    // Contents API (bootstrap initial commit on 0-commit repo)
+    const mContents = /^\/contents\/(.+)$/.exec(sub);
+    if (req.method === 'PUT' && mContents) {
+      if (!writable) return send(403, { message: 'Forbidden' });
+      const filePath = mContents[1].split('/').map(decodeURIComponent).join('/');
+      const branch = body.branch || defaultBranch;
+      const buf = Buffer.from(body.content || '', 'base64');
+      const sha = storeBlob(buf);
+      const existingCommit = refs.get(branch);
+      const baseFiles = existingCommit ? new Map(trees.get(commits.get(existingCommit).treeSha)) : new Map();
+      baseFiles.set(filePath, { sha, mode: '100644' });
+      const newCommit = createCommit(branch, baseFiles, existingCommit ? [existingCommit] : [], body.message || 'init');
+      return send(201, { content: { path: filePath, sha }, commit: { sha: newCommit } });
+    }
+
+    // Git ref GET / PATCH
+    const mRef = /^\/git\/refs?\/heads\/(.+)$/.exec(sub);
+    if (mRef) {
+      const branch = mRef[1].split('/').map(decodeURIComponent).join('/');
+      if (req.method === 'GET') {
+        if (refs.size === 0) return send(409, { message: 'Git Repository is empty.' });
+        const head = refs.get(branch);
+        if (!head) return send(404, { message: 'Not Found' });
+        return send(200, { ref: `refs/heads/${branch}`, object: { sha: head } });
+      }
+      if (req.method === 'PATCH') {
+        if (!writable) return send(403, { message: 'Forbidden' });
+        if (!commits.has(body.sha)) return send(422, { message: 'Invalid commit sha' });
+        refs.set(branch, body.sha);
+        return send(200, { ref: `refs/heads/${branch}`, object: { sha: body.sha } });
+      }
+    }
+
+    // Git commit GET / POST
+    if (req.method === 'GET' && sub.startsWith('/git/commits/')) {
+      const sha = sub.slice('/git/commits/'.length);
+      const c = commits.get(sha);
+      if (!c) return send(404, { message: 'Not Found' });
+      return send(200, { sha, tree: { sha: c.treeSha }, parents: c.parents.map((p) => ({ sha: p })) });
+    }
+    if (req.method === 'POST' && sub === '/git/commits') {
+      if (!writable) return send(403, { message: 'Forbidden' });
+      const commitSha = fakeSha(`commit:${seq++}`);
+      commits.set(commitSha, { treeSha: body.tree, parents: body.parents || [], message: body.message || '' });
+      return send(201, { sha: commitSha });
+    }
+
+    // Git blobs GET / POST
+    if (req.method === 'POST' && sub === '/git/blobs') {
+      if (!writable) return send(403, { message: 'Forbidden' });
+      const buf = Buffer.from(body.content || '', body.encoding || 'utf8');
+      const sha = storeBlob(buf);
+      return send(201, { sha });
+    }
+    if (req.method === 'GET' && sub.startsWith('/git/blobs/')) {
+      blobReadCount += 1;
+      if (blobReadCount > failBlobReadAfter) return send(502, { message: 'Simulated mid-restore interruption' });
+      const sha = sub.slice('/git/blobs/'.length);
+      const buf = blobs.get(sha);
+      if (!buf) return send(404, { message: 'Not Found' });
+      return send(200, buf, 'application/octet-stream');
+    }
+
+    // Git trees GET / POST
+    if (req.method === 'POST' && sub === '/git/trees') {
+      if (!writable) return send(403, { message: 'Forbidden' });
+      const base = trees.get(body.base_tree) ? new Map(trees.get(body.base_tree)) : new Map();
+      for (const entry of (body.tree || [])) {
+        if (entry.sha === null) base.delete(entry.path);
+        else base.set(entry.path, { sha: entry.sha, mode: entry.mode || '100644' });
+      }
+      const treeSha = fakeSha(`tree:${seq++}`);
+      trees.set(treeSha, base);
+      return send(201, { sha: treeSha });
+    }
+    if (req.method === 'GET' && sub.startsWith('/git/trees/')) {
+      const sha = sub.slice('/git/trees/'.length);
+      const recursive = url.searchParams.get('recursive') === '1';
+      // Support data subtree sha (`data:<rootSha>`)
+      if (sha.startsWith('dddddddddddddddddddddddddddddddddddddddd'.slice(0, 4)) && trees.has(sha)) {
+        const subFiles = trees.get(sha);
+        const list = [...subFiles.entries()].map(([p, info]) => ({
+          path: p,
+          type: 'blob',
+          mode: info.mode,
+          sha: info.sha,
+          size: blobs.get(info.sha).length,
+        }));
+        return send(200, { sha, truncated: false, tree: list });
+      }
+      const rootFiles = trees.get(sha);
+      if (!rootFiles) return send(404, { message: 'Not Found' });
+      if (!recursive) {
+        const hasData = [...rootFiles.keys()].some((p) => p.startsWith('data/'));
+        const entries = [];
+        if (hasData) {
+          const dataSubSha = 'dddd' + fakeSha(`data-sub:${sha}`).slice(4);
+          const dataMap = new Map();
+          for (const [p, info] of rootFiles.entries()) {
+            if (p.startsWith('data/')) dataMap.set(p.slice('data/'.length), info);
+          }
+          trees.set(dataSubSha, dataMap);
+          entries.push({ path: 'data', type: 'tree', mode: '040000', sha: dataSubSha });
+        }
+        return send(200, { sha, truncated: false, tree: entries });
+      }
+      return send(200, { sha, truncated: false, tree: [] });
+    }
+
+    return send(404, { message: `Unhandled ${req.method} ${sub}` });
+  });
+
+  return {
+    server,
+    setFailBlobReadAfter(limit) {
+      failBlobReadAfter = limit;
+      blobReadCount = 0;
+    },
+    getBranchFiles(branch = defaultBranch) {
+      const head = refs.get(branch);
+      if (!head) return null;
+      const fileMap = trees.get(commits.get(head).treeSha);
+      const out = {};
+      for (const [p, info] of fileMap.entries()) {
+        out[p] = blobs.get(info.sha);
+      }
+      return out;
+    },
+  };
+}
+
+test('GitHubSync: 0-commit empty repo bootstrap, deletion sync without resurrection, and restore', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const mock = createMockGitHub({ mode: 'zero-commit' });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-sync-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-sync-b-'));
+  const dirC = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-sync-c-'));
+
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+    fs.rmSync(dirC, { recursive: true, force: true });
+  });
+
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  };
+
+  // 1. First startup on a 0-commit empty private repo MUST succeed cleanly with 0 groups
+  const svcA = new NodeHubService({ dataDir: dirA, env });
+  const startupA = await svcA.startupSync();
+  assert.equal(startupA.restored, true);
+  assert.equal(startupA.emptyRemote, true);
+  assert.equal(startupA.emptyRepo, true);
+  assert.equal((await svcA.status()).ready, true);
+  assert.deepEqual(svcA.hub().listGroups(), []);
+
+  // 2. Create first group, message, and binary attachment, then push to empty repo
+  const created = await svcA.run((hub) => hub.createGroup({
+    name: '空私库首测群',
+    trackTitle: '主线一 · 初始化',
+    goal: '验证首次写入与恢复',
+    rules: ['禁止回退旧配置'],
+  }));
+  const gid = created.meta.id;
+  const binPayload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const att = await svcA.run((hub) => hub.addAttachment(gid, {
+    name: 'sample.png',
+    mimeType: 'image/png',
+    base64Data: binPayload.toString('base64'),
+    uploadedBy: '群主',
+  }));
+  await svcA.run((hub) => hub.sendMessage(gid, {
+    memberId: 'owner',
+    type: 'command',
+    content: '第一条需要备份的消息',
+    attachmentIds: [att.id],
+  }));
+
+  const push1 = await svcA.push();
+  assert.ok(!push1.error, `Expected push success, got ${push1.error}`);
+  assert.ok(push1.changed > 0);
+  const statusAfterPush = await svcA.status();
+  assert.equal(statusAfterPush.pending, 0);
+  assert.equal(statusAfterPush.lastError, null);
+  assert.equal(statusAfterPush.emptyRemote, false);
+
+  // Verify runtime secrets file (.hub-runtime.json) is NEVER pushed to GitHub
+  const remoteFiles = mock.getBranchFiles('main');
+  assert.ok(remoteFiles[`data/groups/${gid}/meta.json`]);
+  assert.ok(remoteFiles[`data/groups/${gid}/messages.json`]);
+  assert.ok(!Object.keys(remoteFiles).some((k) => k.includes('.hub-runtime')));
+
+  // 3. Second clean instance restores full group, message, and exact attachment bytes
+  const svcB = new NodeHubService({ dataDir: dirB, env });
+  const startupB = await svcB.startupSync();
+  assert.equal(startupB.restored, true);
+  assert.equal(startupB.emptyRemote, false);
+  const restoredGroups = svcB.hub().listGroups();
+  assert.equal(restoredGroups.length, 1);
+  assert.equal(restoredGroups[0].name, '空私库首测群');
+  const restoredAtt = svcB.hub().getAttachmentFile(gid, att.id);
+  assert.ok(restoredAtt);
+  assert.deepEqual(svcB.readAttachment(restoredAtt), binPayload);
+
+  // 4. Dissolve the last group -> push deletion -> pending MUST reach 0 -> third clean instance MUST NOT resurrect it
+  await svcA.run((hub) => hub.deleteGroup(gid));
+  const pushDelete = await svcA.push();
+  assert.ok(!pushDelete.error, `Expected delete push success, got ${pushDelete.error}`);
+  assert.ok(pushDelete.deleted > 0);
+  assert.equal((await svcA.status()).pending, 0);
+
+  const remoteAfterDelete = mock.getBranchFiles('main');
+  assert.equal(Object.keys(remoteAfterDelete).filter((k) => k.startsWith(`data/groups/${gid}/`)).length, 0);
+
+  const svcC = new NodeHubService({ dataDir: dirC, env });
+  const startupC = await svcC.startupSync();
+  assert.equal(startupC.restored, true);
+  assert.equal(startupC.emptyRemote, true);
+  assert.deepEqual(svcC.hub().listGroups(), []);
+
+  svcA.dispose();
+  svcB.dispose();
+  svcC.dispose();
+});
+
+test('GitHubSync: distinguishes misspelled branch, bad token, read-only token, and README-only empty snapshot', async (t) => {
+  const { GitHubSync } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'github-sync.js')).href);
+
+  // Repo already has commits on `main` (README only)
+  const mock = createMockGitHub({ mode: 'readme-only', defaultBranch: 'main' });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+  t.after(() => new Promise((resolve) => mock.server.close(resolve)));
+
+  // 1. Valid README-only snapshot on `main` -> emptyRepo=false, hasGroups=false
+  const validEmpty = new GitHubSync({
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  });
+  const snap = await validEmpty.inspect();
+  assert.equal(snap.emptyRepo, false);
+  assert.equal(snap.hasGroups, false);
+  assert.deepEqual(snap.files, []);
+
+  // 2. Misspelled branch `mian` MUST throw clear error instead of masquerading as empty repo
+  const wrongBranch = new GitHubSync({
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'mian',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  });
+  await assert.rejects(() => wrongBranch.inspect(), /分支 "mian" 不存在.*main/);
+
+  // 3. Invalid token -> HTTP 401 error
+  const badToken = new GitHubSync({
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'wrong-token',
+    GITHUB_API_ORIGIN: origin,
+  });
+  await assert.rejects(() => badToken.inspect(), /HTTP 401/);
+
+  // 4. Non-existent repo -> HTTP 404 error
+  const missingRepo = new GitHubSync({
+    GITHUB_SYNC_REPO: 'tester/does-not-exist',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  });
+  await assert.rejects(() => missingRepo.inspect(), /HTTP 404/);
+
+  // 5. Read-only token on 0-commit repo -> HTTP 403 error
+  const roMock = createMockGitHub({ mode: 'zero-commit', writable: false });
+  await new Promise((resolve) => roMock.server.listen(0, '127.0.0.1', resolve));
+  const roOrigin = `http://127.0.0.1:${roMock.server.address().port}`;
+  t.after(() => new Promise((resolve) => roMock.server.close(resolve)));
+
+  const roSync = new GitHubSync({
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: roOrigin,
+  });
+  await assert.rejects(() => roSync.inspect(), /403/);
+});
+
+test('GitHubSync: backward-compatible restore of legacy backup missing replyMode/groupMode/contentFormat', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const legacyGroupId = 'legacy-team';
+  const mock = createMockGitHub({
+    mode: 'has-data',
+    initialFiles: {
+      [`data/groups/${legacyGroupId}/meta.json`]: JSON.stringify({
+        id: legacyGroupId,
+        name: '历史迁移群',
+        maxTracks: 3,
+        maxTopicRounds: 3,
+        maxTotalRounds: 20,
+      }),
+      [`data/groups/${legacyGroupId}/state.json`]: JSON.stringify({
+        tracks: [{ id: 'track-1', title: '主线一', status: 'in_progress', goal: '旧数据兼容', rules: ['保持兼容'] }],
+        attachments: [],
+      }),
+      [`data/groups/${legacyGroupId}/members.json`]: JSON.stringify([
+        { memberId: 'owner', name: '群主', roles: ['owner'], clientType: 'hub' },
+        { memberId: 'm_legacy', name: '老成员', roles: ['worker'], trackId: 'track-1', clientType: 'codex' },
+      ]),
+      [`data/groups/${legacyGroupId}/messages.json`]: JSON.stringify([
+        { id: 1, memberId: 'm_legacy', senderName: '老成员', type: 'chat', content: '历史消息原文' },
+      ]),
+    },
+  });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-legacy-'));
+
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const svc = new NodeHubService({
+    dataDir: dir,
+    env: {
+      GITHUB_SYNC_REPO: 'tester/private-data',
+      GITHUB_SYNC_BRANCH: 'main',
+      GITHUB_TOKEN: 'test-pat-123456',
+      GITHUB_API_ORIGIN: origin,
+    },
+  });
+  const res = await svc.startupSync();
+  assert.equal(res.restored, true);
+  const g = svc.hub().getGroup(legacyGroupId);
+  assert.ok(g);
+  assert.equal(g.meta.groupMode, 'open');
+  const legacyMember = g.members.find((m) => m.memberId === 'm_legacy');
+  assert.equal(legacyMember.replyMode, 'auto');
+  assert.equal(g.messages[0].content, '历史消息原文');
+  assert.equal(Object.hasOwn(g.messages[0], 'contentFormat'), false);
+  svc.dispose();
+});
+
+test('NodeHubService restart safety: unpushed local deletion survives restart, remote committed empty snapshot clears stale local, and mid-restore failure keeps local usable', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const mock = createMockGitHub({ mode: 'zero-commit' });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-restart-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-restart-b-'));
+
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  });
+
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  };
+
+  // Setup: Instance A creates a group and syncs to remote; Instance B syncs the same group locally.
+  const svcA1 = new NodeHubService({ dataDir: dirA, env });
+  await svcA1.startupSync();
+  const created = await svcA1.run((hub) => hub.createGroup({ name: '重启安全测试群', trackTitle: '主线一', goal: '验证重启不丢删除' }));
+  const gid = created.meta.id;
+  assert.ok(!(await svcA1.push()).error);
+
+  const svcB1 = new NodeHubService({ dataDir: dirB, env });
+  await svcB1.startupSync();
+  assert.equal(svcB1.hub().listGroups().length, 1);
+
+  // Scenario 1: Local deletes group on A, then A restarts BEFORE pushing!
+  // After restart, old group MUST NOT be restored and pending deletion MUST survive and push cleanly.
+  await svcA1.run((hub) => hub.deleteGroup(gid));
+  svcA1.dispose(); // Simulate abrupt restart before debounce timer fires
+
+  const svcA2 = new NodeHubService({ dataDir: dirA, env });
+  const startA2 = await svcA2.startupSync();
+  assert.equal(startA2.preservedPending, true);
+  assert.ok(startA2.pending > 0);
+  assert.deepEqual(svcA2.hub().listGroups(), []);
+
+  const pushAfterRestart = await svcA2.push();
+  assert.ok(!pushAfterRestart.error);
+  assert.ok(pushAfterRestart.deleted > 0);
+  assert.equal((await svcA2.status()).pending, 0);
+
+  // Scenario 2: Remote now has a committed empty snapshot (with data/.hub-keep).
+  // Old Instance B (which still has the old group on disk and syncedCommit from earlier) restarts:
+  // B MUST clear stale local group instead of re-queueing and pushing it back to remote!
+  svcB1.dispose();
+  const svcB2 = new NodeHubService({ dataDir: dirB, env });
+  const startB2 = await svcB2.startupSync();
+  assert.equal(startB2.restored, true);
+  assert.equal(startB2.emptyRemote, true);
+  assert.deepEqual(svcB2.hub().listGroups(), []);
+  assert.equal((await svcB2.status()).pending, 0);
+
+  // Scenario 3: Mid-restore interruption keeps existing local group intact and usable.
+  const created2 = await svcA2.run((hub) => hub.createGroup({ name: '中断回滚测试群', trackTitle: '主线一', goal: '验证中断不破坏本地' }));
+  assert.ok(!(await svcA2.push()).error);
+  await svcB2.pull();
+  assert.equal(svcB2.hub().listGroups().length, 1);
+
+  // Add another message on A so remote changes, then simulate blob failure halfway during B's manual pull.
+  await svcA2.run((hub) => hub.sendMessage(created2.meta.id, { memberId: 'owner', type: 'command', content: '远端新消息' }));
+  assert.ok(!(await svcA2.push()).error);
+
+  mock.setFailBlobReadAfter(1);
+  const failedPull = await svcB2.pull();
+  assert.equal(failedPull.restored, false);
+  assert.ok(failedPull.error);
+  // Local data on B MUST remain completely intact and readable!
+  assert.equal(svcB2.hub().listGroups().length, 1);
+  assert.equal(svcB2.hub().listGroups()[0].name, '中断回滚测试群');
+  assert.equal((await svcB2.status()).ready, true);
+
+  mock.setFailBlobReadAfter(Infinity);
+  svcA2.dispose();
+  svcB2.dispose();
+});
+

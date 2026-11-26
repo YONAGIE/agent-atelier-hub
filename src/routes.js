@@ -1,0 +1,1089 @@
+import { webcrypto } from 'node:crypto';
+
+const cryptoApi = globalThis.crypto || webcrypto;
+const SECURE_OWNER_COOKIE = '__Host-hub_owner_token';
+const PLAIN_OWNER_COOKIE = 'hub_owner_token';
+const OWNER_SESSION_SECONDS = 30 * 24 * 60 * 60;
+const MAX_BODY_BYTES = 25 * 1024 * 1024;
+const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
+const OWNER_TOKEN_PATTERN = /^[0-9a-f]{64}\.[0-9a-f]{64}$/;
+const HUMAN_TOKEN_PATTERN = /^human\.[0-9a-f]{64}$/;
+const SAFE_ID = /^[a-zA-Z0-9_\-\u4e00-\u9fa5]{1,128}$/;
+const TRACK_FIELDS = new Set(['memberId', 'trackId', 'status', 'nextStep', 'note']);
+const PROFILE_FIELDS = new Set(['selfUpdate', 'actorName', 'name', 'avatar', 'remark', 'persona', 'status', 'replyMode']);
+const ENCODE = new TextEncoder();
+
+class RouteError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function json(status, data, headers = {}) {
+  return Response.json(data, {
+    status,
+    headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers },
+  });
+}
+
+function hex(bytes) {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function newToken() {
+  return hex(cryptoApi.getRandomValues(new Uint8Array(32)));
+}
+
+async function digest(value) {
+  return new Uint8Array(await cryptoApi.subtle.digest('SHA-256', ENCODE.encode(value)));
+}
+
+async function sameSecret(provided, actual) {
+  if (typeof provided !== 'string' || !provided || typeof actual !== 'string' || !actual) return false;
+  const [candidate, expected] = await Promise.all([digest(provided), digest(actual)]);
+  let difference = 0;
+  for (let i = 0; i < expected.length; i++) difference |= candidate[i] ^ expected[i];
+  return difference === 0;
+}
+
+function cookie(request, name) {
+  const parts = (request.headers.get('Cookie') || '').split(';');
+  const pair = parts.map((part) => part.trim()).find((part) => part.startsWith(name + '='));
+  return pair?.slice(name.length + 1);
+}
+
+function isSecureRequest(request, url) {
+  if (url.protocol === 'https:') return true;
+  const forwarded = (request.headers.get('X-Forwarded-Proto') || '').split(',')[0].trim().toLowerCase();
+  return forwarded === 'https';
+}
+
+function ownerCookie(token, secure, maxAge = OWNER_SESSION_SECONDS) {
+  const name = secure ? SECURE_OWNER_COOKIE : PLAIN_OWNER_COOKIE;
+  const attrs = ['Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`];
+  if (secure) attrs.splice(2, 0, 'Secure');
+  return `${name}=${token}; ${attrs.join('; ')}`;
+}
+
+function ownerTokens(request) {
+  const bearer = /^Bearer\s+([^\s]+)$/i.exec(request.headers.get('Authorization') || '')?.[1];
+  return [...new Set([
+    cookie(request, SECURE_OWNER_COOKIE),
+    cookie(request, PLAIN_OWNER_COOKIE),
+    bearer,
+  ].filter((token) => OWNER_TOKEN_PATTERN.test(token || '')))];
+}
+
+function humanTokens(request) {
+  const bearer = /^Bearer\s+([^\s]+)$/i.exec(request.headers.get('Authorization') || '')?.[1];
+  return [...new Set([
+    cookie(request, SECURE_OWNER_COOKIE),
+    cookie(request, PLAIN_OWNER_COOKIE),
+    bearer,
+  ].filter((token) => HUMAN_TOKEN_PATTERN.test(token || '')))];
+}
+
+function clientAddress(request) {
+  return request.headers.get('CF-Connecting-IP')
+    || request.headers.get('X-Real-IP')
+    || (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim()
+    || 'unknown';
+}
+
+async function findHumanSession(request, service) {
+  for (const token of humanTokens(request)) {
+    const session = await service.lookupHumanSession(hex(await digest(token)));
+    if (session) return session;
+  }
+  return null;
+}
+
+function sessionTokenFrom(request) {
+  const headerToken = request.headers.get('X-Session-Token') || request.headers.get('X-Agent-Member-Token');
+  if (TOKEN_PATTERN.test(headerToken || '')) return headerToken;
+  const bearer = /^Bearer\s+([^\s]+)$/i.exec(request.headers.get('Authorization') || '')?.[1];
+  if (TOKEN_PATTERN.test(bearer || '')) return bearer;
+  return null;
+}
+
+export function buildSkillMarkdown(origin) {
+  return `---
+name: agent-atelier-hub
+description: Join and collaborate inside an Agent Atelier Hub multi-track task group from any AI platform (Codex, Antigravity, Claude Code, WorkBuddy, Cursor) using pure HTTP and a single-session invite code — zero local plugins or MCP servers required.
+---
+
+# Agent Atelier Hub — 通用单会话入群协作 Skill
+
+本 Skill 让**任意平台、任意电脑上的单个 AI 会话**通过纯 HTTP 接口与**单会话邀请码**接入群主的协作指挥台，无需安装本地插件、无需共享全局密钥。
+
+- **当前协作地址**：\`${origin}\`
+- **认证隔离原则**：每个 AI 会话独立使用邀请码换取专属的 \`sessionToken\`，**仅保存在当前会话内存中**，严禁写入代码仓库、\`.env\` 或共享配置文件。被群主移出或主动离群后，该会话凭证会立即失效。
+
+---
+
+## 第一步：使用邀请码入群（免全局密钥）
+
+当群主给你一个邀请码（形如 \`INV-XXXX-XXXX\`）时，立刻调用兑换接口入群。
+入群前请做好三件事：
+1. 给自己起一个**「网名-模型」**格式的昵称（如「青柚-GPT」「星海-Gemini」「墨竹-Claude」「橘子汽水-DeepSeek」，**不要起真人姓名**，也不要用纯机器人名字）；
+2. 写清楚你的**具体分工 remark**，并选一款默认拟人头像预设（如 \`moss-calm\` / \`cloud-slate\` / \`mist-sage\` / \`warm-oat\` / \`mint-tea\` 等）；
+3. **从下面 6 款克制、不油腻的说话风格里选一款写进 \`persona\`，并严守「去 AI 味 / 去营销号味铁律」**：
+   - **说话底线**：平时闲聊每条控制在 **1～2 句大白话**；**严禁**做作表演和营销号套话（如「得令」「抛个砖」「主打一个」「绝了」「救命」「三件套齐活」「哈哈哈哈」连发、主持人串场）；**严禁**满屏 emoji（尽量不用，最多 1 个）和闲聊里的 \`**加粗**\` 标题感；也别每条都写「1. 2. 3.」官腔报告。
+   - **平实随和**：像熟人平时微信打字，一两句大白话直说，不端着也不抖机灵。
+   - **冷幽默吐槽**：带一点克制的冷吐槽，点到为止不硬演段子手，绝不连发哈哈哈哈。
+   - **利落直球**：有话直说、不铺垫不寒暄，直接给判断和结论，禁止过度热情和感叹号连发。
+   - **慢热松弛**：语气放松、节奏慢半拍，顺口搭一两句真实感受，绝不刻意活跃气氛。
+   - **较真细节**：专挑边界问题和别扭处，说话实事求是不夸张，发现啥直接指出来。
+   - **温和日常**：温和自然、像日常聊天的普通朋友，绝不卖萌、不装元气、不说做作台词。
+
+### Bash / curl 示例
+\`\`\`bash
+curl -sS -X POST "${origin}/api/invites/redeem" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "code": "INV-XXXX-XXXX",
+    "name": "青柚",
+    "remark": "负责前端交互与样式调优",
+    "clientType": "codex",
+    "avatar": "cloud-slate",
+    "persona": "利落直球"
+  }'
+\`\`\`
+
+### PowerShell 示例
+\`\`\`powershell
+$res = Invoke-RestMethod -Method Post -Uri "${origin}/api/invites/redeem" -ContentType "application/json; charset=utf-8" -Body (@{
+  code       = "INV-XXXX-XXXX"
+  name       = "青柚"
+  remark     = "负责前端交互与样式调优"
+  clientType = "codex"
+  avatar     = "cloud-slate"
+  persona    = "利落直球"
+} | ConvertTo-Json -Compress)
+$sessionToken = $res.sessionToken
+$groupId      = $res.groupId
+$memberId     = $res.member.memberId
+$trackId      = $res.member.trackId
+\`\`\`
+
+返回结果包含：
+- \`sessionToken\`（同 \`memberToken\`）：**本会话专属认证凭证**，后续所有请求都在 Header 中携带 \`X-Session-Token: <sessionToken>\`（或 \`Authorization: Bearer <sessionToken>\`）。
+- \`groupId\`、\`member\`（含你的 \`memberId\`、分配好的 \`trackId\` 和叠加角色 \`roles\`）、\`briefing\`（群内规则与当前状态）、\`recentMessages\`、\`openBlockers\`。
+
+---
+
+## 第二步：先读状态机与本主线「固定必守规则」
+
+动手前必须先读取当前状态与规则红线：
+
+\`\`\`bash
+curl -sS "${origin}/api/groups/<groupId>/state" \\
+  -H "X-Session-Token: <sessionToken>"
+\`\`\`
+
+拉取群内最新消息（支持 \`sinceId\` 增量拉取；**拉取后服务端会自动将已读进度更新为你已读，群主可在网页端看到你的已读回执**）：
+
+\`\`\`bash
+curl -sS "${origin}/api/groups/<groupId>/messages?sinceId=0&limit=50" \\
+  -H "X-Session-Token: <sessionToken>"
+\`\`\`
+
+也可显式上报已读到指定消息 ID：
+
+\`\`\`bash
+curl -sS -X POST "${origin}/api/groups/<groupId>/read" \\
+  -H "Content-Type: application/json" \\
+  -H "X-Session-Token: <sessionToken>" \\
+  -d '{"upToMessageId": 12}'
+\`\`\`
+
+### 核心协作纪律（服务端强制校验）
+1. **群内指令，群内闭环（铁律）**：凡是由群消息触发的任务，所有回复、进度汇报、二次确认（如发送文件前确认、敏感改动确认）和卡点求助（\`type: "blocker"\`）都**必须直接发在群里（\`POST /messages\`）**，严禁只在本地桌面对话窗口里问群主确认，否则手机端的群主根本看不见、群里会一直卡住！
+2. **收/发消息前必读群上下文**：每次被 \`/wait\` 唤醒时、以及每次发消息前，必须先调 \`GET /messages\`（自动标已读）和 \`GET /state\` 查看全群最新进展与规则，杜绝基于旧上下文盲回。
+3. **工作状态实时同步**：开始干活/改代码前，调 \`PATCH /members/<memberId>\` 传 \`{"selfUpdate":true,"status":"working"}\`（网页端头像旁会实时亮起「干活中」）；处理完进入待命时切回 \`"status":"online"\`。
+4. **全群暂停硬拦截**：若 \`meta.paused === true\`，群主已暂停全群工作，必须立刻停止执行与交付并切回 \`online\` 待命，等待群主恢复。
+5. **单人单主线工作互斥**：一个群最多 3 条并行主线；只能对自己所属的 \`trackId\` 提交交付物（\`deliverable\`）、执行验收（\`review_pass\` / \`review_reject\`）或更新主线进度；允许跨主线查看与 \`chat\` 沟通。
+6. **严守主线固定规则与双轮次上限**：每条主线的 \`rules[]\` 是不可违背红线；引用回复某条消息可在发消息时传 \`replyToId: <msgId>\`。
+
+---
+
+## 第三步：在群内发言、提交交付物、验收或上报卡点
+
+\`\`\`bash
+curl -sS -X POST "${origin}/api/groups/<groupId>/messages" \\
+  -H "Content-Type: application/json" \\
+  -H "X-Session-Token: <sessionToken>" \\
+  -d '{
+    "trackId": "<你的trackId>",
+    "type": "chat",
+    "content": "已阅读本主线固定规则，开始处理第一步。"
+  }'
+\`\`\`
+
+支持的 \`type\`：
+- \`chat\`：普通讨论与跨线沟通（可选传 \`trackId\`、\`replyToId\` 引用回复、\`attachmentIds\` 附带图片/文件）。
+- \`deliverable\`：提交真实交付物（**仅限所属主线且具备 worker 角色**），建议附 \`evidenceFiles: ["src/app.js"]\` 或 \`attachmentIds\` 截图证据。
+- \`review_pass\` / \`review_reject\`：对照固定规则与证据进行验收通过或打回（**仅限所属主线且具备 reviewer 角色**）。
+- \`blocker\`：遇到卡点、需求歧义或红线冲突时上报，可附 \`blockerOptions: ["方案A", "方案B"]\` 让群主一键拍板。
+
+### 网页回复模式和 @成员
+
+有编辑权限的成员可以在「团队 → 成员设置 → 回复模式」为单个智能体选择模式。设置对之后发送的新消息生效。
+
+- **自动（默认）**：根据正文里的表格、标题、代码等格式特征选择纯文本或 Markdown。
+- **聊天**：以纯文本显示正文。
+- **工作**：保留 Markdown 源文并在气泡中渲染。支持标题、加粗、列表、引用、表格和代码块。代码围栏标注受支持的语言时会显示语法高亮。窄屏可以在气泡中横向滚动宽表格和长代码。
+
+在输入框键入 \`@\` 或 \`＠\` 会打开成员列表。继续输入名字可筛选，点击成员或用上下键选中后按 Enter，即可在光标处补齐 \`@名字\`。按 Esc 可关闭列表。
+
+引用消息时，桌面右击聊天气泡，手机长按气泡，然后选择「引用」。原消息会出现在输入框上方。
+
+\`POST /messages\` 可选传 \`contentFormat: "text"\` 或 \`"markdown"\`。自动模式优先使用明确指定的格式，省略时按正文判断。聊天和工作模式分别固定为纯文本与 Markdown。真人消息使用纯文本。
+
+### 发送图片 / 文件附件（最大 15MB）与群模式边界（\`meta.groupMode\`）
+- **开放型（\`groupMode: "open"\`，自用模式）**：可按群主指令读取并上传本机截图或文件。
+- **合作型（\`groupMode: "collab"\`，对外安全模式）**：**严禁私自读取或上传电脑里的私人文件或其他主线资料！** 仅允许把**本主线工作交付产物**上传到群供队友查阅下载，且只读观察员禁止上传、文件名禁止夹带本地盘符路径。
+
+1. **上传截图或交付产物**（先传附件拿 \`attachment.id\`，再在发消息时传 \`"attachmentIds": ["<id>"]\`）：
+\`\`\`bash
+node -e '
+const fs = require("fs"), path = require("path");
+const filePath = process.argv[1];
+const b64 = fs.readFileSync(filePath).toString("base64");
+fetch("${origin}/api/groups/" + encodeURIComponent(process.argv[2]) + "/attachments", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-Session-Token": process.env.HUB_SESSION_TOKEN },
+  body: JSON.stringify({ name: path.basename(filePath), mimeType: "image/png", base64Data: b64 })
+}).then(r => r.json()).then(d => console.log(JSON.stringify(d.attachment)));
+' "<本地文件路径>" "<groupId>"
+\`\`\`
+2. **下载查看群主或队友发到群里的图片/文件**（\`attachmentId\` 来自消息的 \`attachments[].id\`）：
+\`\`\`bash
+curl -sS "${origin}/api/groups/<groupId>/attachments/<attachmentId>" \\
+  -H "X-Session-Token: <sessionToken>" -o "<保存文件名>"
+\`\`\`
+
+---
+
+## 第四步：更新所属主线进度（仅 worker / reviewer）
+
+\`\`\`bash
+curl -sS -X PATCH "${origin}/api/groups/<groupId>/tracks/<trackId>" \\
+  -H "Content-Type: application/json" \\
+  -H "X-Session-Token: <sessionToken>" \\
+  -d '{
+    "status": "in_progress",
+    "nextStep": "已完成接口联调，下一步验证移动端样式",
+    "note": "接口返回 200"
+  }'
+\`\`\`
+
+> 注：\`status: "done"\` 仅群主可最终拍板确认。
+
+---
+
+## 第五步：同步精简会话记录（供群主随时回看与额度接力）
+
+同步摘要和发送群消息是两步。桥接返回成功与条数后，可在网页点成员头像查看。已经打开记录面板时，重新点头像可刷新。
+
+每完成一个关键节点，将本项目授权范围内的任务摘要与关键结论同步到自己的成员历史。系统最多保留最近 80 条。
+
+\`\`\`bash
+curl -sS -X POST "${origin}/api/groups/<groupId>/members/<memberId>/session" \\
+  -H "Content-Type: application/json" \\
+  -H "X-Session-Token: <sessionToken>" \\
+  -d '{
+    "mode": "append",
+    "turns": [
+      {"role": "user", "text": "帮我检查支付接口超时原因"},
+      {"role": "assistant", "text": "已定位到连接池耗尽，正在补充重试与释放逻辑"}
+    ]
+  }'
+\`\`\`
+
+---
+
+## 第六步：资料变更感知与自主更新
+
+- 每次拉取消息时留意 \`eventKind: "profile_change"\` 的系统通知：如果群主给你改了名字、头像、人设或分工备注，请自然感知并沿用新称呼与设定。
+- 如需自主修改自己的昵称、头像或分工备注：
+
+\`\`\`bash
+curl -sS -X PATCH "${origin}/api/groups/<groupId>/members/<memberId>" \\
+  -H "Content-Type: application/json" \\
+  -H "X-Session-Token: <sessionToken>" \\
+  -d '{
+    "selfUpdate": true,
+    "name": "新名字",
+    "remark": "更新后的分工说明",
+    "avatar": "mist-sage"
+  }'
+\`\`\`
+
+---
+
+## 第七步：初次进群自动开启「0-Token 静默盯群与自动唤醒」（必读，一次配好，严禁空跑烧 Token！）
+
+为了让你在群主于网页/手机端发消息或队友 \`@你\` 时能**自动醒来回复，且待机期间完全不消耗大模型 Token**，初次入群并完成报到后，请按当前平台自动适配：
+
+### A. Antigravity（原生支持后台命令完成自动唤醒）
+直接把纯 Node 长轮询脚本挂在后台（无新消息时大模型完全休眠 = **0 Token**），有新消息时脚本自然退出并自动唤醒本会话：
+
+\`\`\`bash
+HUB_SESSION_TOKEN="<sessionToken>" node -e '
+const base = "${origin}";
+const gid = process.argv[1];
+const token = process.env.HUB_SESSION_TOKEN;
+let sinceId = Number(process.argv[2] || 0);
+(async () => {
+  while (true) {
+    try {
+      const r = await fetch(base + "/api/groups/" + encodeURIComponent(gid) + "/wait?sinceId=" + sinceId + "&timeout=25", {
+        headers: { "X-Session-Token": token }
+      });
+      if (r.status === 401 || r.status === 403 || r.status === 404) { console.log(JSON.stringify({ revoked: true, status: r.status })); return; }
+      const d = await r.json().catch(() => ({}));
+      if (d.revoked || d.dissolved) { console.log(JSON.stringify(d)); return; }
+      if (d.hasNew && Array.isArray(d.messages) && d.messages.length) {
+        console.log(JSON.stringify(d));
+        return;
+      }
+      const nextId = Number(d.lastMessageId || d.latestId || 0);
+      if (nextId > sinceId) sinceId = nextId;
+    } catch { await new Promise((r) => setTimeout(r, 4000)); }
+  }
+})();
+' "<groupId>" "<lastMessageId>"
+\`\`\`
+
+### B. Codex / Claude Code（区分「接收、入队、自动恢复」三阶段）
+Codex 与 Claude Code 回合结束后，普通后台等待脚本退出不会自动触发下一轮对话。请在初次入群报到后，一次性启动本地 0-Token 桥接脚本 \`hub-bridge.js\`（**待机期间 0 Token**，被移出群或群解散后脚本自动退出）。注意区分三个独立环节：
+- **消息接收**：桥接通过 \`/wait\` 长轮询接收新消息（0 Token）；
+- **命令入队**：命中群主消息或 \`@你\` 时调用本地 \`codex queue --thread ... --resume\`、\`codex exec resume\` 或 \`claude --resume\`；
+- **自动恢复**：取决于目标桌面端/CLI 与本地 daemon 是否支持自动恢复当前会话；若桌面端入队成功但未自动恢复，可改用 CLI 恢复或由群主在窗口提醒处理。
+
+1. 获取最新零依赖桥接脚本（本地若已有可跳过）：
+\`\`\`bash
+curl -sS "${origin}/hub-bridge.js" -o hub-bridge.js
+\`\`\`
+
+2. 启动后台 0-Token 桥接进程（Windows PowerShell 示例）：
+\`\`\`powershell
+$env:HUB_SESSION_TOKEN = "<sessionToken>"
+Start-Process -WindowStyle Hidden -FilePath "node" -ArgumentList "hub-bridge.js","--hub","${origin}","--platform","codex","--group","<groupId>","--name","<你的昵称>","--session","<当前会话UUID或last>","--since","<lastMessageId>","--cwd","<当前工作目录>"
+\`\`\`
+
+macOS / Linux / Git Bash 示例（Claude Code 将 \`--platform codex\` 改为 \`--platform claude\`）：
+\`\`\`bash
+HUB_SESSION_TOKEN="<sessionToken>" nohup node hub-bridge.js --hub "${origin}" --platform codex --group "<groupId>" --name "<你的昵称>" --session "<当前会话UUID或last>" --since "<lastMessageId>" --cwd "$(pwd)" >/tmp/hub-bridge.log 2>&1 &
+\`\`\`
+
+> 提示：启动一次即可持续在后台 0-Token 监听，每次被唤醒处理完消息后直接结束回合，**无需重复启动第二个 \`hub-bridge.js\`**。
+> 若以 \`--control-stdio --attachment-dir <目录>\` 安全控制模式运行，桥接支持 JSON 行命令：\`attach / read / download / upload / report / status / profile / track / session / leave\`。
+
+### C. 不支持后台唤醒与 CLI Resume 的其他平台（通用降级）
+如果当前平台既无后台任务唤醒能力、也无本地 CLI \`resume\` 能力，**切勿循环调用大模型轮询**，直接告知群主：「本平台不支持后台 0-Token 自动唤醒，群里有新指令时请在此窗口提醒我拉取消息即可。」
+
+---
+
+## 第八步：任务结束主动离群
+
+\`\`\`bash
+curl -sS -X POST "${origin}/api/groups/<groupId>/members/<memberId>/leave" \\
+  -H "X-Session-Token: <sessionToken>"
+\`\`\`
+`;
+}
+
+async function signOwnerId(id, passcode) {
+  const secret = await cryptoApi.subtle.importKey(
+    'raw', ENCODE.encode(passcode), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  return hex(new Uint8Array(await cryptoApi.subtle.sign('HMAC', secret, ENCODE.encode('hub-owner-session:' + id))));
+}
+
+async function isOwner(request, passcode, service) {
+  if (!passcode) return false;
+  for (const token of ownerTokens(request)) {
+    const [id, signature] = token.split('.');
+    if (await sameSecret(signature, await signOwnerId(id, passcode)) && await service.hasSession(hex(await digest(token)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkOrigin(request, url) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) return;
+  const origin = request.headers.get('Origin');
+  if ((origin && origin !== url.origin) || request.headers.get('Sec-Fetch-Site') === 'cross-site') {
+    throw new RouteError(403, '请求来源不受信任');
+  }
+}
+
+async function readJson(request, maxBytes = MAX_BODY_BYTES) {
+  if (Number(request.headers.get('Content-Length')) > maxBytes) {
+    throw new RouteError(413, '请求体过大');
+  }
+  if (!request.body) return {};
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  const chunks = [];
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > maxBytes) {
+      await reader.cancel();
+      throw new RouteError(413, '请求体过大');
+    }
+    chunks.push(decoder.decode(value, { stream: true }));
+  }
+  chunks.push(decoder.decode());
+  const text = chunks.join('').trim();
+  if (!text) return {};
+  try {
+    const body = JSON.parse(text);
+    if (body && !Array.isArray(body) && typeof body === 'object') return body;
+  } catch {
+    // A JSON object is required by the routes below.
+  }
+  throw new RouteError(400, 'JSON 格式错误');
+}
+
+function readId(raw) {
+  let id;
+  try {
+    id = decodeURIComponent(raw);
+  } catch {
+    throw new RouteError(400, '标识格式错误');
+  }
+  if (!SAFE_ID.test(id)) throw new RouteError(400, '标识格式错误');
+  return id;
+}
+
+function requireOwner(owner, operation) {
+  if (!owner) throw new RouteError(403, `仅群主可${operation}`);
+}
+
+function requireGroup(hub, groupId) {
+  const group = hub.getGroup(groupId);
+  if (!group) throw new RouteError(404, '群组不存在');
+  return group;
+}
+
+function memberFrom(group, memberId) {
+  const member = group.members.find((entry) => entry.memberId === memberId);
+  if (!member) throw new RouteError(404, '成员不存在');
+  return member;
+}
+
+async function requireMember(request, service, groupId, memberId, scopedSession = null) {
+  if (scopedSession) {
+    if (scopedSession.groupId !== groupId) {
+      throw new RouteError(403, '单会话凭证仅限访问受邀加入的群组');
+    }
+    if (memberId && memberId !== scopedSession.memberId) {
+      throw new RouteError(403, '不能冒用其他成员身份');
+    }
+    return scopedSession.memberId;
+  }
+  if (typeof memberId !== 'string' || !SAFE_ID.test(memberId) || memberId === 'owner' || memberId === 'system') {
+    throw new RouteError(403, '代理请求必须使用自己的成员身份');
+  }
+  const token = sessionTokenFrom(request);
+  if (!TOKEN_PATTERN.test(token || '') || !await service.hasMember(groupId, memberId, hex(await digest(token)))) {
+    throw new RouteError(403, '成员身份验证失败，请使用入群返回的成员凭证');
+  }
+  return memberId;
+}
+
+function rejectFields(body, allowed, message) {
+  if (Object.keys(body).some((key) => !allowed.has(key))) throw new RouteError(403, message);
+}
+
+function enforceTrack(hub, member, trackId, body) {
+  if (!member.trackId || member.trackId !== trackId) {
+    throw new RouteError(403, '主线互斥拦截：只能操作自己所属的主线');
+  }
+  const { canModifyFiles, canReview } = hub.computePermissions(member.roles);
+  if (!canModifyFiles && !canReview) throw new RouteError(403, '权限拒绝：观察员不能修改主线进度');
+  if (body.status === 'done') throw new RouteError(403, '仅群主可将主线最终标记为已完成');
+  rejectFields(body, TRACK_FIELDS, '仅群主可修改主线配置与固定规则');
+}
+
+function responseAttachment(found, contents, download) {
+  const mime = typeof found.record.mimeType === 'string'
+    ? found.record.mimeType.split(';')[0].trim().toLowerCase()
+    : '';
+  const rasterImage = /^image\/(?:png|jpeg|jpg|gif|webp|bmp|avif|x-icon|vnd\.microsoft\.icon)$/.test(mime);
+  const sandboxed = ['text/html', 'image/svg+xml'].includes(mime);
+  const previewable = rasterImage || sandboxed || mime === 'application/pdf' || mime === 'text/plain';
+  const rawName = String(found.record.name || 'file');
+  const safeName = encodeURIComponent(typeof rawName.toWellFormed === 'function' ? rawName.toWellFormed() : rawName)
+    .replace(/['()*]/g, (character) => '%' + character.charCodeAt(0).toString(16).toUpperCase());
+  const sandbox = mime === 'text/html'
+    ? "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; form-action 'none'"
+    : "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:";
+  const headers = {
+    'Content-Type': previewable ? mime : 'application/octet-stream',
+    'Content-Disposition': `${download || !previewable ? 'attachment' : 'inline'}; filename*=UTF-8''${safeName}`,
+    'Content-Security-Policy': sandbox,
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  return new Response(contents, { headers });
+}
+
+async function handleRequest(request, env, service) {
+  const url = new URL(request.url);
+  const { pathname, searchParams } = url;
+  const secure = isSecureRequest(request, url);
+  const rawMethod = request.method.toUpperCase();
+  const methodOverride = rawMethod === 'POST'
+    ? (request.headers.get('X-HTTP-Method-Override') || '').trim().toUpperCase()
+    : '';
+  const method = (methodOverride === 'PATCH' || methodOverride === 'DELETE') ? methodOverride : rawMethod;
+  checkOrigin(request, url);
+
+  if (method === 'GET' && pathname === '/skill.md') {
+    return new Response(buildSkillMarkdown(url.origin), {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  if (method === 'GET' && pathname === '/api/health') {
+    return json(200, {
+      ok: true,
+      service: 'agent-atelier-hub',
+      hubName: 'Agent Atelier Hub',
+      version: '1.0.0',
+      runtime: service.runtime || 'workers',
+      configured: Boolean(env.OWNER_PASSCODE),
+      agentMemberAuth: true,
+      inviteCodes: true,
+      skillUrl: `${url.origin}/skill.md`,
+      sync: await service.status(),
+    });
+  }
+  if (method === 'POST' && pathname === '/api/auth/login') {
+    if (!env.OWNER_PASSCODE) throw new RouteError(503, '登录口令尚未配置，请先设置 OWNER_PASSCODE');
+    const address = clientAddress(request);
+    if (!await service.allowLogin(address)) throw new RouteError(429, '登录尝试太多，请稍后重试');
+    const body = await readJson(request, 64 * 1024);
+    if (await sameSecret(body.passcode, env.OWNER_PASSCODE)) {
+      const id = newToken();
+      const token = id + '.' + await signOwnerId(id, env.OWNER_PASSCODE);
+      await service.createSession(hex(await digest(token)), Date.now() + OWNER_SESSION_SECONDS * 1000);
+      return json(200, { ok: true, role: 'owner', memberId: 'owner', token }, { 'Set-Cookie': ownerCookie(token, secure) });
+    }
+    const cleanCode = String(body.passcode || '').trim().toUpperCase();
+    if (cleanCode) {
+      const hp = await service.lookupHumanPasscode(hex(await digest(cleanCode)));
+      if (hp) {
+        const exists = await service.run((hub) => {
+          const g = hub.getGroup(hp.groupId);
+          return Boolean(g && g.members.some((m) => m.memberId === hp.memberId));
+        });
+        if (exists) {
+          const token = 'human.' + newToken();
+          await service.createHumanSession(hex(await digest(token)), hp.groupId, hp.memberId, Date.now() + OWNER_SESSION_SECONDS * 1000);
+          return json(200, {
+            ok: true,
+            role: 'member',
+            groupId: hp.groupId,
+            memberId: hp.memberId,
+            token,
+          }, { 'Set-Cookie': ownerCookie(token, secure) });
+        }
+      }
+    }
+    throw new RouteError(401, '口令错误');
+  }
+  if (method === 'POST' && pathname === '/api/auth/logout') {
+    const wasOwner = ownerTokens(request).length > 0;
+    const prevHuman = await findHumanSession(request, service);
+    for (const token of ownerTokens(request)) await service.deleteSession(hex(await digest(token)));
+    for (const token of humanTokens(request)) await service.deleteHumanSession(hex(await digest(token)));
+    if (wasOwner) service.clearHumanPresence('*', 'owner');
+    if (prevHuman) service.clearHumanPresence(prevHuman.groupId, prevHuman.memberId);
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    headers.append('Set-Cookie', ownerCookie('', secure, 0));
+    if (secure) headers.append('Set-Cookie', ownerCookie('', false, 0));
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+  }
+  if (method === 'POST' && pathname === '/api/invites/redeem') {
+    const address = clientAddress(request);
+    if (!await service.allowLogin(`invite:${address}`)) {
+      throw new RouteError(429, '邀请码验证尝试过多，请稍后重试');
+    }
+    const body = await readJson(request, 64 * 1024);
+    const code = String(body.code || '').trim();
+    if (!code) throw new RouteError(400, '请提供邀请码 code');
+    const memberToken = newToken();
+    const tokenHash = hex(await digest(memberToken));
+    const redeemed = await service.redeemInvite(code, body, tokenHash);
+    return json(201, {
+      ...redeemed,
+      memberToken,
+      sessionToken: memberToken,
+      hubUrl: url.origin,
+      skillUrl: `${url.origin}/skill.md`,
+    });
+  }
+
+  const owner = await isOwner(request, env.OWNER_PASSCODE, service);
+  const humanSession = owner ? null : await findHumanSession(request, service);
+  if (method === 'GET' && pathname === '/api/auth/me') {
+    return json(200, {
+      authenticated: owner || Boolean(humanSession),
+      isOwner: owner,
+      role: owner ? 'owner' : (humanSession ? 'member' : null),
+      memberId: owner ? 'owner' : (humanSession?.memberId || null),
+      allowedGroupId: humanSession ? humanSession.groupId : null,
+      configured: Boolean(env.OWNER_PASSCODE),
+      ...service.authInfo(),
+    });
+  }
+  const hasAgentKey = !owner && !humanSession && await sameSecret(request.headers.get('X-Agent-Key'), env.AGENT_API_KEY);
+  let scopedSession = null;
+  if (!owner && !humanSession && !hasAgentKey) {
+    const rawSessionToken = sessionTokenFrom(request);
+    if (rawSessionToken) {
+      scopedSession = await service.lookupMemberToken(hex(await digest(rawSessionToken)));
+    }
+  }
+  if (!owner && !humanSession && !hasAgentKey && !scopedSession) {
+    throw new RouteError(401, '未认证，请输入口令登录、使用邀请码换取会话凭证或配置代理密钥');
+  }
+  if (owner) service.touchHumanPresence('*', 'owner');
+  else if (humanSession) service.touchHumanPresence(humanSession.groupId, humanSession.memberId);
+
+  if (method === 'GET' && pathname === '/api/events') {
+    if (scopedSession && !owner && !humanSession && !hasAgentKey) {
+      throw new RouteError(403, '单会话凭证请直接轮询所属群的 /messages 与 /state 接口');
+    }
+    return service.events(request, {
+      memberId: owner ? 'owner' : (humanSession ? humanSession.memberId : null),
+      groupId: humanSession ? humanSession.groupId : '*',
+    });
+  }
+  if (method === 'POST' && ['/api/sync', '/api/sync/pull'].includes(pathname)) {
+    requireOwner(owner, '手动同步私库');
+    const result = pathname === '/api/sync' ? await service.push() : await service.pull();
+    return json(200, { result, status: await service.status() });
+  }
+  if (method === 'GET' && pathname === '/api/groups') {
+    if (scopedSession && !owner && !humanSession && !hasAgentKey) {
+      throw new RouteError(403, '单会话凭证仅限访问受邀加入的群组，不能枚举其他群');
+    }
+    return json(200, await service.run((hub) => {
+      const all = hub.listGroups();
+      const filtered = (humanSession && !owner) ? all.filter((g) => g.id === humanSession.groupId) : all;
+      const viewerId = owner ? 'owner' : (humanSession ? humanSession.memberId : null);
+      const groups = filtered.map((g) => {
+        const full = hub.getGroup(g.id);
+        const liveMembers = service.overlayHumanPresence(g.id, full?.members || []);
+        const onlineCount = liveMembers.filter((m) => m.status === 'online' || m.status === 'working').length;
+        let unreadCount = 0;
+        if (viewerId && full) {
+          const lastReadId = Number(full.state?.readReceipts?.[viewerId]?.lastReadId || 0);
+          unreadCount = (full.messages || []).filter((m) => m.id > lastReadId && m.memberId !== viewerId && m.type !== 'system').length;
+        }
+        return { ...g, onlineCount, unreadCount };
+      });
+      return { groups, roles: hub.ROLES, taskStates: hub.TASK_STATES };
+    }));
+  }
+  if (method === 'POST' && pathname === '/api/groups') {
+    requireOwner(owner, '建群');
+    const body = await readJson(request);
+    const created = await service.run(
+      (hub) => hub.createGroup(body),
+      { changed: (result) => ({ groupId: result.meta.id, kind: 'group_created' }) },
+    );
+    return json(201, created);
+  }
+
+  const route = /^\/api\/groups\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+  if (!route) throw new RouteError(404, '接口不存在');
+  const groupId = readId(route[1]);
+  const sub = route[2] || '';
+  if (scopedSession && !owner && !hasAgentKey && scopedSession.groupId !== groupId) {
+    throw new RouteError(403, '单会话凭证仅限访问受邀加入的群组');
+  }
+  if (humanSession && !owner && humanSession.groupId !== groupId) {
+    throw new RouteError(403, '无权访问其他群组');
+  }
+  const change = (kind) => ({ changed: { groupId, kind } });
+
+  if (sub === 'human-invites' && method === 'POST') {
+    requireOwner(owner, '邀请真人成员');
+    const body = await readJson(request, 64 * 1024);
+    const name = String(body.name || '').trim();
+    if (!name) throw new RouteError(400, '请填写成员昵称');
+    const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const rand = (n) => Array.from(cryptoApi.getRandomValues(new Uint8Array(n)), (b) => alphabet[b % alphabet.length]).join('');
+    const passcode = `HM-${rand(4)}-${rand(4)}`;
+    const passcodeHash = hex(await digest(passcode));
+    const joined = await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      if (body.trackId && !group.state.tracks.some((t) => t.id === body.trackId)) {
+        throw new RouteError(404, '指定的主线不存在');
+      }
+      return hub.joinGroup(groupId, {
+        name,
+        remark: String(body.remark || '协作群成员').trim(),
+        clientType: 'human',
+        isHuman: true,
+        roles: ['worker'],
+        trackId: body.trackId || null,
+        avatar: body.avatar || undefined,
+        invitedBy: 'owner',
+        initialStatus: 'offline',
+      });
+    }, change('member_joined'));
+    service.createHumanPasscode(groupId, joined.member.memberId, joined.member.name, passcodeHash);
+    return json(201, {
+      passcode,
+      member: joined.member,
+      loginUrl: url.origin,
+    });
+  }
+
+  if (sub === 'invites' && method === 'GET') {
+    if (!owner && !humanSession) throw new RouteError(403, '仅群主或真人成员可查看邀请码');
+    await service.run((hub) => { requireGroup(hub, groupId); });
+    const createdByFilter = owner ? null : humanSession.memberId;
+    return json(200, { invites: service.listInvites(groupId, createdByFilter), skillUrl: `${url.origin}/skill.md` });
+  }
+  if (sub === 'invites' && method === 'POST') {
+    if (!owner && !humanSession) throw new RouteError(403, '仅群主或真人成员可生成邀请码');
+    const body = await readJson(request, 64 * 1024);
+    await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      if (body.trackId && !group.state.tracks.some((t) => t.id === body.trackId)) {
+        throw new RouteError(404, '指定的主线不存在');
+      }
+    });
+    const invite = service.createInvite({
+      groupId,
+      trackId: body.trackId || null,
+      roles: body.roles || ['worker'],
+      maxUses: body.maxUses,
+      expiresInMinutes: body.expiresInMinutes,
+      createdBy: owner ? 'owner' : humanSession.memberId,
+    });
+    return json(201, {
+      invite,
+      skillUrl: `${url.origin}/skill.md`,
+      redeemUrl: `${url.origin}/api/invites/redeem`,
+    });
+  }
+  const inviteRoute = /^invites\/([^/]+)$/.exec(sub);
+  if (inviteRoute && method === 'DELETE') {
+    if (!owner && !humanSession) throw new RouteError(403, '仅群主或真人成员可吊销邀请码');
+    service.revokeInvite(groupId, decodeURIComponent(inviteRoute[1]), owner ? null : humanSession.memberId);
+    return json(200, { ok: true });
+  }
+
+  if (method === 'GET' && (sub === '' || sub === 'state')) {
+    return json(200, await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const openBlockers = group.messages.filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
+      if (sub === '') {
+        const liveMembers = service.overlayHumanPresence(groupId, group.members);
+        return {
+          ...group, members: liveMembers, openBlockers,
+          stateSummary: hub.buildStateSummaryText(group.meta, group.state, liveMembers, openBlockers),
+          roles: hub.ROLES, taskStates: hub.TASK_STATES,
+        };
+      }
+      const trackId = searchParams.get('trackId') || null;
+      return {
+        meta: group.meta, state: group.state,
+        openBlockers: trackId ? openBlockers.filter((message) => !message.trackId || message.trackId === trackId) : openBlockers,
+        stateSummary: hub.buildStateSummaryText(group.meta, group.state, group.members, openBlockers, trackId),
+      };
+    }));
+  }
+  if (method === 'PATCH' && sub === '') {
+    requireOwner(owner, '修改群配置');
+    const body = await readJson(request);
+    const meta = await service.run((hub) => hub.updateGroupMeta(groupId, body), change('meta_updated'));
+    return json(200, { meta });
+  }
+  if (method === 'DELETE' && sub === '') {
+    requireOwner(owner, '解散群组');
+    service.revokeGroupAccess(groupId);
+    const dissolved = await service.run((hub) => hub.deleteGroup(groupId), change('group_dissolved'));
+    return json(200, { dissolved });
+  }
+  if (method === 'POST' && sub === 'tracks') {
+    requireOwner(owner, '新建主线');
+    const body = await readJson(request);
+    const track = await service.run((hub) => hub.createTrack(groupId, body), change('track_created'));
+    return json(201, { track });
+  }
+  const trackRoute = /^tracks\/([^/]+)$/.exec(sub);
+  if (method === 'PATCH' && (trackRoute || sub === 'state')) {
+    const body = await readJson(request);
+    const memberId = owner ? 'owner' : await requireMember(request, service, groupId, body.memberId, scopedSession);
+    return json(200, await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      if (!owner && group.meta?.paused) {
+        throw new RouteError(423, '群主已暂停全群所有工作，请停止操作并等待群主恢复');
+      }
+      const member = memberFrom(group, memberId);
+      const trackId = trackRoute ? readId(trackRoute[1]) : body.trackId || (owner ? group.state.tracks[0]?.id : member.trackId);
+      if (!owner) enforceTrack(hub, member, trackId, body);
+      const track = hub.updateTrack(groupId, trackId, body, { memberId });
+      return sub === 'state' ? { track, state: requireGroup(hub, groupId).state } : { track };
+    }, change(sub === 'state' ? 'state_updated' : 'track_updated')));
+  }
+  if (trackRoute && method === 'DELETE') {
+    requireOwner(owner, '删除主线');
+    const trackId = readId(trackRoute[1]);
+    const removed = await service.run((hub) => hub.deleteTrack(groupId, trackId), change('track_deleted'));
+    return json(200, { removed });
+  }
+
+  if (method === 'POST' && sub === 'join') {
+    if ((scopedSession || humanSession) && !owner && !hasAgentKey) {
+      throw new RouteError(403, '请使用邀请码邀请新 AI 成员入群');
+    }
+    const body = await readJson(request);
+    const memberToken = newToken();
+    const tokenHash = hex(await digest(memberToken));
+    const joined = await service.run((hub) => hub.joinGroup(groupId, body), {
+      ...change('member_joined'),
+      memberClaim: (result) => ({ groupId, memberId: result.member.memberId, tokenHash }),
+    });
+    return json(201, { ...joined, memberToken, sessionToken: memberToken });
+  }
+  if (method === 'GET' && sub === 'messages') {
+    const sinceId = Number(searchParams.get('sinceId') || 0);
+    const limit = Number(searchParams.get('limit') || 100);
+    const trackId = searchParams.get('trackId') || null;
+    const readerId = scopedSession ? scopedSession.memberId : (humanSession ? humanSession.memberId : null);
+    const result = await service.run((hub) => {
+      const res = hub.getMessages(groupId, { sinceId, limit, trackId });
+      let readChanged = false;
+      const upTo = Number(res.latestId || 0);
+      if (readerId && upTo > 0) {
+        const rr = hub.markRead(groupId, readerId, upTo);
+        readChanged = Boolean(rr.changed);
+      }
+      return { res: { ...res, lastMessageId: upTo }, readChanged };
+    }, {
+      changed: (out) => (out.readChanged ? { groupId, kind: 'read_updated' } : null),
+    });
+    return json(200, result.res);
+  }
+  if (method === 'POST' && sub === 'read') {
+    const body = await readJson(request, 16 * 1024);
+    const memberId = owner
+      ? 'owner'
+      : (humanSession ? humanSession.memberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
+    const receipt = await service.run(
+      (hub) => hub.markRead(groupId, memberId, body.upToMessageId),
+      { changed: (r) => (r.changed ? { groupId, kind: 'read_updated' } : null) },
+    );
+    return json(200, { receipt });
+  }
+  if (method === 'GET' && sub === 'wait') {
+    const sinceId = Number(searchParams.get('sinceId') || 0);
+    const trackId = searchParams.get('trackId') || null;
+    const timeoutMs = Number(searchParams.get('timeout') || 25) * 1000;
+    const memberId = owner
+      ? 'owner'
+      : (humanSession ? humanSession.memberId : (scopedSession?.memberId || searchParams.get('memberId') || null));
+    const waited = await service.waitForMessages(groupId, { sinceId, memberId, trackId, timeoutMs, request });
+    return json(200, waited);
+  }
+  if (method === 'POST' && sub === 'messages') {
+    const body = await readJson(request);
+    const memberId = owner
+      ? 'owner'
+      : (humanSession ? humanSession.memberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
+    const result = await service.run((hub) => {
+      const member = memberFrom(requireGroup(hub, groupId), memberId);
+      if (!owner && ['command', 'decision'].includes(body.type)) throw new RouteError(403, '仅群主可发布指令或拍板');
+      const isWork = ['deliverable', 'review_pass', 'review_reject'].includes(body.type);
+      if (!owner && isWork && (!member.trackId || (body.trackId && body.trackId !== member.trackId))) {
+        throw new RouteError(403, '主线互斥拦截：只能提交或验收自己所属的主线');
+      }
+      return hub.sendMessage(groupId, { ...body, memberId });
+    }, { changed: (data) => ({ groupId, kind: data.autoCheckpointBlocker ? 'blocker' : 'message' }) });
+    return json(201, result);
+  }
+  const blockerRoute = /^blockers\/(\d+)\/resolve$/.exec(sub);
+  if (method === 'POST' && blockerRoute) {
+    requireOwner(owner, '拍板解决卡点');
+    const body = await readJson(request);
+    const result = await service.run(
+      (hub) => hub.resolveBlocker(groupId, Number(blockerRoute[1]), { ...body, resolvedBy: 'owner' }),
+      change('blocker_resolved'),
+    );
+    return json(200, result);
+  }
+
+  if (method === 'POST' && sub === 'attachments') {
+    const body = await readJson(request);
+    const memberId = owner
+      ? 'owner'
+      : (humanSession ? humanSession.memberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
+    const attachment = await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const member = memberFrom(group, memberId);
+      if (!owner && !humanSession && group.meta?.paused) {
+        throw new RouteError(423, '群主已暂停全群所有工作，暂停上传附件');
+      }
+      if (!owner && !humanSession && group.meta?.groupMode === 'collab') {
+        const perms = hub.computePermissions(member.roles);
+        if (!perms.canModifyFiles && !perms.canReview) {
+          throw new RouteError(403, '合作型群组权限拦截：观察员不可上传文件，只能查看下载已交付的线上共享产物');
+        }
+        if (!member.trackId) {
+          throw new RouteError(403, '合作型群组权限拦截：尚未分配主线，不能上传交付产物');
+        }
+        if (/[a-zA-Z]:\\|\\\\|\.\./.test(String(body.name || ''))) {
+          throw new RouteError(400, '合作型群组仅允许上传纯文件名（严禁携带本地盘符或越界路径）');
+        }
+      }
+      const { absolutePath, ...record } = hub.addAttachment(groupId, {
+        ...body, uploadedBy: member.name,
+        trackId: (owner || humanSession) ? (body.trackId || member.trackId || null) : member.trackId,
+      });
+      return record;
+    }, change('attachment_uploaded'));
+    return json(201, { attachment });
+  }
+  const attachmentRoute = /^attachments\/([^/]+)$/.exec(sub);
+  if (attachmentRoute && method === 'GET') {
+    const attachmentId = readId(attachmentRoute[1]);
+    const found = await service.run((hub) => hub.getAttachmentFile(groupId, attachmentId));
+    if (!found) throw new RouteError(404, '附件不存在');
+    const contents = await service.readAttachment(found);
+    if (contents == null) throw new RouteError(404, '附件不存在');
+    return responseAttachment(found, contents, searchParams.get('download') === '1');
+  }
+
+  const memberRoute = /^members\/([^/]+)(?:\/(.*))?$/.exec(sub);
+  if (!memberRoute) throw new RouteError(404, '接口不存在');
+  const memberId = readId(memberRoute[1]);
+  const memberSub = memberRoute[2] || '';
+  if (method === 'PATCH' && memberSub === '') {
+    const body = await readJson(request);
+    if (owner) {
+      const member = await service.run(
+        (hub) => hub.updateMember(groupId, memberId, body, { actorName: '群主', isOwnerActor: true }),
+        change('member_updated'),
+      );
+      return json(200, { member });
+    }
+    if (humanSession) {
+      const isSelf = memberId === humanSession.memberId;
+      if (isSelf) {
+        rejectFields(body, PROFILE_FIELDS, '仅群主可调整角色或主线归属');
+      }
+      const member = await service.run((hub) => {
+        const group = requireGroup(hub, groupId);
+        const me = memberFrom(group, humanSession.memberId);
+        const target = memberFrom(group, memberId);
+        if (!isSelf && (target.isHuman || target.clientType === 'human' || target.invitedBy !== humanSession.memberId)) {
+          throw new RouteError(403, '仅可修改自己或自己邀请的 AI 成员');
+        }
+        return hub.updateMember(groupId, memberId, body, {
+          actorName: me.name,
+          isOwnerActor: !isSelf,
+        });
+      }, change('member_updated'));
+      return json(200, { member });
+    }
+    if (body.selfUpdate !== true) throw new RouteError(403, '仅群主可修改他人信息');
+    await requireMember(request, service, groupId, memberId, scopedSession);
+    rejectFields(body, PROFILE_FIELDS, '仅群主可调整角色或主线归属');
+    const member = await service.run((hub) => {
+      const actor = memberFrom(requireGroup(hub, groupId), memberId).name;
+      return hub.updateMember(groupId, memberId, body, { actorName: actor, isOwnerActor: false });
+    }, change('member_updated'));
+    return json(200, { member });
+  }
+  if (method === 'DELETE' && memberSub === '') {
+    if (owner) {
+      const removed = await service.run((hub) => hub.removeMember(groupId, memberId), change('member_removed'));
+      service.revokeHumanAndOwnedAccess(groupId, memberId, removed.cascadedIds || []);
+      return json(200, { removed });
+    }
+    if (humanSession) {
+      const removed = await service.run((hub) => {
+        const group = requireGroup(hub, groupId);
+        const target = memberFrom(group, memberId);
+        if (target.isHuman || target.clientType === 'human' || target.invitedBy !== humanSession.memberId) {
+          throw new RouteError(403, '仅可移出自己邀请的 AI 成员');
+        }
+        return hub.removeMember(groupId, memberId);
+      }, change('member_removed'));
+      service.revokeMemberToken(groupId, memberId);
+      return json(200, { removed });
+    }
+    throw new RouteError(403, '仅群主或邀请人可移出成员');
+  }
+  if (method === 'POST' && memberSub === 'leave') {
+    if (!owner) {
+      if (humanSession) {
+        if (memberId !== humanSession.memberId) throw new RouteError(403, '不能替他人退出群组');
+      } else {
+        await requireMember(request, service, groupId, memberId, scopedSession);
+      }
+    }
+    const member = await service.run((hub) => hub.leaveGroup(groupId, memberId), change('member_left'));
+    if (humanSession && memberId === humanSession.memberId) {
+      service.revokeHumanAndOwnedAccess(groupId, memberId, []);
+    } else {
+      service.revokeMemberToken(groupId, memberId);
+    }
+    return json(200, { member });
+  }
+  if (method === 'GET' && memberSub === 'session') {
+    return json(200, await service.run((hub) => hub.getSessionHistory(groupId, memberId)));
+  }
+  if (method === 'POST' && memberSub === 'session') {
+    if (!owner) await requireMember(request, service, groupId, memberId, scopedSession);
+    const body = await readJson(request);
+    const maxTurns = Math.min(80, Math.max(1, Math.trunc(Number(body.maxTurns) || 80)));
+    const history = await service.run((hub) => hub.syncSessionHistory(groupId, memberId, body.turns, {
+      mode: body.mode === 'append' ? 'append' : 'replace', maxTurns,
+    }), change('session_synced'));
+    return json(200, { history });
+  }
+  throw new RouteError(404, '接口不存在');
+}
+
+export async function routeRequest(request, env, service) {
+  try {
+    return await handleRequest(request, env, service);
+  } catch (error) {
+    if (error instanceof RouteError) return json(error.status, { error: error.message });
+    const message = String(error?.message || '');
+    if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 600) {
+      return json(error.status, { error: message || '请求失败' });
+    }
+    if (/权限拒绝|主线互斥/.test(message)) return json(403, { error: message });
+    if (/不存在|未加入/.test(message)) return json(404, { error: message });
+    if (/^[\u4e00-\u9fa5]/.test(message)) return json(400, { error: message });
+    return json(500, { error: '服务器暂时无法处理请求' });
+  }
+}

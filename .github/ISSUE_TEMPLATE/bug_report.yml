@@ -1,0 +1,39 @@
+name: Bug Report
+description: 反馈缺陷或异常行为
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 简明描述发生了什么以及预期行为。
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: 运行环境
+      options:
+        - 本地 Node (npm start)
+        - 自托管 Node (Linux / systemd / Nginx)
+        - Cloudflare Workers (Durable Object)
+        - 桥接 / 客户端脚本 (hub-bridge / wait-message / cli / mcp)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 启动方式与 Node 版本
+        2. 具体操作步骤
+        3. 实际报错或现象（请先移除任何口令、Token 或隐私数据）
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已确认提交内容不包含任何 OWNER_PASSCODE、GITHUB_TOKEN、sessionToken 或私人数据
+          required: true
