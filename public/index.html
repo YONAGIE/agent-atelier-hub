@@ -1056,6 +1056,20 @@
   .team-history-nav { margin-bottom:10px; font-size:12px; color:var(--muted); }
   .team-invites summary { cursor:pointer; color:var(--text-2); font-size:12.5px; font-weight:600; }
   .team-invites .team-guide { margin-top:9px; }
+  .state-collapsible { padding: 12px 14px; }
+  .state-collapsible > summary.state-collapse-head {
+    cursor: pointer; list-style: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 13px; font-weight: 700; color: var(--text);
+    user-select: none; border-radius: 6px; padding: 2px 0;
+  }
+  .state-collapsible > summary.state-collapse-head::-webkit-details-marker { display: none; }
+  .state-collapsible > summary.state-collapse-head::after {
+    content: '▸'; font-size: 12px; color: var(--muted); transition: transform 0.16s ease;
+  }
+  .state-collapsible[open] > summary.state-collapse-head::after { transform: rotate(90deg); }
+  .state-collapsible > summary.state-collapse-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .state-collapse-body { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
   .team-directory :is(.av-wrap,.av), .team-history .av, .msg-row :is(.av-wrap,.av,.msg-meta) { cursor:default; }
   .more-section { display:flex; flex-direction:column; gap:8px; }
   .more-section .card-title { margin-bottom:0; }
@@ -1321,6 +1335,8 @@ const state = {
   invites: [],
   humanInviteCards: [],
   teamInvitesExpanded: false,
+  stateAttachmentsExpanded: false,
+  stateTimelineExpanded: true,
   syncHealth: null,
   pendingAtts: [],
   sse: null,
@@ -2921,17 +2937,22 @@ function renderStateInspectorHtml() {
       ${(trk.nonScope || []).length ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--rose)"><b>明确不做：</b>${esc(trk.nonScope.join('；'))}</div>` : ''}
     </div>
 
-    <div class="card">
-      <div class="card-title"><span>附件与证据（${visAtts.length} 附件 · ${(trk.evidences || []).length} 证据）</span></div>
-      ${visAtts.map((a) => `<div style="margin-bottom:6px"><a style="color:var(--accent);text-decoration:none;font-size:12.5px;font-weight:500" href="${groupApiUrl(state.currentGroupId, `/attachments/${encodeURIComponent(a.id)}`)}" target="_blank">${a.isImage ? '图片' : '文件'} · ${esc(a.name)}</a></div>`).join('')}
-      ${(trk.evidences || []).slice(-4).reverse().map((ev) => `<div style="font-size:12px;margin-top:6px;color:var(--text-2)"><b>${esc(ev.actor)}</b>：${esc(ev.summary)}</div>`).join('')}
-      ${!visAtts.length && !(trk.evidences || []).length ? '<div style="font-size:12.5px;color:var(--muted)">暂无附件和交付证据</div>' : ''}
-    </div>
+    <details class="card state-collapsible" data-state-panel="attachments" ${state.stateAttachmentsExpanded ? 'open' : ''} ontoggle="state.stateAttachmentsExpanded=this.open">
+      <summary class="state-collapse-head"><span>附件与证据（${visAtts.length} 附件 · ${(trk.evidences || []).length} 证据）</span></summary>
+      <div class="state-collapse-body">
+        ${visAtts.map((a) => `<div style="margin-bottom:6px"><a style="color:var(--accent);text-decoration:none;font-size:12.5px;font-weight:500" href="${groupApiUrl(state.currentGroupId, `/attachments/${encodeURIComponent(a.id)}`)}" target="_blank">${a.isImage ? '图片' : '文件'} · ${esc(a.name)}</a></div>`).join('')}
+        ${(trk.evidences || []).slice(-4).reverse().map((ev) => `<div style="font-size:12px;margin-top:6px;color:var(--text-2)"><b>${esc(ev.actor)}</b>：${esc(ev.summary)}</div>`).join('')}
+        ${!visAtts.length && !(trk.evidences || []).length ? '<div style="font-size:12.5px;color:var(--muted)">暂无附件和交付证据</div>' : ''}
+      </div>
+    </details>
 
-    <div class="card">
-      <div class="card-title"><span>最近事件</span></div>
-      ${(trk.timeline || []).slice(-8).reverse().map((ev) => `<div style="font-size:12px;margin-bottom:6px;color:var(--text-2)"><span style="color:var(--muted-2)">${esc((ev.ts || '').slice(5, 16).replace('T', ' '))}</span> <b>${esc(ev.actor)}</b> ${esc(ev.detail)}</div>`).join('')}
-    </div>`;
+    <details class="card state-collapsible" data-state-panel="timeline" ${state.stateTimelineExpanded ? 'open' : ''} ontoggle="state.stateTimelineExpanded=this.open">
+      <summary class="state-collapse-head"><span>最近事件（${(trk.timeline || []).length}）</span></summary>
+      <div class="state-collapse-body">
+        ${(trk.timeline || []).slice(-8).reverse().map((ev) => `<div style="font-size:12px;margin-bottom:6px;color:var(--text-2)"><span style="color:var(--muted-2)">${esc((ev.ts || '').slice(5, 16).replace('T', ' '))}</span> <b>${esc(ev.actor)}</b> ${esc(ev.detail)}</div>`).join('')}
+        ${!(trk.timeline || []).length ? '<div style="font-size:12.5px;color:var(--muted)">暂无最近事件</div>' : ''}
+      </div>
+    </details>`;
 }
 
 function buildInvitePromptText(inv) {
@@ -3281,8 +3302,12 @@ function renderInspector() {
     else content = renderHistoryInspectorHtml();
   }
   if (state.lastInspectorSig === content) return;
+  const focusedPanel = document.activeElement?.closest?.('[data-state-panel]')?.getAttribute('data-state-panel') || null;
   state.lastInspectorSig = content;
   $('inspectorBody').innerHTML = content;
+  if (focusedPanel) {
+    $('inspectorBody').querySelector(`[data-state-panel="${focusedPanel}"] > summary`)?.focus({ preventScroll: true });
+  }
 }
 
 window.inspectMember = async (memberId) => {
