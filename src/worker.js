@@ -303,6 +303,7 @@ export class HubRoomDO extends DurableObject {
     this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ? AND member_id = ?', groupId, memberId);
     this.sql.exec('DELETE FROM human_sessions WHERE group_id = ? AND member_id = ?', groupId, memberId);
     this.sql.exec('DELETE FROM invites WHERE group_id = ? AND created_by = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM human_invite_cards WHERE group_id = ? AND created_by = ?', groupId, memberId);
     for (const cid of cascadedIds) {
       this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, cid);
     }
@@ -311,8 +312,166 @@ export class HubRoomDO extends DurableObject {
   revokeGroupAccess(groupId) {
     this.sql.exec('DELETE FROM member_tokens WHERE group_id = ?', groupId);
     this.sql.exec('DELETE FROM invites WHERE group_id = ?', groupId);
+    this.sql.exec('DELETE FROM human_invite_cards WHERE group_id = ?', groupId);
     this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ?', groupId);
     this.sql.exec('DELETE FROM human_sessions WHERE group_id = ?', groupId);
+  }
+
+  setAccountPasswordHash(accountId, passwordHash) {
+    this.sql.exec(
+      `INSERT INTO account_credentials(account_id, password_hash, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(account_id) DO UPDATE SET password_hash = excluded.password_hash, updated_at = excluded.updated_at`,
+      accountId, passwordHash, new Date().toISOString(),
+    );
+  }
+
+  getAccountPasswordHash(accountId) {
+    const row = first(this.sql, 'SELECT password_hash FROM account_credentials WHERE account_id = ?', accountId);
+    return row ? row.password_hash : null;
+  }
+
+  hasAccountPassword(accountId) {
+    return Boolean(this.getAccountPasswordHash(accountId));
+  }
+
+  createAccountSession(tokenHash, accountId, role, expiresAt) {
+    this.sql.exec('DELETE FROM account_sessions WHERE expires_at <= ?', Date.now());
+    this.sql.exec(
+      'INSERT INTO account_sessions(token, account_id, role, expires_at) VALUES (?, ?, ?, ?)',
+      tokenHash, accountId, role, expiresAt,
+    );
+  }
+
+  lookupAccountSession(tokenHash) {
+    const row = first(
+      this.sql,
+      'SELECT account_id, role FROM account_sessions WHERE token = ? AND expires_at > ?',
+      tokenHash, Date.now(),
+    );
+    return row ? { accountId: row.account_id, role: row.role } : null;
+  }
+
+  deleteAccountSession(tokenHash) {
+    this.sql.exec('DELETE FROM account_sessions WHERE token = ?', tokenHash);
+  }
+
+  revokeAccountSessions(accountId) {
+    this.sql.exec('DELETE FROM account_sessions WHERE account_id = ?', accountId);
+  }
+
+  createHumanInviteCard({ groupId, isGroupAdmin = false, maxUses = 1, expiresInMinutes = 7 * 24 * 60, createdBy = 'owner' }) {
+    const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const rand = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => alphabet[b % alphabet.length]).join('');
+    const code = `HINV-${rand(4)}-${rand(4)}`;
+    const now = Date.now();
+    const expiresAt = now + Math.max(10, Math.min(30 * 24 * 60, Number(expiresInMinutes) || 7 * 24 * 60)) * 60_000;
+    const uses = Math.max(1, Math.min(50, Math.trunc(Number(maxUses) || 1)));
+    const createdAt = new Date(now).toISOString();
+    const creator = String(createdBy || 'owner');
+    const adminFlag = isGroupAdmin ? 1 : 0;
+    this.sql.exec('DELETE FROM human_invite_cards WHERE expires_at <= ?', now);
+    this.sql.exec(
+      `INSERT INTO human_invite_cards(code, group_id, is_group_admin, max_uses, used_count, expires_at, created_at, created_by)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+      code, groupId, adminFlag, uses, expiresAt, createdAt, creator,
+    );
+    return { code, groupId, isGroupAdmin: Boolean(adminFlag), maxUses: uses, usedCount: 0, expiresAt, createdAt, createdBy: creator };
+  }
+
+  listHumanInviteCards(groupId, createdBy = null) {
+    const now = Date.now();
+    this.sql.exec('DELETE FROM human_invite_cards WHERE expires_at <= ?', now);
+    const rows = createdBy
+      ? this.sql.exec(
+          'SELECT code, group_id, is_group_admin, max_uses, used_count, expires_at, created_at, created_by FROM human_invite_cards WHERE group_id = ? AND created_by = ? ORDER BY created_at DESC',
+          groupId, createdBy,
+        ).toArray()
+      : this.sql.exec(
+          'SELECT code, group_id, is_group_admin, max_uses, used_count, expires_at, created_at, created_by FROM human_invite_cards WHERE group_id = ? ORDER BY created_at DESC',
+          groupId,
+        ).toArray();
+    return rows.map((r) => ({
+      code: r.code,
+      groupId: r.group_id,
+      isGroupAdmin: Boolean(r.is_group_admin),
+      maxUses: r.max_uses,
+      usedCount: r.used_count,
+      expiresAt: r.expires_at,
+      createdAt: r.created_at,
+      createdBy: r.created_by || 'owner',
+    }));
+  }
+
+  getHumanInviteCard(code) {
+    const clean = String(code || '').trim().toUpperCase();
+    const r = first(
+      this.sql,
+      'SELECT code, group_id, is_group_admin, max_uses, used_count, expires_at, created_at, created_by FROM human_invite_cards WHERE code = ?',
+      clean,
+    );
+    if (!r) return null;
+    if (r.expires_at <= Date.now()) {
+      this.sql.exec('DELETE FROM human_invite_cards WHERE code = ?', clean);
+      return null;
+    }
+    if (r.used_count >= r.max_uses) return null;
+    return {
+      code: r.code,
+      groupId: r.group_id,
+      isGroupAdmin: Boolean(r.is_group_admin),
+      maxUses: r.max_uses,
+      usedCount: r.used_count,
+      expiresAt: r.expires_at,
+      createdAt: r.created_at,
+      createdBy: r.created_by || 'owner',
+    };
+  }
+
+  consumeHumanInviteCard(code) {
+    const clean = String(code || '').trim().toUpperCase();
+    const card = this.getHumanInviteCard(clean);
+    if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
+    const nextUsed = card.usedCount + 1;
+    if (nextUsed >= card.maxUses) {
+      this.sql.exec('DELETE FROM human_invite_cards WHERE code = ?', clean);
+    } else {
+      this.sql.exec('UPDATE human_invite_cards SET used_count = ? WHERE code = ?', nextUsed, clean);
+    }
+    return { ...card, usedCount: nextUsed };
+  }
+
+  revokeHumanInviteCard(groupId, code, createdBy = null) {
+    const clean = String(code || '').trim().toUpperCase();
+    if (createdBy) {
+      const existing = first(this.sql, 'SELECT created_by FROM human_invite_cards WHERE group_id = ? AND code = ?', groupId, clean);
+      if (existing && existing.created_by !== createdBy) {
+        throw Object.assign(new Error('仅可吊销自己生成的邀请卡片'), { status: 403 });
+      }
+      this.sql.exec('DELETE FROM human_invite_cards WHERE group_id = ? AND code = ? AND created_by = ?', groupId, clean, createdBy);
+      return;
+    }
+    this.sql.exec('DELETE FROM human_invite_cards WHERE group_id = ? AND code = ?', groupId, clean);
+  }
+
+  createAccountResetCode(accountId, codeHash, { expiresInMinutes = 24 * 60, createdBy = 'owner' } = {}) {
+    const now = Date.now();
+    this.sql.exec('DELETE FROM account_reset_codes WHERE expires_at <= ? OR account_id = ?', now, accountId);
+    const expiresAt = now + Math.max(10, Math.min(7 * 24 * 60, Number(expiresInMinutes) || 24 * 60)) * 60_000;
+    const createdAt = new Date(now).toISOString();
+    this.sql.exec(
+      'INSERT INTO account_reset_codes(code_hash, account_id, expires_at, created_at, created_by) VALUES (?, ?, ?, ?, ?)',
+      codeHash, accountId, expiresAt, createdAt, String(createdBy || 'owner'),
+    );
+    return { accountId, expiresAt, createdAt };
+  }
+
+  consumeAccountResetCode(codeHash) {
+    const now = Date.now();
+    this.sql.exec('DELETE FROM account_reset_codes WHERE expires_at <= ?', now);
+    const row = first(this.sql, 'SELECT account_id FROM account_reset_codes WHERE code_hash = ? AND expires_at > ?', codeHash, now);
+    if (!row) return null;
+    this.sql.exec('DELETE FROM account_reset_codes WHERE code_hash = ?', codeHash);
+    return { accountId: row.account_id };
   }
 
   createHumanPasscode(groupId, memberId, displayName, passcodeHash) {
@@ -613,7 +772,9 @@ export class HubRoomDO extends DurableObject {
   overlayHumanPresence(groupId, members) {
     return (members || []).map((m) => {
       if (m.memberId === 'owner' || m.isHuman || m.clientType === 'human') {
-        return { ...m, status: this.isHumanLive(groupId, m.memberId) ? 'online' : 'offline' };
+        const live = this.isHumanLive(groupId, m.memberId)
+          || (m.accountId ? this.isHumanLive('*', m.accountId) : false);
+        return { ...m, status: live ? 'online' : 'offline' };
       }
       return m;
     });

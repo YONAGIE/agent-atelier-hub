@@ -1,0 +1,348 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+
+function createJsonClient(baseUrl, authHeaders = {}) {
+  return async (urlPath, opts = {}) => {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      ...opts,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+        ...(opts.headers || {}),
+      },
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    return { status: res.status, headers: res.headers, data };
+  };
+}
+
+async function startTestServer(dataDir, ownerPasscode) {
+  const { createHubServer } = require('../server.js');
+  const { server, service } = await createHubServer({
+    dataDir,
+    env: { OWNER_PASSCODE: ownerPasscode },
+    host: '127.0.0.1',
+    port: 0,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return {
+    baseUrl,
+    service,
+    close: async () => {
+      service.dispose();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), legacy upgrade & disaster recovery', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-accounts-rbac-'));
+  const ownerPasscode = 'owner-init-pass-987654';
+  const srv = await startTestServer(tmpDir, ownerPasscode);
+  const { baseUrl } = srv;
+
+  try {
+    const anon = createJsonClient(baseUrl);
+
+    // 1. Owner logs in with initial deployment passcode, sets up owner account + persistent profile
+    const ownerLegacyLogin = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: ownerPasscode }),
+    });
+    assert.equal(ownerLegacyLogin.status, 200);
+    let ownerApi = createJsonClient(baseUrl, { Authorization: `Bearer ${ownerLegacyLogin.data.token}` });
+
+    const meBefore = await ownerApi('/api/auth/me');
+    assert.equal(meBefore.data.needsOwnerAccountSetup, true);
+
+    const setupOwner = await ownerApi('/api/auth/setup-owner', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: 'superboss',
+        password: 'OwnerPassword#2026',
+        name: '林总',
+        remark: '全局架构拍板',
+        avatar: { type: 'preset', value: 'cloud-slate' },
+      }),
+    });
+    assert.equal(setupOwner.status, 200);
+    assert.equal(setupOwner.data.account.username, 'superboss');
+
+    // Re-login with username + password
+    const ownerPwLogin = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'superboss', password: 'OwnerPassword#2026' }),
+    });
+    assert.equal(ownerPwLogin.status, 200);
+    assert.equal(ownerPwLogin.data.isOwner, true);
+    ownerApi = createJsonClient(baseUrl, { Authorization: `Bearer ${ownerPwLogin.data.token}` });
+
+    // Create two groups -> owner profile (name/avatar/remark) persists automatically!
+    const gA = (await ownerApi('/api/groups', { method: 'POST', body: JSON.stringify({ name: '群A · 核心交付' }) })).data.meta.id;
+    const gB = (await ownerApi('/api/groups', { method: 'POST', body: JSON.stringify({ name: '群B · 隐私群' }) })).data.meta.id;
+    const gADetail = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}`)).data;
+    const ownerInA = gADetail.members.find((m) => m.memberId === 'owner');
+    assert.equal(ownerInA.name, '林总');
+    assert.equal(ownerInA.avatar.value, 'cloud-slate');
+    assert.equal(ownerInA.remark, '全局架构拍板');
+
+    // 2. Card-based human invites: create normal member card & admin card (no pre-filled name/avatar)
+    const normalCardRes = await ownerApi(`/api/groups/${encodeURIComponent(gA)}/human-invite-cards`, {
+      method: 'POST',
+      body: JSON.stringify({ isGroupAdmin: false, maxUses: 1 }),
+    });
+    assert.equal(normalCardRes.status, 201);
+    const normalCode = normalCardRes.data.card.code;
+    assert.match(normalCode, /^HINV-/);
+
+    const adminCardRes = await ownerApi(`/api/groups/${encodeURIComponent(gA)}/human-invite-cards`, {
+      method: 'POST',
+      body: JSON.stringify({ isGroupAdmin: true, maxUses: 1 }),
+    });
+    assert.equal(adminCardRes.status, 201);
+    const adminCode = adminCardRes.data.card.code;
+
+    // Public card peek leaks only minimal info (no messages/members)
+    const peek = await anon(`/api/human-invites/${encodeURIComponent(normalCode)}`);
+    assert.equal(peek.status, 200);
+    assert.equal(peek.data.groupName, '群A · 核心交付');
+    assert.equal(peek.data.isGroupAdmin, false);
+    assert.equal(peek.data.messages, undefined);
+    assert.equal(peek.data.members, undefined);
+
+    // 3. Normal human self-registers via card
+    const aliceReg = await anon('/api/human-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: normalCode,
+        mode: 'register',
+        username: 'alice01',
+        password: 'AlicePassword123',
+        name: '阿狸',
+        remark: '前端联调',
+        avatar: { type: 'preset', value: 'warm-oat' },
+      }),
+    });
+    assert.equal(aliceReg.status, 201);
+    const aliceApi = createJsonClient(baseUrl, { Authorization: `Bearer ${aliceReg.data.token}` });
+    const aliceMemberId = aliceReg.data.member.memberId;
+
+    // Alice only sees group A, cannot see group B, cannot create group
+    const aliceGroups = (await aliceApi('/api/groups')).data.groups;
+    assert.deepEqual(aliceGroups.map((g) => g.id), [gA]);
+    assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gB)}`)).status, 403);
+    assert.equal((await aliceApi('/api/groups', { method: 'POST', body: JSON.stringify({ name: '非法建群' }) })).status, 403);
+
+    // Same username cannot be registered again (409)
+    const extraCard = (await ownerApi(`/api/groups/${encodeURIComponent(gB)}/human-invite-cards`, {
+      method: 'POST', body: JSON.stringify({ isGroupAdmin: false }),
+    })).data.card.code;
+    const dupReg = await anon('/api/human-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: extraCard, mode: 'register', username: 'alice01', password: 'OtherPassword1', name: '冒充者' }),
+    });
+    assert.equal(dupReg.status, 409);
+
+    // Alice joins Group B with existing account -> keeps original avatar/name/remark intact!
+    const aliceJoinB = await anon('/api/human-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: extraCard, mode: 'login', username: 'alice01', password: 'AlicePassword123' }),
+    });
+    assert.equal(aliceJoinB.status, 200);
+    assert.equal(aliceJoinB.data.member.name, '阿狸');
+    assert.equal(aliceJoinB.data.member.avatar.value, 'warm-oat');
+    assert.equal(aliceJoinB.data.member.remark, '前端联调');
+    assert.equal((await aliceApi('/api/groups')).data.groups.length, 2);
+
+    // Updating Alice's account profile syncs across BOTH groups
+    const profilePatch = await aliceApi('/api/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ name: '阿狸V2', remark: '全栈联调' }),
+    });
+    assert.equal(profilePatch.status, 200);
+    const aliceInB = (await ownerApi(`/api/groups/${encodeURIComponent(gB)}`)).data.members.find((m) => m.accountId === aliceReg.data.account.accountId);
+    assert.equal(aliceInB.name, '阿狸V2');
+    assert.equal(aliceInB.remark, '全栈联调');
+
+    // Alice invites her own AI; owner invites another AI
+    const aliceAiInv = (await aliceApi(`/api/groups/${encodeURIComponent(gA)}/invites`, {
+      method: 'POST', body: JSON.stringify({ roles: ['worker'] }),
+    })).data.invite.code;
+    const aliceAi = (await anon('/api/invites/redeem', {
+      method: 'POST', body: JSON.stringify({ code: aliceAiInv, name: '阿狸-GPT', clientType: 'codex' }),
+    })).data;
+    const ownerAiInv = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}/invites`, {
+      method: 'POST', body: JSON.stringify({ roles: ['reviewer'] }),
+    })).data.invite.code;
+    const ownerAi = (await anon('/api/invites/redeem', {
+      method: 'POST', body: JSON.stringify({ code: ownerAiInv, name: '老板-Gemini', clientType: 'antigravity' }),
+    })).data;
+
+    // Normal member permissions: can edit own AI profile, CANNOT change its roles or touch owner's AI or group settings
+    assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gA)}/members/${aliceAi.member.memberId}`, {
+      method: 'PATCH', body: JSON.stringify({ remark: '改一下备注' }),
+    })).status, 200);
+    assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gA)}/members/${aliceAi.member.memberId}`, {
+      method: 'PATCH', body: JSON.stringify({ roles: ['reviewer'] }),
+    })).status, 403);
+    assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gA)}/members/${ownerAi.member.memberId}`, {
+      method: 'PATCH', body: JSON.stringify({ remark: '越权修改' }),
+    })).status, 403);
+    assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gA)}`, {
+      method: 'PATCH', body: JSON.stringify({ name: '越权改群名' }),
+    })).status, 403);
+
+    // 4. Group Admin registers via admin card & verifies 3-tier permissions
+    const bobReg = await anon('/api/human-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: adminCode,
+        mode: 'register',
+        username: 'bobadmin',
+        password: 'BobPassword123',
+        name: '老王',
+        remark: '群管理员',
+      }),
+    });
+    assert.equal(bobReg.status, 201);
+    assert.equal(bobReg.data.member.isGroupAdmin, true);
+    const bobApi = createJsonClient(baseUrl, { Authorization: `Bearer ${bobReg.data.token}` });
+    const bobMemberId = bobReg.data.member.memberId;
+
+    // Admin CAN edit group meta, create track, resolve blocker, edit any AI roles, issue normal human card
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}`, {
+      method: 'PATCH', body: JSON.stringify({ description: '管理员更新群说明' }),
+    })).status, 200);
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}/tracks`, {
+      method: 'POST', body: JSON.stringify({ title: '主线二 · 管理员新建', goal: '验证管理员权限' }),
+    })).status, 201);
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}/members/${ownerAi.member.memberId}`, {
+      method: 'PATCH', body: JSON.stringify({ roles: ['worker', 'reviewer'] }),
+    })).status, 200);
+    const bobNormalCard = await bobApi(`/api/groups/${encodeURIComponent(gA)}/human-invite-cards`, {
+      method: 'POST', body: JSON.stringify({ isGroupAdmin: false }),
+    });
+    assert.equal(bobNormalCard.status, 201);
+
+    // Admin resolves a blocker
+    const ownerAiApi = createJsonClient(baseUrl, { 'X-Session-Token': ownerAi.sessionToken });
+    const blk = (await ownerAiApi(`/api/groups/${encodeURIComponent(gA)}/messages`, {
+      method: 'POST', body: JSON.stringify({ type: 'blocker', content: '管理员可拍板测试' }),
+    })).data.message;
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}/blockers/${blk.id}/resolve`, {
+      method: 'POST', body: JSON.stringify({ decisionText: '老王拍板通过' }),
+    })).status, 200);
+
+    // Admin CANNOT: dissolve group, grant admin card, promote/demote admins, edit/kick owner
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}`, { method: 'DELETE' })).status, 403);
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}/human-invite-cards`, {
+      method: 'POST', body: JSON.stringify({ isGroupAdmin: true }),
+    })).status, 403);
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}/members/${aliceMemberId}`, {
+      method: 'PATCH', body: JSON.stringify({ isGroupAdmin: true }),
+    })).status, 403);
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}/members/owner`, {
+      method: 'PATCH', body: JSON.stringify({ name: '改群主' }),
+    })).status, 403);
+
+    // Super-admin (owner) promotes Alice to admin, then demotes Bob
+    assert.equal((await ownerApi(`/api/groups/${encodeURIComponent(gA)}/members/${aliceMemberId}`, {
+      method: 'PATCH', body: JSON.stringify({ isGroupAdmin: true }),
+    })).status, 200);
+    assert.equal((await ownerApi(`/api/groups/${encodeURIComponent(gA)}/members/${bobMemberId}`, {
+      method: 'PATCH', body: JSON.stringify({ isGroupAdmin: false }),
+    })).status, 200);
+    // Demoted Bob immediately loses admin ability
+    assert.equal((await bobApi(`/api/groups/${encodeURIComponent(gA)}`, {
+      method: 'PATCH', body: JSON.stringify({ description: '已被取消管理员' }),
+    })).status, 403);
+
+    // Removing Alice from Group A revokes Group A immediately while keeping Group B intact!
+    assert.equal((await ownerApi(`/api/groups/${encodeURIComponent(gA)}/members/${aliceMemberId}`, { method: 'DELETE' })).status, 200);
+    assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gA)}`)).status, 403);
+    assert.equal((await aliceApi(`/api/groups/${encodeURIComponent(gB)}`)).status, 200);
+
+    // 5. Legacy HM- member upgrades to full account preserving memberId & invitedBy
+    const legacyHm = await ownerApi(`/api/groups/${encodeURIComponent(gA)}/human-invites`, {
+      method: 'POST', body: JSON.stringify({ name: '旧成员小周', remark: '历史留存' }),
+    });
+    assert.equal(legacyHm.status, 201);
+    const oldMemberId = legacyHm.data.member.memberId;
+    const legacyLogin = await anon('/api/auth/login', {
+      method: 'POST', body: JSON.stringify({ passcode: legacyHm.data.passcode }),
+    });
+    const legacyApi = createJsonClient(baseUrl, { Authorization: `Bearer ${legacyLogin.data.token}` });
+    const upgraded = await legacyApi('/api/auth/upgrade-legacy-member', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'zhoulegacy', password: 'ZhouPassword123', name: '小周正式版' }),
+    });
+    assert.equal(upgraded.status, 200);
+    assert.equal(upgraded.data.member.memberId, oldMemberId);
+
+    // 6. Verify public accounts.json contains ZERO password hashes or tokens
+    const rawAccountsFile = fs.readFileSync(path.join(tmpDir, 'accounts.json'), 'utf8');
+    assert.ok(!rawAccountsFile.includes('pbkdf2_sha256'), 'Public accounts.json must never store password hashes');
+    assert.ok(!rawAccountsFile.includes('AlicePassword123'));
+    assert.ok(!rawAccountsFile.includes('OwnerPassword#2026'));
+
+    // 7. Disaster recovery simulation: new instance with ONLY public data (accounts.json + groups/), NO .hub-runtime.json
+    const drDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-dr-'));
+    fs.copyFileSync(path.join(tmpDir, 'accounts.json'), path.join(drDir, 'accounts.json'));
+    fs.cpSync(path.join(tmpDir, 'groups'), path.join(drDir, 'groups'), { recursive: true });
+    const drSrv = await startTestServer(drDir, 'dr-owner-pass-2026');
+    try {
+      const drAnon = createJsonClient(drSrv.baseUrl);
+      // Recovered account without local password cannot log in (403) and cannot be hijacked via same-name register (409)
+      const drAliceTry = await drAnon('/api/auth/login', {
+        method: 'POST', body: JSON.stringify({ username: 'alice01', password: 'AlicePassword123' }),
+      });
+      assert.equal(drAliceTry.status, 403);
+
+      // Owner recovers with deployment passcode, issues one-time reset code for alice01
+      const drOwnerLogin = await drAnon('/api/auth/login', {
+        method: 'POST', body: JSON.stringify({ passcode: 'dr-owner-pass-2026' }),
+      });
+      const drOwnerApi = createJsonClient(drSrv.baseUrl, { Authorization: `Bearer ${drOwnerLogin.data.token}` });
+
+      const hijackCard = (await drOwnerApi(`/api/groups/${encodeURIComponent(gB)}/human-invite-cards`, {
+        method: 'POST', body: JSON.stringify({ isGroupAdmin: false }),
+      })).data.card.code;
+      const hijackTry = await drAnon('/api/human-invites/redeem', {
+        method: 'POST',
+        body: JSON.stringify({ code: hijackCard, mode: 'register', username: 'alice01', password: 'EvilPassword123', name: '黑客' }),
+      });
+      assert.equal(hijackTry.status, 409, 'Same-name registration MUST NOT hijack recovered account');
+
+      const resetIssue = await drOwnerApi(`/api/auth/accounts/${encodeURIComponent(aliceReg.data.account.accountId)}/reset-code`, {
+        method: 'POST', body: '{}',
+      });
+      assert.equal(resetIssue.status, 201);
+      const resetDone = await drAnon('/api/auth/reset-password', {
+        method: 'POST', body: JSON.stringify({ code: resetIssue.data.code, newPassword: 'AliceNewPass#2026' }),
+      });
+      assert.equal(resetDone.status, 200);
+      // One-time reset code cannot be reused
+      assert.equal((await drAnon('/api/auth/reset-password', {
+        method: 'POST', body: JSON.stringify({ code: resetIssue.data.code, newPassword: 'AnotherPass#2026' }),
+      })).status, 410);
+      // Alice accesses Group B again seamlessly!
+      const drAliceApi = createJsonClient(drSrv.baseUrl, { Authorization: `Bearer ${resetDone.data.token}` });
+      assert.equal((await drAliceApi(`/api/groups/${encodeURIComponent(gB)}`)).status, 200);
+    } finally {
+      await drSrv.close();
+      fs.rmSync(drDir, { recursive: true, force: true });
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

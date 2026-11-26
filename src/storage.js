@@ -52,6 +52,34 @@ export function createSchema(sql) {
       member_id TEXT NOT NULL,
       expires_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS account_credentials (
+      account_id TEXT PRIMARY KEY,
+      password_hash TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_sessions (
+      token TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS human_invite_cards (
+      code TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL,
+      is_group_admin INTEGER NOT NULL DEFAULT 0,
+      max_uses INTEGER NOT NULL DEFAULT 1,
+      used_count INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      created_by TEXT NOT NULL DEFAULT 'owner'
+    );
+    CREATE TABLE IF NOT EXISTS account_reset_codes (
+      code_hash TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      created_by TEXT NOT NULL DEFAULT 'owner'
+    );
   `);
   try {
     sql.exec("ALTER TABLE invites ADD COLUMN created_by TEXT NOT NULL DEFAULT 'owner'");

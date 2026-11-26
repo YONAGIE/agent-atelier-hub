@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { GitHubSync, isDataFile } from './github-sync.js';
+import { RemoteHubManager } from './remote-hubs.js';
 
 const require = createRequire(import.meta.url);
 const core = require('../hub-core.js');
@@ -27,8 +28,13 @@ function writeJsonAtomic(filePath, data) {
 }
 
 function collectDataFiles(dataDir) {
-  const groupsRoot = path.join(dataDir, 'groups');
   const map = new Map();
+  const accountsFile = path.join(dataDir, 'accounts.json');
+  if (fs.existsSync(accountsFile) && fs.statSync(accountsFile).isFile()) {
+    const bytes = fs.readFileSync(accountsFile);
+    map.set('data/accounts.json', { full: accountsFile, bytes, digest: sha256Hex(bytes) });
+  }
+  const groupsRoot = path.join(dataDir, 'groups');
   if (!fs.existsSync(groupsRoot)) return map;
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -322,6 +328,7 @@ export class NodeHubService {
     // MUST recover any interrupted directory swap / baseline write BEFORE reading groups or computing pending diffs.
     recoverInterruptedSwap(this.dataDir);
     this.state = this.#loadRuntimeState();
+    this.remotes = new RemoteHubManager(this.dataDir);
     this.hubInstance = core.createHub({ dataDir: this.dataDir });
 
     const persisted = this.#loadSyncState();
@@ -354,6 +361,10 @@ export class NodeHubService {
       invites: {},
       humanPasscodes: {},
       humanSessions: {},
+      accountCredentials: {},
+      accountSessions: {},
+      humanInviteCards: {},
+      accountResetCodes: {},
       loginAttempts: {},
     };
   }
@@ -372,6 +383,7 @@ export class NodeHubService {
 
   #saveRuntimeState() {
     writeJsonAtomic(this.runtimeStatePath, this.state);
+    try { fs.chmodSync(this.runtimeStatePath, 0o600); } catch { /* ignore on Windows */ }
   }
 
   #loadSyncState() {
@@ -606,6 +618,7 @@ export class NodeHubService {
         if (!stageHub.listGroups().length) throw new Error('恢复的群组文件无法读取');
 
         const stageGroupsDir = path.join(stageDir, 'groups');
+        const stageAccountsFile = path.join(stageDir, 'accounts.json');
         const nextSeq = this.stateSeq + 1;
         const restoreTxId = `tx_${Date.now()}_${randomBytes(4).toString('hex')}`;
         const nextSyncState = {
@@ -626,6 +639,9 @@ export class NodeHubService {
           nextSyncState,
           hooks: this.txHooks,
         });
+        if (fs.existsSync(stageAccountsFile)) {
+          fs.copyFileSync(stageAccountsFile, path.join(this.dataDir, 'accounts.json'));
+        }
         this.stateSeq = nextSeq;
       } finally {
         fs.rmSync(stageDir, { recursive: true, force: true });
@@ -795,6 +811,9 @@ export class NodeHubService {
     for (const [k, v] of Object.entries(this.state.invites)) {
       if (v.groupId === groupId && v.createdBy === memberId) delete this.state.invites[k];
     }
+    for (const [k, v] of Object.entries(this.state.humanInviteCards || {})) {
+      if (v.groupId === groupId && v.createdBy === memberId) delete this.state.humanInviteCards[k];
+    }
     for (const cid of cascadedIds) {
       delete this.state.memberTokens[`${groupId}::${cid}`];
     }
@@ -808,6 +827,9 @@ export class NodeHubService {
     for (const [k, v] of Object.entries(this.state.invites)) {
       if (v.groupId === groupId) delete this.state.invites[k];
     }
+    for (const [k, v] of Object.entries(this.state.humanInviteCards || {})) {
+      if (v.groupId === groupId) delete this.state.humanInviteCards[k];
+    }
     for (const [k, v] of Object.entries(this.state.humanPasscodes)) {
       if (v.groupId === groupId) delete this.state.humanPasscodes[k];
     }
@@ -815,6 +837,145 @@ export class NodeHubService {
       if (v.groupId === groupId) delete this.state.humanSessions[k];
     }
     this.#saveRuntimeState();
+  }
+
+  setAccountPasswordHash(accountId, passwordHash) {
+    this.state.accountCredentials[accountId] = { passwordHash, updatedAt: new Date().toISOString() };
+    this.#saveRuntimeState();
+  }
+
+  getAccountPasswordHash(accountId) {
+    return this.state.accountCredentials[accountId]?.passwordHash || null;
+  }
+
+  hasAccountPassword(accountId) {
+    return Boolean(this.getAccountPasswordHash(accountId));
+  }
+
+  createAccountSession(tokenHash, accountId, role, expiresAt) {
+    const now = Date.now();
+    for (const [k, v] of Object.entries(this.state.accountSessions)) {
+      if (v.expiresAt <= now) delete this.state.accountSessions[k];
+    }
+    this.state.accountSessions[tokenHash] = { accountId, role, expiresAt };
+    this.#saveRuntimeState();
+  }
+
+  lookupAccountSession(tokenHash) {
+    const rec = this.state.accountSessions[tokenHash];
+    if (!rec || rec.expiresAt <= Date.now()) return null;
+    return { accountId: rec.accountId, role: rec.role };
+  }
+
+  deleteAccountSession(tokenHash) {
+    delete this.state.accountSessions[tokenHash];
+    this.#saveRuntimeState();
+  }
+
+  revokeAccountSessions(accountId) {
+    for (const [k, v] of Object.entries(this.state.accountSessions)) {
+      if (v.accountId === accountId) delete this.state.accountSessions[k];
+    }
+    this.#saveRuntimeState();
+  }
+
+  createHumanInviteCard({ groupId, isGroupAdmin = false, maxUses = 1, expiresInMinutes = 7 * 24 * 60, createdBy = 'owner' }) {
+    const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const rand = (n) => Array.from(randomBytes(n), (b) => alphabet[b % alphabet.length]).join('');
+    const code = `HINV-${rand(4)}-${rand(4)}`;
+    const now = Date.now();
+    const expiresAt = now + Math.max(10, Math.min(30 * 24 * 60, Number(expiresInMinutes) || 7 * 24 * 60)) * 60_000;
+    const uses = Math.max(1, Math.min(50, Math.trunc(Number(maxUses) || 1)));
+    const createdAt = new Date(now).toISOString();
+    const creator = String(createdBy || 'owner');
+    for (const [k, v] of Object.entries(this.state.humanInviteCards)) {
+      if (v.expiresAt <= now) delete this.state.humanInviteCards[k];
+    }
+    const rec = {
+      code, groupId, isGroupAdmin: Boolean(isGroupAdmin), maxUses: uses, usedCount: 0,
+      expiresAt, createdAt, createdBy: creator,
+    };
+    this.state.humanInviteCards[code] = rec;
+    this.#saveRuntimeState();
+    return rec;
+  }
+
+  listHumanInviteCards(groupId, createdBy = null) {
+    const now = Date.now();
+    let pruned = false;
+    for (const [k, v] of Object.entries(this.state.humanInviteCards)) {
+      if (v.expiresAt <= now) { delete this.state.humanInviteCards[k]; pruned = true; }
+    }
+    if (pruned) this.#saveRuntimeState();
+    return Object.values(this.state.humanInviteCards)
+      .filter((r) => r.groupId === groupId && (!createdBy || r.createdBy === createdBy))
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  }
+
+  getHumanInviteCard(code) {
+    const clean = String(code || '').trim().toUpperCase();
+    const rec = this.state.humanInviteCards[clean];
+    if (!rec) return null;
+    if (rec.expiresAt <= Date.now()) {
+      delete this.state.humanInviteCards[clean];
+      this.#saveRuntimeState();
+      return null;
+    }
+    if (rec.usedCount >= rec.maxUses) return null;
+    return rec;
+  }
+
+  consumeHumanInviteCard(code) {
+    const clean = String(code || '').trim().toUpperCase();
+    const card = this.getHumanInviteCard(clean);
+    if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
+    const nextUsed = card.usedCount + 1;
+    if (nextUsed >= card.maxUses) {
+      delete this.state.humanInviteCards[clean];
+    } else {
+      card.usedCount = nextUsed;
+    }
+    this.#saveRuntimeState();
+    return { ...card, usedCount: nextUsed };
+  }
+
+  revokeHumanInviteCard(groupId, code, createdBy = null) {
+    const clean = String(code || '').trim().toUpperCase();
+    const existing = this.state.humanInviteCards[clean];
+    if (!existing || existing.groupId !== groupId) return;
+    if (createdBy && existing.createdBy !== createdBy) {
+      throw Object.assign(new Error('仅可吊销自己生成的邀请卡片'), { status: 403 });
+    }
+    delete this.state.humanInviteCards[clean];
+    this.#saveRuntimeState();
+  }
+
+  createAccountResetCode(accountId, codeHash, { expiresInMinutes = 24 * 60, createdBy = 'owner' } = {}) {
+    const now = Date.now();
+    for (const [k, v] of Object.entries(this.state.accountResetCodes)) {
+      if (v.expiresAt <= now || v.accountId === accountId) delete this.state.accountResetCodes[k];
+    }
+    const expiresAt = now + Math.max(10, Math.min(7 * 24 * 60, Number(expiresInMinutes) || 24 * 60)) * 60_000;
+    const createdAt = new Date(now).toISOString();
+    this.state.accountResetCodes[codeHash] = { accountId, expiresAt, createdAt, createdBy: String(createdBy || 'owner') };
+    this.#saveRuntimeState();
+    return { accountId, expiresAt, createdAt };
+  }
+
+  consumeAccountResetCode(codeHash) {
+    const now = Date.now();
+    let pruned = false;
+    for (const [k, v] of Object.entries(this.state.accountResetCodes)) {
+      if (v.expiresAt <= now) { delete this.state.accountResetCodes[k]; pruned = true; }
+    }
+    const rec = this.state.accountResetCodes[codeHash];
+    if (!rec) {
+      if (pruned) this.#saveRuntimeState();
+      return null;
+    }
+    delete this.state.accountResetCodes[codeHash];
+    this.#saveRuntimeState();
+    return { accountId: rec.accountId };
   }
 
   createHumanPasscode(groupId, memberId, displayName, passcodeHash) {
@@ -1103,7 +1264,9 @@ export class NodeHubService {
   overlayHumanPresence(groupId, members) {
     return (members || []).map((m) => {
       if (m.memberId === 'owner' || m.isHuman || m.clientType === 'human') {
-        return { ...m, status: this.isHumanLive(groupId, m.memberId) ? 'online' : 'offline' };
+        const live = this.isHumanLive(groupId, m.memberId)
+          || (m.accountId ? this.isHumanLive('*', m.accountId) : false);
+        return { ...m, status: live ? 'online' : 'offline' };
       }
       return m;
     });

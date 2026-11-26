@@ -1,0 +1,153 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+function createJsonClient(baseUrl, authHeaders = {}) {
+  return async (urlPath, opts = {}) => {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      ...opts,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+        ...(opts.headers || {}),
+      },
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    return { status: res.status, headers: res.headers, data };
+  };
+}
+
+async function startTestServer(dataDir, ownerPasscode) {
+  const { createHubServer } = require('../server.js');
+  const { server, service } = await createHubServer({
+    dataDir,
+    env: { OWNER_PASSCODE: ownerPasscode },
+    host: '127.0.0.1',
+    port: 0,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return {
+    baseUrl,
+    service,
+    close: async () => {
+      service.dispose();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('Hybrid local workspace: connect remote Hub, aggregate groups, enforce SSRF allowlist & immediate revocation', async () => {
+  const remoteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-remote-online-'));
+  const localDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-local-hybrid-'));
+  const remoteSrv = await startTestServer(remoteDir, 'remote-owner-pass-2026');
+  const localSrv = await startTestServer(localDir, 'local-owner-pass-2026');
+
+  try {
+    // 1. Setup Remote (Online) Hub with owner account, group, and invited member Xiaoming
+    const remoteAnon = createJsonClient(remoteSrv.baseUrl);
+    const remoteOwnerLogin = await remoteAnon('/api/auth/login', {
+      method: 'POST', body: JSON.stringify({ passcode: 'remote-owner-pass-2026' }),
+    });
+    const remoteOwnerApi = createJsonClient(remoteSrv.baseUrl, { Authorization: `Bearer ${remoteOwnerLogin.data.token}` });
+    const remoteGroup = (await remoteOwnerApi('/api/groups', {
+      method: 'POST', body: JSON.stringify({ name: '群主线上主群' }),
+    })).data.meta.id;
+    const cardCode = (await remoteOwnerApi(`/api/groups/${encodeURIComponent(remoteGroup)}/human-invite-cards`, {
+      method: 'POST', body: JSON.stringify({ isGroupAdmin: false }),
+    })).data.card.code;
+
+    const xiaomingPassword = 'XiaomingSecretPassword#99';
+    const xmReg = await remoteAnon('/api/human-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: cardCode,
+        mode: 'register',
+        username: 'xiaoming',
+        password: xiaomingPassword,
+        name: '小明',
+        remark: '线上受邀成员',
+      }),
+    });
+    assert.equal(xmReg.status, 201);
+    const xmMemberId = xmReg.data.member.memberId;
+
+    // 2. Setup Local Hub (Xiaoming's own PC) with his own local group
+    const localAnon = createJsonClient(localSrv.baseUrl);
+    const localOwnerLogin = await localAnon('/api/auth/login', {
+      method: 'POST', body: JSON.stringify({ passcode: 'local-owner-pass-2026' }),
+    });
+    const localOwnerApi = createJsonClient(localSrv.baseUrl, { Authorization: `Bearer ${localOwnerLogin.data.token}` });
+    const localGroup = (await localOwnerApi('/api/groups', {
+      method: 'POST', body: JSON.stringify({ name: '小明本地私有群' }),
+    })).data.meta.id;
+
+    // 3. Connect Xiaoming's Local Hub to the Remote Hub using his account + password
+    const connected = await localOwnerApi('/api/remotes/connect', {
+      method: 'POST',
+      body: JSON.stringify({
+        origin: remoteSrv.baseUrl,
+        username: 'xiaoming',
+        password: xiaomingPassword,
+        label: '老板线上站',
+      }),
+    });
+    assert.equal(connected.status, 201);
+    const remoteId = connected.data.remote.id;
+    assert.equal(connected.data.remote.token, undefined, 'Remote session token must never be exposed back to browser');
+
+    // Verify .hub-remotes.json NEVER stores raw password
+    const remotesRaw = fs.readFileSync(path.join(localDir, '.hub-remotes.json'), 'utf8');
+    assert.ok(!remotesRaw.includes(xiaomingPassword), 'Raw remote password must never be stored on disk');
+
+    // 4. Local Hub seamlessly lists and interacts with BOTH local group & remote group
+    const localGroupsRes = await localOwnerApi('/api/groups');
+    assert.deepEqual(localGroupsRes.data.groups.map((g) => g.id), [localGroup]);
+
+    const remoteGroupsRes = await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/groups`);
+    assert.equal(remoteGroupsRes.status, 200);
+    assert.deepEqual(remoteGroupsRes.data.groups.map((g) => g.id), [remoteGroup]);
+
+    // Send message to remote group via local hybrid proxy
+    const remoteSend = await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/groups/${encodeURIComponent(remoteGroup)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'chat', content: '从本地混合工作台无缝发言' }),
+    });
+    assert.equal(remoteSend.status, 201);
+    assert.equal(remoteSend.data.message.senderName, '小明');
+
+    // 5. Security red lines: SSRF / non-allowlisted endpoints & path traversal MUST be rejected
+    assert.equal((await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/sync`, { method: 'POST', body: '{}' })).status, 403);
+    assert.equal((await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/groups/..%2Fauth%2Fme`)).status, 403);
+    assert.equal((await localOwnerApi('/api/remotes/rem_nonexistent/api/groups')).status, 404);
+    assert.equal((await localOwnerApi('/api/remotes/connect', {
+      method: 'POST',
+      body: JSON.stringify({ origin: localSrv.baseUrl, username: 'xiaoming', password: 'abc' }),
+    })).status, 400, 'Must reject connecting local Hub to itself');
+
+    // 6. Immediate revocation when removed from online group: local proxy loses access immediately
+    assert.equal((await remoteOwnerApi(`/api/groups/${encodeURIComponent(remoteGroup)}/members/${xmMemberId}`, { method: 'DELETE' })).status, 200);
+    const afterKick = await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/groups/${encodeURIComponent(remoteGroup)}`);
+    assert.equal(afterKick.status, 403);
+    const listAfterKick = await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/groups`);
+    assert.equal(listAfterKick.status, 200);
+    assert.deepEqual(listAfterKick.data.groups, []);
+
+    // 7. Disconnect remote Hub revokes remote token and removes local entry
+    const disc = await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}`, { method: 'DELETE' });
+    assert.equal(disc.status, 200);
+    const listRemotes = await localOwnerApi('/api/remotes');
+    assert.deepEqual(listRemotes.data.remotes, []);
+  } finally {
+    await localSrv.close();
+    await remoteSrv.close();
+    fs.rmSync(remoteDir, { recursive: true, force: true });
+    fs.rmSync(localDir, { recursive: true, force: true });
+  }
+});

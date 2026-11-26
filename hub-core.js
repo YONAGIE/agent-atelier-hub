@@ -11,6 +11,7 @@ function createHub({
 } = {}) {
   const DATA_DIR = dataDir;
   const GROUPS_DIR = path.join(DATA_DIR, 'groups');
+  const ACCOUNTS_PATH = path.join(DATA_DIR, 'accounts.json');
   const MAX_TRACKS_PER_GROUP = 3;
 
   const REPLY_MODES = new Set(['chat', 'work', 'auto']);
@@ -618,12 +619,17 @@ function createHub({
       attachments: [],
       updatedAt: ts,
     };
+    const ownerAcc = getOwnerAccount();
+    const ownerProfile = ownerAcc?.profile || {};
     const ownerMember = {
       memberId: 'owner',
-      name: '群主',
-      remark: '统筹多条主线与最终拍板',
-      avatar: { type: 'preset', value: 'moss-calm' },
+      accountId: ownerAcc?.accountId || 'acc_owner',
+      name: String(ownerProfile.name || '').trim() || '群主',
+      remark: String(ownerProfile.remark || '').trim() || '统筹多条主线与最终拍板',
+      avatar: normalizeAvatar(ownerProfile.avatar || { type: 'preset', value: 'moss-calm' }, 'owner'),
       clientType: 'human',
+      isHuman: true,
+      isGroupAdmin: false,
       role: 'owner',
       roles: ['owner'],
       trackId: null,
@@ -705,17 +711,18 @@ function createHub({
     const t = state.tracks[idx];
 
     const sender = members.find((m) => m.memberId === memberId);
+    const isManager = memberId === 'owner' || Boolean(sender?.isGroupAdmin);
     const perms = sender ? computePermissions(sender.roles) : computePermissions(['owner']);
 
-    // 单人单主线校验（非群主只能更新自己所属的主线）
-    if (memberId !== 'owner' && sender && sender.trackId && sender.trackId !== trackId) {
+    // 单人单主线校验（非群主/管理员只能更新自己所属的主线）
+    if (!isManager && sender && sender.trackId && sender.trackId !== trackId) {
       throw new Error(`主线互斥拦截：你当前归属主线「${sender.trackId}」，不允许操作其他主线「${trackId}」`);
     }
-    if (patch.status === 'done' && !perms.canManageGroup) {
-      throw new Error('权限拒绝：只有群主可以将主线最终标记为「已完成 (done)」');
+    if (patch.status === 'done' && !isManager && !perms.canManageGroup) {
+      throw new Error('权限拒绝：只有群主或管理员可以将主线最终标记为「已完成 (done)」');
     }
-    if (patch.rules !== undefined && !perms.canManageGroup) {
-      throw new Error('权限拒绝：只有群主可以修改主线的固定必守规则');
+    if (patch.rules !== undefined && !isManager && !perms.canManageGroup) {
+      throw new Error('权限拒绝：只有群主或管理员可以修改主线的固定必守规则');
     }
 
     const changes = [];
@@ -783,11 +790,11 @@ function createHub({
       const detail = [changes.join('，'), patch.note ? String(patch.note).trim() : ''].filter(Boolean).join('｜');
       t.timeline.push({ ts, actor: actorName, action: 'update_track', detail });
       if (t.timeline.length > 100) t.timeline = t.timeline.slice(-100);
-      if (memberId === 'owner' && (patch.rules !== undefined || patch.maxTopicRounds !== undefined || patch.maxTotalRounds !== undefined || patch.title !== undefined)) {
-        appendSystemMessage(groupId, `群主更新了主线「${t.title}」：${detail}`, { eventKind: 'track_updated', trackId: t.id }, t.id);
+      if (isManager && (patch.rules !== undefined || patch.maxTopicRounds !== undefined || patch.maxTotalRounds !== undefined || patch.title !== undefined)) {
+        appendSystemMessage(groupId, `${actorName}更新了主线「${t.title}」：${detail}`, { eventKind: 'track_updated', trackId: t.id }, t.id);
       }
     }
-    if (memberId === 'owner') {
+    if (isManager) {
       t.currentTopicRound = 0;
     }
     t.updatedAt = ts;
@@ -985,10 +992,37 @@ function createHub({
     return [header, ...tracks.map((t) => buildTrackSummaryText(meta, t, members, state.attachments, openBlockers))].join('\n\n');
   }
 
-  function joinGroup(groupId, { name, remark = '', avatar = null, trackId = null, clientType = 'agent', role, roles, persona = '', replyMode = 'auto', sessionLabel = '', invitedBy = 'owner', isHuman = false, initialStatus = null }) {
+  function joinGroup(groupId, { name, remark = '', avatar = null, trackId = null, clientType = 'agent', role, roles, persona = '', replyMode = 'auto', sessionLabel = '', invitedBy = 'owner', isHuman = false, isGroupAdmin = false, accountId = null, initialStatus = null }) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members } = g;
+
+    const humanFlag = Boolean(isHuman || String(clientType || '').trim() === 'human');
+    if (humanFlag && accountId) {
+      const existing = members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human' || m.memberId === 'owner'));
+      if (existing) {
+        if (isGroupAdmin && existing.memberId !== 'owner' && !existing.isGroupAdmin) {
+          existing.isGroupAdmin = true;
+          writeJsonAtomic(membersPath(groupId), members);
+          appendSystemMessage(groupId, `已授予「${existing.name}」本群管理员身份`, { eventKind: 'profile_change', targetMemberId: existing.memberId });
+        }
+        const latestMessages = readJson(messagesPath(groupId), []);
+        const openBlockers = latestMessages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+        const assignedTrack = state.tracks.find((t) => t.id === existing.trackId) || state.tracks[0] || null;
+        return {
+          member: existing,
+          alreadyMember: true,
+          group: meta,
+          track: assignedTrack,
+          state,
+          avatarPresets: AVATAR_PRESETS.map((p) => ({ id: p.id, label: p.label })),
+          permissions: computePermissions(existing.roles),
+          briefing: '',
+          recentMessages: latestMessages.slice(-20),
+          openBlockers,
+        };
+      }
+    }
 
     const cleanName = String(name || '').trim();
     if (!cleanName) throw new Error('入群前请先给自己起一个有人味的名字（例如“阿哲”“林姐”“小满”）');
@@ -1001,7 +1035,7 @@ function createHub({
     if (trackId) {
       assignedTrack = state.tracks.find((t) => t.id === trackId);
       if (!assignedTrack) throw new Error(`指定的主线不存在: ${trackId}`);
-    } else {
+    } else if (!humanFlag) {
       assignedTrack = state.tracks[0] || null;
     }
 
@@ -1009,18 +1043,20 @@ function createHub({
     const memberId = `m_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
     const cleanClient = String(clientType || 'agent').trim() || 'agent';
     const roleTag = roleList.map((r) => ROLES[r].label).join('+');
-    const cleanRemark = String(remark || '').trim() || `负责${roleTag}相关工作`;
+    const cleanRemark = String(remark || '').trim() || (humanFlag ? '协作群成员' : `负责${roleTag}相关工作`);
     const cleanAvatar = normalizeAvatar(avatar, `${cleanName}_${memberId}`);
     const cleanPersona = expandPersona(persona, primaryRole.defaultPersona);
 
     const member = {
       memberId,
+      ...(accountId ? { accountId: String(accountId) } : {}),
       name: cleanName,
       remark: cleanRemark,
       avatar: cleanAvatar,
       trackId: assignedTrack ? assignedTrack.id : null,
       clientType: cleanClient,
-      isHuman: Boolean(isHuman || cleanClient === 'human'),
+      isHuman: humanFlag,
+      isGroupAdmin: Boolean(humanFlag && isGroupAdmin),
       invitedBy: String(invitedBy || 'owner'),
       role: roleList[0],
       roles: roleList,
@@ -1153,6 +1189,15 @@ function createHub({
       if (nextPersona !== m.persona) {
         m.persona = nextPersona;
         changes.push(`把「${m.name}」的说话风格改为「${m.persona}」`);
+      }
+    }
+    if (patch.isGroupAdmin !== undefined && m.memberId !== 'owner') {
+      const isHumanTarget = Boolean(m.isHuman || m.clientType === 'human');
+      if (!isHumanTarget) throw new Error('仅真人成员可设为群管理员');
+      const nextAdmin = Boolean(patch.isGroupAdmin);
+      if (nextAdmin !== Boolean(m.isGroupAdmin)) {
+        m.isGroupAdmin = nextAdmin;
+        changes.push(nextAdmin ? `将「${m.name}」设为本群管理员` : `取消了「${m.name}」的本群管理员身份`);
       }
     }
     if (['online', 'offline', 'working'].includes(patch.status) && !(meta.paused && patch.status === 'working')) {
@@ -1380,14 +1425,15 @@ function createHub({
 
     const format = resolveContentFormat(sender, rawContent, contentFormat);
     const perms = computePermissions(sender.roles);
+    const isGroupMgr = sender.memberId === 'owner' || Boolean(sender.isGroupAdmin);
     const allowedTypes = ['chat', 'command', 'deliverable', 'review_pass', 'review_reject', 'blocker', 'decision'];
     const msgType = allowedTypes.includes(type) ? type : 'chat';
 
     // 解析消息所属主线 + 单人单主线互斥（禁止跨主线做活/验收，但允许跨主线沟通提问 chat！）
     let targetTrackId = trackId || sender.trackId || state.tracks[0]?.id || null;
-    const isCrossTrack = Boolean(sender.memberId !== 'owner' && sender.trackId && trackId && trackId !== sender.trackId);
+    const isCrossTrack = Boolean(!isGroupMgr && sender.trackId && trackId && trackId !== sender.trackId);
     const isWorkAction = ['deliverable', 'review_pass', 'review_reject'].includes(msgType);
-    if (meta.paused && sender.memberId !== 'owner' && isWorkAction) {
+    if (meta.paused && !isGroupMgr && isWorkAction) {
       throw new Error('权限拒绝：群主已暂停全群所有工作，请停止操作并等待群主恢复');
     }
     if (isCrossTrack && isWorkAction) {
@@ -1401,8 +1447,8 @@ function createHub({
     if (!targetTrack) throw new Error('群内没有可用主线');
     targetTrackId = targetTrack.id;
 
-    if (msgType === 'command' && !perms.canPostCommand) throw new Error('权限拒绝：只有群主可以发送群主命令 (command)');
-    if (msgType === 'decision' && !perms.canResolveBlocker) throw new Error('权限拒绝：只有群主可以发布最终拍板 (decision)');
+    if (msgType === 'command' && !isGroupMgr && !perms.canPostCommand) throw new Error('权限拒绝：只有群主或管理员可以发送指令 (command)');
+    if (msgType === 'decision' && !isGroupMgr && !perms.canResolveBlocker) throw new Error('权限拒绝：只有群主或管理员可以发布最终拍板 (decision)');
     if (msgType === 'deliverable' && !perms.canSubmitWork) throw new Error('权限拒绝：你的角色不含「干活」，不能提交修改交付物 (deliverable)');
     if ((msgType === 'review_pass' || msgType === 'review_reject') && !perms.canReview) {
       throw new Error(`权限拒绝：你的角色不含「检查」，不能执行验收 (${msgType})`);
@@ -1425,7 +1471,7 @@ function createHub({
     let warning = null;
     let autoCheckpointBlocker = null;
 
-    if (sender.memberId === 'owner') {
+    if (isGroupMgr) {
       targetTrack.currentTopicRound = 0;
     } else if (msgType !== 'blocker') {
       targetTrack.currentTopicRound = (targetTrack.currentTopicRound || 0) + 1;
@@ -1594,6 +1640,9 @@ function createHub({
     if (decisionText && String(decisionText).trim()) target.resolutionNote = String(decisionText).trim();
     messages[idx] = target;
 
+    const actorMem = g.members.find((m) => m.memberId === resolvedBy);
+    const actorLabel = actorMem ? actorMem.name : '群主';
+
     if (trk) {
       trk.currentTopicRound = 0;
       if (extendTotalRounds || target.blockerKind === 'progress_checkpoint' || trk.currentTotalRound >= trk.totalRoundBudget) {
@@ -1603,7 +1652,7 @@ function createHub({
       if (remainingOpen.length === 0 && TASK_STATES[nextStatus]) trk.status = nextStatus;
       trk.timeline.push({
         ts,
-        actor: '群主',
+        actor: actorLabel,
         action: 'resolve_blocker',
         detail: `拍板解决卡点 #${target.id}${decisionText ? `：${String(decisionText).trim().slice(0, 100)}` : ''}`,
       });
@@ -1619,7 +1668,7 @@ function createHub({
     let decisionMsg = null;
     if (decisionText && String(decisionText).trim()) {
       const res = sendMessage(groupId, {
-        memberId: 'owner',
+        memberId: actorMem ? actorMem.memberId : 'owner',
         trackId: trk?.id || null,
         type: 'decision',
         content: `【拍板解决卡点 #${target.id}】${String(decisionText).trim()}`,
@@ -1736,6 +1785,201 @@ function createHub({
     return { changed: true, memberId, lastReadId: targetId, lastReadAt: ts };
   }
 
+  // ===== 公开账号目录（不含任何密码哈希或会话令牌，可安全随私库备份） =====
+  function readAccountsDoc() {
+    const doc = readJson(ACCOUNTS_PATH, null);
+    if (!doc || !Array.isArray(doc.accounts)) return { version: 1, accounts: [] };
+    return { version: 1, accounts: doc.accounts };
+  }
+
+  function writeAccountsDoc(doc) {
+    ensureDir(DATA_DIR);
+    writeJsonAtomic(ACCOUNTS_PATH, { version: 1, accounts: doc.accounts || [] });
+  }
+
+  function listAccounts() {
+    return readAccountsDoc().accounts;
+  }
+
+  function getAccount(accountId) {
+    if (!accountId) return null;
+    return listAccounts().find((a) => a.accountId === accountId) || null;
+  }
+
+  function findAccountByUsername(username) {
+    const clean = String(username || '').trim().toLowerCase();
+    if (!clean) return null;
+    return listAccounts().find((a) => String(a.username || '').toLowerCase() === clean) || null;
+  }
+
+  function getOwnerAccount() {
+    return listAccounts().find((a) => a.role === 'owner') || null;
+  }
+
+  function sanitizeAccountProfile(profile = {}, fallbackName = '成员', seed = 'member') {
+    const name = String(profile.name || '').trim() || fallbackName;
+    const remark = String(profile.remark || '').trim();
+    const avatar = normalizeAvatar(profile.avatar || null, `${name}_${seed}`);
+    return { name, avatar, remark };
+  }
+
+  function syncAccountProfileAcrossGroups(account) {
+    if (!account) return;
+    const allGroups = listGroups();
+    for (const summary of allGroups) {
+      const g = getGroup(summary.id);
+      if (!g) continue;
+      let changed = false;
+      for (const m of g.members) {
+        const matchOwner = account.role === 'owner' && m.memberId === 'owner';
+        const matchMember = m.accountId && m.accountId === account.accountId;
+        if (!matchOwner && !matchMember) continue;
+        if (account.role === 'owner' && !m.accountId) {
+          m.accountId = account.accountId;
+          changed = true;
+        }
+        if (account.profile.name && m.name !== account.profile.name) {
+          m.name = account.profile.name;
+          changed = true;
+        }
+        if (account.profile.avatar && JSON.stringify(m.avatar) !== JSON.stringify(account.profile.avatar)) {
+          m.avatar = account.profile.avatar;
+          changed = true;
+        }
+        if (account.profile.remark !== undefined && m.remark !== account.profile.remark) {
+          m.remark = account.profile.remark;
+          changed = true;
+        }
+      }
+      if (changed) writeJsonAtomic(membersPath(summary.id), g.members);
+    }
+  }
+
+  function createAccount({ accountId = null, username, role = 'member', profile = {} }) {
+    const cleanUsername = String(username || '').trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{2,31}$/.test(cleanUsername)) {
+      const err = new Error('账号需为 3~32 位小写字母、数字、点、下划线或短横线，且以字母或数字开头');
+      err.status = 400;
+      throw err;
+    }
+    const doc = readAccountsDoc();
+    if (doc.accounts.some((a) => String(a.username || '').toLowerCase() === cleanUsername)) {
+      const err = new Error(`账号「${cleanUsername}」已被占用`);
+      err.status = 409;
+      throw err;
+    }
+    const cleanRole = role === 'owner' ? 'owner' : 'member';
+    if (cleanRole === 'owner' && doc.accounts.some((a) => a.role === 'owner')) {
+      const err = new Error('群主账号已存在，请直接登录或修改资料');
+      err.status = 409;
+      throw err;
+    }
+    const ts = nowIso();
+    const id = accountId || (cleanRole === 'owner' ? 'acc_owner' : `acc_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`);
+    const rec = {
+      accountId: id,
+      username: cleanUsername,
+      role: cleanRole,
+      profile: sanitizeAccountProfile(profile, cleanRole === 'owner' ? '群主' : cleanUsername, id),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    doc.accounts.push(rec);
+    writeAccountsDoc(doc);
+    syncAccountProfileAcrossGroups(rec);
+    return rec;
+  }
+
+  function updateAccountProfile(accountId, patch = {}) {
+    const doc = readAccountsDoc();
+    const idx = doc.accounts.findIndex((a) => a.accountId === accountId);
+    if (idx === -1) {
+      const err = new Error('账号不存在');
+      err.status = 404;
+      throw err;
+    }
+    const acc = doc.accounts[idx];
+    if (patch.username !== undefined) {
+      const nextUsername = String(patch.username || '').trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9._-]{2,31}$/.test(nextUsername)) {
+        const err = new Error('账号需为 3~32 位小写字母、数字、点、下划线或短横线，且以字母或数字开头');
+        err.status = 400;
+        throw err;
+      }
+      if (nextUsername !== acc.username && doc.accounts.some((a) => a.accountId !== accountId && String(a.username || '').toLowerCase() === nextUsername)) {
+        const err = new Error(`账号「${nextUsername}」已被占用`);
+        err.status = 409;
+        throw err;
+      }
+      acc.username = nextUsername;
+    }
+    const cur = acc.profile || { name: acc.username, avatar: { type: 'preset', value: 'moss-calm' }, remark: '' };
+    acc.profile = {
+      name: patch.name !== undefined && String(patch.name).trim() ? String(patch.name).trim() : cur.name,
+      avatar: patch.avatar !== undefined ? normalizeAvatar(patch.avatar, `${cur.name}_${accountId}`) : cur.avatar,
+      remark: patch.remark !== undefined ? String(patch.remark).trim() : (cur.remark || ''),
+    };
+    acc.updatedAt = nowIso();
+    doc.accounts[idx] = acc;
+    writeAccountsDoc(doc);
+    syncAccountProfileAcrossGroups(acc);
+    return acc;
+  }
+
+  function findAccountMembership(groupId, accountId) {
+    if (!groupId || !accountId) return null;
+    const g = getGroup(groupId);
+    if (!g) return null;
+    const acc = getAccount(accountId);
+    if (acc?.role === 'owner') {
+      return g.members.find((m) => m.memberId === 'owner') || null;
+    }
+    return g.members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human')) || null;
+  }
+
+  function listGroupsForAccount(accountId) {
+    const acc = getAccount(accountId);
+    if (!acc) return [];
+    const all = listGroups();
+    if (acc.role === 'owner') {
+      return all.map((g) => ({ ...g, myMemberId: 'owner', isGroupAdmin: false, isOwnerRole: true }));
+    }
+    const visible = [];
+    for (const summary of all) {
+      const full = getGroup(summary.id);
+      if (!full) continue;
+      const mem = full.members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human'));
+      if (mem) {
+        visible.push({
+          ...summary,
+          myMemberId: mem.memberId,
+          isGroupAdmin: Boolean(mem.isGroupAdmin),
+          isOwnerRole: false,
+        });
+      }
+    }
+    return visible;
+  }
+
+  function bindMemberToAccount(groupId, memberId, accountId) {
+    const g = getGroup(groupId);
+    if (!g) throw new Error(`群组不存在: ${groupId}`);
+    const acc = getAccount(accountId);
+    if (!acc) throw new Error('账号不存在');
+    const idx = g.members.findIndex((m) => m.memberId === memberId);
+    if (idx === -1) throw new Error(`成员不存在: ${memberId}`);
+    const m = g.members[idx];
+    m.accountId = accountId;
+    m.isHuman = true;
+    m.clientType = 'human';
+    if (acc.profile?.name) m.name = acc.profile.name;
+    if (acc.profile?.avatar) m.avatar = acc.profile.avatar;
+    if (acc.profile?.remark !== undefined) m.remark = acc.profile.remark;
+    g.members[idx] = m;
+    writeJsonAtomic(membersPath(groupId), g.members);
+    return m;
+  }
+
   return {
     DATA_DIR,
     MAX_TRACKS_PER_GROUP,
@@ -1769,6 +2013,15 @@ function createHub({
     markRead,
     syncSessionHistory,
     getSessionHistory,
+    listAccounts,
+    getAccount,
+    findAccountByUsername,
+    getOwnerAccount,
+    createAccount,
+    updateAccountProfile,
+    findAccountMembership,
+    listGroupsForAccount,
+    bindMemberToAccount,
   };
 }
 

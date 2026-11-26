@@ -11,7 +11,7 @@
     "cli": "node cli.js",
     "bridge": "node hub-bridge.js",
     "wait": "node wait-message.js",
-    "test": "node --test test/e2e-hub.test.js test/github-sync.test.js test/storage-sql.test.js",
+    "test": "node --test test/e2e-hub.test.js test/accounts-rbac.test.js test/remote-hubs.test.js test/github-sync.test.js test/storage-sql.test.js",
     "test:legacy": "node test-e2e.js",
     "verify:release": "node scripts/verify-release.js",
     "deploy:cf": "npx wrangler deploy"
