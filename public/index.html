@@ -507,6 +507,7 @@
   .msg-row.me { flex-direction: row-reverse; }
 
   .av {
+    display: block;
     width: 38px; height: 38px; border-radius: 50%; overflow: hidden; flex-shrink: 0;
     cursor: pointer; border: 1.5px solid var(--bg-card); box-shadow: var(--shadow-xs);
   }
@@ -1074,9 +1075,13 @@
   .state-collapsible > summary.state-collapse-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .state-collapse-body { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
   .team-directory :is(.av-wrap,.av), .team-history .av, .msg-row :is(.av-wrap,.av,.msg-meta) { cursor:default; }
+  :is(.team-directory,.msg-row) button.member-avatar-action {
+    padding:0; border:0; background:none; border-radius:50%; cursor:pointer;
+  }
+  :is(.team-directory,.msg-row) button.member-avatar-action .av { cursor:inherit; }
   .more-section { display:flex; flex-direction:column; gap:8px; }
   .more-section .card-title { margin-bottom:0; }
-  :is(.team-directory button,.team-invites summary,.state-track-picker .seg-btn,.insp-tab,.team-mobile-entry,#groupMoreBtn):focus-visible {
+  :is(.team-directory button,.member-avatar-action,.team-invites summary,.state-track-picker .seg-btn,.insp-tab,.team-mobile-entry,#groupMoreBtn):focus-visible {
     outline:2px solid var(--accent); outline-offset:2px;
   }
   @media (max-width:1023px) {
@@ -1226,8 +1231,8 @@
   <aside class="inspector" id="groupInspector">
     <div class="insp-head">
       <div class="insp-tabs">
-        <button class="insp-tab" data-tab="state" onclick="switchInspectorTab('state')">状态与规则</button>
         <button class="insp-tab active" data-tab="team" onclick="switchInspectorTab('team')">团队</button>
+        <button class="insp-tab" data-tab="state" onclick="switchInspectorTab('state')">状态与规则</button>
       </div>
     </div>
     <div class="insp-body scroll" id="inspectorBody"></div>
@@ -1526,10 +1531,22 @@ function renderAvatar(avatar, groupId, cls = '') {
     const src = avatar.value.startsWith('att_')
       ? groupApiUrl(groupId, `/attachments/${encodeURIComponent(avatar.value)}`)
       : avatar.value;
-    return `<div class="av ${cls}"><img src="${esc(src)}" alt="头像" /></div>`;
+    return `<span class="av ${cls}"><img src="${esc(src)}" alt="头像" /></span>`;
   }
   const presetId = (avatar && avatar.value) ? avatar.value : 'moss-calm';
-  return `<div class="av ${cls}">${renderPresetPortrait(presetId)}</div>`;
+  return `<span class="av ${cls}">${renderPresetPortrait(presetId)}</span>`;
+}
+
+function renderMemberAvatar(avatar, groupId, member, status) {
+  const statusLabel = status ? (status === 'working' ? '干活中' : status === 'online' ? '在线' : '离线') : '';
+  const contents = renderAvatar(avatar, groupId) + (status ? `<span class="status-dot ${esc(status)}"></span>` : '');
+  if (!canEditMember(member)) {
+    return `<div class="av-wrap"${statusLabel ? ` title="${statusLabel}"` : ''}>${contents}</div>`;
+  }
+  const actionLabel = `${member.memberId === state.myMemberId ? '我的资料' : '成员设置'} · ${member.name}`;
+  const tooltip = statusLabel ? `${actionLabel} · ${statusLabel}` : actionLabel;
+  return `<button type="button" class="av-wrap member-avatar-action" data-edit-member="${esc(member.memberId)}"
+    aria-label="${esc(actionLabel)}" title="${esc(tooltip)}" onclick="openEditMemberModal(this.dataset.editMember)">${contents}</button>`;
 }
 
 async function api(path, opts = {}) {
@@ -2788,8 +2805,8 @@ function renderStage(keepScroll) {
 
   const newestId = scopedMsgs.length ? scopedMsgs[scopedMsgs.length - 1].id : 0;
   const msgSig = JSON.stringify([
-    gid, state.selectedTrackId,
-    members.map((m) => [m.memberId, m.name, m.status, m.avatar?.value, m.roles, m.isHuman, m.clientType]),
+    gid, state.selectedTrackId, state.myMemberId,
+    members.map((m) => [m.memberId, m.name, m.status, m.avatar?.value, m.roles, m.isHuman, m.clientType, canEditMember(m)]),
     scopedMsgs.map((m) => [m.id, m.content, m.type, m.senderClient, m.contentFormat, m.replyTo?.id, (m.attachments || []).length]),
   ]);
 
@@ -2870,10 +2887,7 @@ function renderStage(keepScroll) {
 
     return `
       <div class="msg-row ${isMe ? 'me' : ''}" id="msgRow_${m.id}" data-msg-id="${m.id}">
-        <div class="av-wrap" title="${memStatus === 'working' ? '干活中' : memStatus === 'online' ? '在线' : '离线'}">
-          ${renderAvatar(avatar, gid)}
-          <span class="status-dot ${esc(memStatus)}"></span>
-        </div>
+        ${renderMemberAvatar(avatar, gid, liveMem, memStatus)}
         <div class="msg-col">
           <div class="msg-meta">
             <b>${esc(name)}</b>
@@ -3106,7 +3120,7 @@ function renderTeamInspectorHtml() {
         const label = { working: '干活中', offline: '离线', online: '在线' }[status];
         return `
           <div class="mem-row">
-            <div class="av-wrap">${renderAvatar(m.avatar, state.currentGroupId)}</div>
+            ${renderMemberAvatar(m.avatar, state.currentGroupId, m)}
             <div style="flex:1;min-width:0">
               <div class="team-member-title"><b>${esc(m.name)}</b><span class="team-member-status" data-status="${status}">${label}</span></div>
               <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
