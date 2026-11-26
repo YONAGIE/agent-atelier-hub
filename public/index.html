@@ -395,25 +395,87 @@
 
   /* Pinned Blocker Alert */
   .blocker-dock {
-    padding: 10px 18px;
+    padding: 12px 18px;
     background: var(--rose-soft); border-bottom: 1px solid var(--rose-border);
-    max-height: 30vh; overflow-y: auto; flex-shrink: 0;
+    max-height: min(50vh, 460px); overflow-y: auto; flex-shrink: 0;
   }
   .blocker-item {
     background: var(--bg-card); border: 1px solid var(--rose-border);
-    border-radius: 14px; padding: 11px 14px; margin-bottom: 8px;
+    border-radius: 14px; padding: 12px 15px; margin-bottom: 10px;
     box-shadow: 0 4px 16px rgba(225, 29, 72, 0.08);
   }
   .blocker-item:last-child { margin-bottom: 0; }
-  .bi-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 700; color: var(--rose); margin-bottom: 5px; }
-  .bi-text { font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; margin-bottom: 8px; }
-  .bi-opts { display: flex; flex-wrap: wrap; gap: 6px; }
-  .opt-btn {
-    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
-    border: 1px solid var(--rose-border); background: var(--rose-soft); color: var(--rose);
-    cursor: pointer; transition: all 0.15s var(--spring);
+  .bi-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-size: 12px; font-weight: 700; color: var(--rose);
+    padding-bottom: 8px; margin-bottom: 8px;
+    border-bottom: 1px solid color-mix(in srgb, var(--rose-border) 55%, transparent);
   }
-  .opt-btn:hover { background: var(--rose); color: #fff; }
+  .bi-head-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+  .bi-badge {
+    display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+    background: var(--rose-soft); border: 1px solid var(--rose-border);
+    color: var(--rose); font-size: 11px; font-weight: 700; flex-shrink: 0;
+  }
+  .bi-text {
+    font-size: 13.5px; line-height: 1.65; color: var(--text);
+    max-height: min(26vh, 220px); overflow-y: auto;
+    padding-right: 4px; margin-bottom: 10px;
+    word-break: break-word;
+  }
+  .bi-text.bi-text-plain { white-space: pre-wrap; }
+  .bi-text::-webkit-scrollbar { width: 5px; height: 5px; }
+  .bi-text::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+  .bi-text::-webkit-scrollbar-track { background: transparent; }
+  .bi-actions {
+    display: flex; flex-direction: column; gap: 8px;
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
+  }
+  .bi-opts { display: flex; flex-wrap: wrap; gap: 7px; }
+  .opt-btn {
+    padding: 6px 12px; border-radius: 10px; font-size: 12.5px; font-weight: 600;
+    line-height: 1.4; text-align: left; font-family: inherit;
+    border: 1px solid var(--rose-border); background: var(--rose-soft); color: var(--rose);
+    cursor: pointer; transition: background 0.15s var(--spring), color 0.15s var(--spring), border-color 0.15s ease;
+    max-width: 100%;
+  }
+  .opt-btn:hover { background: var(--rose); color: #fff; border-color: var(--rose); }
+  .opt-btn:focus-visible { outline: 2px solid var(--rose); outline-offset: 2px; }
+  .bi-custom { display: flex; flex-direction: column; gap: 4px; }
+  .bi-custom-row { display: flex; align-items: flex-end; gap: 8px; }
+  .bi-custom-input {
+    flex: 1; min-width: 0; min-height: 36px; max-height: 110px;
+    padding: 7px 11px; border-radius: 10px;
+    border: 1px solid var(--border-strong); background: var(--bg-sidebar); color: var(--text);
+    font-family: inherit; font-size: 13px; line-height: 1.45;
+    resize: none; overflow-y: auto;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  .bi-custom-input::placeholder { color: var(--muted); }
+  .bi-custom-input:focus {
+    outline: none;
+    border-color: var(--rose);
+    background: var(--bg-card);
+    box-shadow: 0 0 0 3px var(--rose-soft);
+  }
+  .bi-custom-submit {
+    min-height: 36px; padding: 0 14px; border-radius: 10px; flex-shrink: 0;
+    font-size: 12.5px; font-weight: 600;
+  }
+  .bi-custom-submit:focus-visible { outline: 2px solid var(--rose); outline-offset: 2px; }
+  .bi-custom-err {
+    font-size: 12px; color: var(--rose); font-weight: 500;
+    min-height: 0; line-height: 1.35;
+  }
+  .bi-custom-err:empty { display: none; }
+  @media (max-width: 1023px) {
+    .blocker-dock { padding: 10px 12px; max-height: 52vh; }
+    .blocker-item { padding: 10px 12px; }
+    .bi-text { max-height: 24vh; }
+    .bi-custom-row { gap: 6px; }
+    .bi-custom-submit { padding: 0 12px; }
+  }
 
   /* Chat Messages (QQ-style: top-aligned avatar, compact bubbles, zero idle animation!) */
   .chat-scroll { flex: 1; min-height: 0; padding: 14px 16px 18px; position: relative; }
@@ -536,81 +598,195 @@
   }
   .message-actions button:focus-visible { outline-offset: -2px; }
   .bubble-markdown {
-    --md-line: color-mix(in srgb, currentColor 16%, transparent);
+    --md-line: color-mix(in srgb, currentColor 14%, transparent);
     --md-tint: color-mix(in srgb, currentColor 5%, transparent);
+    --md-code-bg: rgba(15, 23, 42, 0.06);
+    --md-code-border: rgba(15, 23, 42, 0.10);
+    --md-code-text: #0F172A;
+    --md-quote-bg: rgba(15, 23, 42, 0.035);
+    --md-quote-bar: var(--accent);
+    --md-quote-text: var(--text-2);
+    --md-marker: var(--muted);
+    --md-link: var(--accent);
     min-width: 0;
     white-space: normal;
-    line-height: 1.6;
+    line-height: 1.65;
   }
-  .msg-row.me .bubble-markdown { --md-tint: rgba(0, 0, 0, 0.15); }
-  .bubble-markdown :is(p, ul, ol, blockquote, pre, hr, .md-table-scroll) { margin-block: 0.65em; }
+  [data-theme="dark"] .bubble-markdown {
+    --md-code-bg: rgba(255, 255, 255, 0.09);
+    --md-code-border: rgba(255, 255, 255, 0.14);
+    --md-code-text: #E5E7EB;
+    --md-quote-bg: rgba(255, 255, 255, 0.045);
+  }
+  .blocker-item .bubble-markdown {
+    --md-quote-bar: var(--rose);
+    --md-marker: color-mix(in srgb, var(--rose) 72%, var(--text-2));
+    --md-code-bg: rgba(225, 29, 72, 0.065);
+    --md-code-border: rgba(225, 29, 72, 0.16);
+    --md-code-text: color-mix(in srgb, var(--rose) 52%, var(--text));
+  }
+  [data-theme="dark"] .blocker-item .bubble-markdown {
+    --md-code-bg: rgba(251, 113, 133, 0.14);
+    --md-code-border: rgba(251, 113, 133, 0.28);
+    --md-code-text: #FDA4AF;
+  }
+  .msg-row.me .bubble-markdown {
+    --md-tint: rgba(255, 255, 255, 0.14);
+    --md-code-bg: rgba(255, 255, 255, 0.18);
+    --md-code-border: rgba(255, 255, 255, 0.24);
+    --md-code-text: #FFFFFF;
+    --md-quote-bg: rgba(255, 255, 255, 0.12);
+    --md-quote-bar: rgba(255, 255, 255, 0.78);
+    --md-quote-text: rgba(255, 255, 255, 0.92);
+    --md-marker: rgba(255, 255, 255, 0.78);
+    --md-link: #FFFFFF;
+  }
+  .bubble-markdown :is(p, ul, ol, blockquote, pre, hr, .md-code-block, .md-table-scroll) { margin-block: 0.6em; }
   .bubble-markdown :is(h1, h2, h3, h4, h5, h6) {
-    margin-block: 0.92em 0.28em;
+    margin-block: 0.9em 0.34em;
     font-size: 1em;
-    line-height: 1.35;
+    line-height: 1.38;
     font-weight: 700;
+    letter-spacing: -0.01em;
   }
-  .bubble-markdown h1 { font-size: 1.24em; }
+  .bubble-markdown h1 {
+    font-size: 1.24em;
+    padding-bottom: 0.26em;
+    border-bottom: 1px solid var(--md-line);
+  }
   .bubble-markdown h2 { font-size: 1.14em; }
-  .bubble-markdown :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 0.28em; }
+  .bubble-markdown h3 { font-size: 1.05em; }
+  .bubble-markdown :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 0.3em; }
   .bubble-markdown > :first-child { margin-top: 0; }
   .bubble-markdown > :last-child { margin-bottom: 0; }
-  .bubble-markdown :is(ul, ol) { padding-inline-start: 1.45em; }
-  .bubble-markdown li + li { margin-top: 0.18em; }
-  .bubble-markdown a { color: inherit; text-decoration: underline; text-underline-offset: 0.15em; }
-  .bubble-markdown hr { border: 0; border-block-start: 1px solid var(--md-line); }
+  .bubble-markdown strong { font-weight: 700; }
+  .bubble-markdown :is(ul, ol) { padding-inline-start: 1.5em; }
+  .bubble-markdown li { line-height: 1.62; }
+  .bubble-markdown li + li { margin-top: 0.26em; }
+  .bubble-markdown li::marker { color: var(--md-marker); font-weight: 600; }
+  .bubble-markdown li > :is(ul, ol) { margin-block: 0.26em 0.14em; }
+  .bubble-markdown li > p { margin-block: 0.22em; }
+  .bubble-markdown a {
+    color: var(--md-link);
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.2em;
+    word-break: break-all;
+  }
+  .bubble-markdown a:hover { opacity: 0.82; }
+  .bubble-markdown hr {
+    border: 0;
+    border-block-start: 1px solid var(--md-line);
+    margin-block: 0.85em;
+  }
   .bubble-markdown blockquote {
     margin-inline: 0;
-    padding-inline-start: 0.75em;
-    border-inline-start: 2px solid var(--md-line);
+    padding: 0.45em 0.85em;
+    border-inline-start: 3px solid var(--md-quote-bar);
+    background: var(--md-quote-bg);
+    color: var(--md-quote-text);
+    border-radius: 0 8px 8px 0;
   }
-  .bubble-markdown code {
-    padding: 0.12em 0.33em;
-    border-radius: 4px;
-    background: var(--md-tint);
+  .bubble-markdown blockquote > :first-child { margin-top: 0; }
+  .bubble-markdown blockquote > :last-child { margin-bottom: 0; }
+  .bubble-markdown :not(pre) > code {
+    padding: 0.13em 0.4em;
+    border-radius: 5px;
+    background: var(--md-code-bg);
+    border: 1px solid var(--md-code-border);
+    color: var(--md-code-text);
     font-family: var(--mono);
-    font-size: 0.91em;
+    font-size: 0.88em;
+    font-weight: 500;
+    word-break: break-word;
+  }
+  .bubble-markdown .md-code-block {
+    max-width: 100%;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--bg-sidebar);
+    color: var(--text);
+  }
+  .bubble-markdown .md-code-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 10px;
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border);
+    font-size: 11px; color: var(--muted);
+  }
+  .bubble-markdown .md-code-lang {
+    font-family: var(--mono); font-weight: 600; text-transform: lowercase; letter-spacing: 0.02em;
+  }
+  .bubble-markdown .md-code-copy {
+    border: 1px solid var(--border-strong); background: var(--bg-card); color: var(--text-2);
+    border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; font-family: inherit;
+    cursor: pointer; transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  .bubble-markdown .md-code-copy:hover { border-color: var(--accent-border); color: var(--accent); background: var(--accent-soft); }
+  .bubble-markdown .md-code-copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .bubble-markdown .md-code-block pre {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
   }
   .bubble-markdown :is(pre, .md-table-scroll) {
     max-width: 100%;
     overflow-x: auto;
     border: 1px solid var(--md-line);
-    border-radius: 8px;
+    border-radius: 9px;
   }
   .bubble-markdown :is(pre, .md-table-scroll):focus-visible {
     outline: 2px solid currentColor;
     outline-offset: -2px;
   }
   .bubble-markdown pre {
-    padding: 9px 11px;
+    padding: 10px 12px;
     color: var(--text);
     background: var(--bg-sidebar);
     border-color: var(--border-strong);
     white-space: pre;
-    line-height: 1.5;
+    line-height: 1.55;
+    font-size: 12.5px;
   }
-  .bubble-markdown pre code { padding: 0; background: none; }
-  .bubble-markdown pre :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta) {
-    color: color-mix(in srgb, var(--accent) 65%, var(--text));
+  .bubble-markdown pre code {
+    padding: 0; border: 0; background: none; color: inherit;
+    font-family: var(--mono); font-size: 1em; font-weight: 400;
   }
-  .bubble-markdown pre :is(.hljs-string, .hljs-regexp, .hljs-addition) {
-    color: color-mix(in srgb, var(--emerald) 65%, var(--text));
-  }
-  .bubble-markdown pre :is(.hljs-number, .hljs-literal, .hljs-built_in) {
-    color: color-mix(in srgb, var(--amber) 68%, var(--text));
-  }
-  .bubble-markdown pre :is(.hljs-comment, .hljs-quote) { color: var(--muted); }
-  .bubble-markdown table { width: max-content; min-width: 100%; border-spacing: 0; }
+  .bubble-markdown pre :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-doctag) { color: #7C3AED; font-weight: 600; }
+  .bubble-markdown pre :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: #059669; }
+  .bubble-markdown pre :is(.hljs-number, .hljs-literal, .hljs-built_in, .hljs-type) { color: #D97706; }
+  .bubble-markdown pre :is(.hljs-title, .hljs-section, .hljs-name) { color: #1677FF; font-weight: 600; }
+  .bubble-markdown pre :is(.hljs-attr, .hljs-attribute, .hljs-property, .hljs-variable) { color: #0284C7; }
+  .bubble-markdown pre :is(.hljs-deletion, .hljs-symbol, .hljs-bullet) { color: #E11D48; }
+  .bubble-markdown pre :is(.hljs-comment, .hljs-quote) { color: var(--muted); font-style: italic; }
+  [data-theme="dark"] .bubble-markdown pre :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-doctag) { color: #C4B5FD; }
+  [data-theme="dark"] .bubble-markdown pre :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: #6EE7B7; }
+  [data-theme="dark"] .bubble-markdown pre :is(.hljs-number, .hljs-literal, .hljs-built_in, .hljs-type) { color: #FCD34D; }
+  [data-theme="dark"] .bubble-markdown pre :is(.hljs-title, .hljs-section, .hljs-name) { color: #93C5FD; }
+  [data-theme="dark"] .bubble-markdown pre :is(.hljs-attr, .hljs-attribute, .hljs-property, .hljs-variable) { color: #7DD3FC; }
+  [data-theme="dark"] .bubble-markdown pre :is(.hljs-deletion, .hljs-symbol, .hljs-bullet) { color: #FDA4AF; }
+  .bubble-markdown table { width: max-content; min-width: 100%; border-spacing: 0; font-size: 0.93em; }
   .bubble-markdown :is(th, td) {
     max-width: min(23em, 60vw);
-    padding: 6px 10px;
+    padding: 7px 11px;
     text-align: start;
     vertical-align: top;
     word-break: normal;
     overflow-wrap: anywhere;
   }
-  .bubble-markdown th { background: var(--md-tint); border-bottom: 1px solid var(--md-line); }
+  .bubble-markdown th {
+    background: var(--md-tint);
+    border-bottom: 1px solid var(--md-line);
+    font-weight: 700;
+  }
+  .bubble-markdown tbody tr:nth-child(even) td { background: color-mix(in srgb, currentColor 2.2%, transparent); }
   .bubble-markdown tbody tr + tr td { border-top: 1px solid var(--md-line); }
+  @media (prefers-reduced-motion: reduce) {
+    .status-dot.working { animation: none; }
+    .opt-btn, .bi-custom-input, .bubble-markdown .md-code-copy { transition: none; }
+  }
   .msg-row.me .bubble {
     background: var(--bubble-me-bg); color: var(--bubble-me-text);
     border-color: transparent;
@@ -1124,12 +1300,15 @@ const state = {
   pollTimer: null,
   lastGroupListSig: '',
   lastHeaderSig: '',
+  lastBlockerSig: '',
   lastMsgSig: '',
   lastInspectorSig: '',
   lastRenderedMsgId: 0,
   lastOwnerReadSentId: 0,
   detailReqSeq: 0,
   imeComposing: false,
+  blockerDrafts: {},
+  blockerComposing: {},
   replyToMsg: null,
 };
 
@@ -1137,7 +1316,7 @@ const $ = (id) => document.getElementById(id);
 const isMobile = () => window.innerWidth < 1024;
 function highlightMessageCode(code, language) {
   const highlighter = window.hljs;
-  const grammar = language.toLowerCase();
+  const grammar = String(language || '').trim().toLowerCase();
   if (!highlighter || code.length > 12000 || !grammar || !highlighter.getLanguage(grammar)) return '';
   try {
     return highlighter.highlight(code, { language: grammar, ignoreIllegals: true }).value;
@@ -1147,21 +1326,45 @@ function highlightMessageCode(code, language) {
 }
 
 const bubbleMarkdown = typeof window.markdownit === 'function'
-  ? window.markdownit({ html: false, breaks: true, highlight: highlightMessageCode }).disable('image')
+  ? window.markdownit({ html: false, breaks: true, linkify: true, highlight: highlightMessageCode }).disable('image')
   : null;
 if (bubbleMarkdown) {
   const validateLink = bubbleMarkdown.validateLink;
   bubbleMarkdown.validateLink = (url) => !/^data:/i.test(url) && validateLink(url);
+  const defaultLinkOpen = bubbleMarkdown.renderer.rules.link_open
+    || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
+  bubbleMarkdown.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+    tokens[idx].attrSet('target', '_blank');
+    tokens[idx].attrSet('rel', 'noopener noreferrer');
+    return defaultLinkOpen(tokens, idx, options, env, self);
+  };
+  bubbleMarkdown.renderer.rules.fence = (tokens, idx) => {
+    const token = tokens[idx];
+    const info = String(token.info || '').trim();
+    const lang = info ? info.split(/\s+/)[0] : '';
+    const code = token.content || '';
+    const highlighted = highlightMessageCode(code, lang);
+    const bodyHtml = highlighted || esc(code);
+    const langLabel = lang ? esc(lang) : 'code';
+    const langCls = lang ? ` language-${esc(lang.toLowerCase())}` : '';
+    return `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${langLabel}</span><button type="button" class="md-code-copy" data-md-copy>复制</button></div><pre tabindex="0"><code class="hljs${langCls}">${bodyHtml}</code></pre></div>\n`;
+  };
   bubbleMarkdown.renderer.rules.table_open = () => '<div class="md-table-scroll" tabindex="0"><table>\n';
   bubbleMarkdown.renderer.rules.table_close = () => '</table></div>\n';
+}
+
+function renderMarkdownHtml(content) {
+  if (!bubbleMarkdown) return esc(content);
+  return bubbleMarkdown.render(String(content || ''));
 }
 
 function renderBubbleText(message, member) {
   const client = message.senderClient || member?.clientType;
   const isAgent = message.memberId !== 'owner' && !member?.isHuman &&
     client && client !== 'human' && client !== 'hub';
-  if (bubbleMarkdown && isAgent && message.contentFormat !== 'text') {
-    return `<div class="bubble-text bubble-markdown">${bubbleMarkdown.render(String(message.content || ''))}</div>`;
+  const useMarkdown = bubbleMarkdown && message.contentFormat !== 'text' && (isAgent || message.type === 'blocker');
+  if (useMarkdown) {
+    return `<div class="bubble-text bubble-markdown">${renderMarkdownHtml(message.content)}</div>`;
   }
   return `<div class="bubble-text">${esc(message.content)}</div>`;
 }
@@ -1502,6 +1705,7 @@ function renderEmptyHubStage() {
   state.currentGroupId = null;
   state.currentGroup = null;
   state.lastHeaderSig = '';
+  state.lastBlockerSig = '';
   state.lastMsgSig = '';
   $('chatTitle').textContent = 'Agent Atelier Hub';
   $('chatSub').textContent = '空白工作台已就绪';
@@ -1588,6 +1792,7 @@ window.selectGroup = async (groupId, openMobileChat = true) => {
     $('msgList').innerHTML = '<div class="sys-pill">正在加载群聊...</div>';
   }
   state.lastHeaderSig = '';
+  state.lastBlockerSig = '';
   state.lastMsgSig = '';
   state.lastInspectorSig = '';
   state.lastRenderedMsgId = 0;
@@ -1829,7 +2034,6 @@ function renderStage(keepScroll) {
     gid, state.isOwner, state.myMemberId, meta.name, meta.groupMode || 'open', Boolean(meta.paused), state.selectedTrackId,
     members.map((m) => [m.memberId, m.name, m.status, m.avatar?.value]),
     tracks.map((t) => [t.id, t.title, t.status, (t.rules || []).length, t.currentTopicRound, t.maxTopicRounds, t.currentTotalRound, t.totalRoundBudget]),
-    (openBlockers || []).map((b) => [b.id, b.content, b.blockerOptions]),
   ]);
 
   if (headerSig !== state.lastHeaderSig) {
@@ -1874,33 +2078,92 @@ function renderStage(keepScroll) {
       $('pipelineWrap').innerHTML = '';
     }
 
-    const scopedBlockers = state.selectedTrackId === 'ALL'
-      ? (openBlockers || [])
-      : (openBlockers || []).filter((b) => !b.trackId || b.trackId === state.selectedTrackId);
+    composerMentions.render();
 
+    $('msgInput').placeholder = activeTrk ? `发消息到「${activeTrk.title}」...` : '发消息，直接说或 @成员...';
+  }
+
+  // Pinned Blocker Dock (independent signature so status/round polls never wipe user's typed decision!)
+  const scopedBlockers = state.selectedTrackId === 'ALL'
+    ? (openBlockers || [])
+    : (openBlockers || []).filter((b) => !b.trackId || b.trackId === state.selectedTrackId);
+  const blockerSig = JSON.stringify([
+    gid, state.isOwner, state.selectedTrackId,
+    scopedBlockers.map((b) => [b.id, b.content, b.contentFormat, b.blockerKind, b.blockerOptions, b.senderName, b.trackTitle]),
+  ]);
+
+  if (blockerSig !== state.lastBlockerSig) {
+    state.lastBlockerSig = blockerSig;
     const dock = $('blockerDock');
+    const activeEl = document.activeElement;
+    const focusedBlockerId = activeEl && activeEl.classList?.contains('bi-custom-input')
+      ? activeEl.getAttribute('data-blocker-id')
+      : null;
+    const selStart = focusedBlockerId ? activeEl.selectionStart : null;
+    const selEnd = focusedBlockerId ? activeEl.selectionEnd : null;
+
     if (scopedBlockers.length > 0) {
       dock.classList.remove('hidden');
-      dock.innerHTML = scopedBlockers.map((b) => `
-        <div class="blocker-item">
+      dock.innerHTML = scopedBlockers.map((b) => {
+        const draftKey = `${gid}:${b.id}`;
+        const draftVal = state.blockerDrafts[draftKey] || '';
+        const useMd = bubbleMarkdown && b.contentFormat !== 'text';
+        const bodyHtml = useMd
+          ? `<div class="bi-text bubble-markdown">${renderMarkdownHtml(b.content)}</div>`
+          : `<div class="bi-text bi-text-plain">${esc(b.content)}</div>`;
+        const optsHtml = state.isOwner && b.blockerOptions && b.blockerOptions.length
+          ? `<div class="bi-opts">
+              ${b.blockerOptions.map((o) => `<button type="button" class="opt-btn" onclick="quickResolve(${b.id}, ${JSON.stringify(o).replace(/"/g, '&quot;')}, '${esc(b.blockerKind || '')}')">${esc(o)}</button>`).join('')}
+            </div>`
+          : '';
+        const customInputHtml = state.isOwner
+          ? `<div class="bi-custom">
+              <div class="bi-custom-row">
+                <textarea
+                  id="biInput_${b.id}"
+                  class="bi-custom-input"
+                  data-blocker-id="${b.id}"
+                  rows="1"
+                  aria-label="输入自定义拍板决定 #${b.id}"
+                  placeholder="也可以直接输入你的拍板决定（Enter 发送，Shift+Enter 换行）..."
+                  oninput="onBlockerDraftInput(${b.id}, this)"
+                  oncompositionstart="state.blockerComposing[${b.id}] = true"
+                  oncompositionend="state.blockerComposing[${b.id}] = false"
+                  onkeydown="onBlockerDraftKeydown(event, ${b.id}, '${esc(b.blockerKind || '')}')"
+                >${esc(draftVal)}</textarea>
+                <button type="button" id="biSubmit_${b.id}" class="btn danger bi-custom-submit" onclick="submitInlineResolve(${b.id}, '${esc(b.blockerKind || '')}')">拍板</button>
+              </div>
+              <div id="biErr_${b.id}" class="bi-custom-err" role="alert"></div>
+            </div>`
+          : '';
+        return `
+        <div class="blocker-item" data-blocker-card="${b.id}">
           <div class="bi-head">
-            <span>待群主拍板 #${b.id}${b.trackTitle ? ` · ${esc(b.trackTitle)}` : ''} · ${esc(b.senderName)}</span>
-            ${state.isOwner ? `<button class="btn sm danger" onclick="openResolveModal(${b.id}, '${esc(b.blockerKind || '')}')">${ICONS.gavel}拍板</button>` : ''}
+            <span class="bi-head-title">
+              <span class="bi-badge">待拍板 #${b.id}</span>
+              <span>${b.trackTitle ? `${esc(b.trackTitle)} · ` : ''}${esc(b.senderName)}</span>
+            </span>
+            ${state.isOwner ? `<button type="button" class="btn sm secondary" onclick="openResolveModal(${b.id}, '${esc(b.blockerKind || '')}')">${ICONS.gavel}更多设置</button>` : ''}
           </div>
-          <div class="bi-text">${esc(b.content)}</div>
-          ${state.isOwner && b.blockerOptions && b.blockerOptions.length ? `
-            <div class="bi-opts">
-              ${b.blockerOptions.map((o) => `<button class="opt-btn" onclick="quickResolve(${b.id}, ${JSON.stringify(o).replace(/"/g, '&quot;')}, '${esc(b.blockerKind || '')}')">${esc(o)}</button>`).join('')}
-            </div>` : ''}
-        </div>`).join('');
+          ${bodyHtml}
+          ${state.isOwner ? `<div class="bi-actions">${optsHtml}${customInputHtml}</div>` : ''}
+        </div>`;
+      }).join('');
+
+      dock.querySelectorAll('.bi-custom-input').forEach((el) => autoResizeBlockerInput(el));
+      if (focusedBlockerId) {
+        const nextInput = $(`biInput_${focusedBlockerId}`);
+        if (nextInput) {
+          nextInput.focus();
+          if (typeof selStart === 'number' && typeof selEnd === 'number') {
+            try { nextInput.setSelectionRange(selStart, selEnd); } catch {}
+          }
+        }
+      }
     } else {
       dock.classList.add('hidden');
       dock.innerHTML = '';
     }
-
-    composerMentions.render();
-
-    $('msgInput').placeholder = activeTrk ? `发消息到「${activeTrk.title}」...` : '发消息，直接说或 @成员...';
   }
 
   // Messages (strict signature check -> ZERO idle re-render; read-receipt-only changes patch in-place!)
@@ -3126,6 +3389,7 @@ window.dissolveGroupConfirm = async () => {
     state.currentGroupId = null;
     state.currentGroup = null;
     state.lastHeaderSig = '';
+    state.lastBlockerSig = '';
     state.lastMsgSig = '';
     $('studioShell').classList.remove('mobile-in-chat');
     updateGroupMoreVisibility();
@@ -3157,43 +3421,140 @@ window.saveGroupSettings = async () => {
   } catch (e) { showToast(e.message, true); }
 };
 
-// Blocker Resolve
+// Blocker Resolve & Markdown Code Copy
+function autoResizeBlockerInput(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(110, Math.max(36, el.scrollHeight))}px`;
+}
+
+window.onBlockerDraftInput = (msgId, el) => {
+  if (state.currentGroupId) {
+    state.blockerDrafts[`${state.currentGroupId}:${msgId}`] = el.value;
+  }
+  const errEl = $(`biErr_${msgId}`);
+  if (errEl) errEl.textContent = '';
+  autoResizeBlockerInput(el);
+};
+
+window.onBlockerDraftKeydown = (e, msgId, kind) => {
+  if (e.key !== 'Enter' || e.shiftKey) return;
+  if (e.isComposing || e.keyCode === 229 || state.blockerComposing[msgId]) return;
+  e.preventDefault();
+  window.submitInlineResolve(msgId, kind);
+};
+
+window.submitInlineResolve = async (msgId, kind) => {
+  const input = $(`biInput_${msgId}`);
+  const btn = $(`biSubmit_${msgId}`);
+  const errEl = $(`biErr_${msgId}`);
+  const decisionText = (input?.value || '').trim();
+  if (!decisionText) {
+    if (errEl) errEl.textContent = '请先输入你的拍板决定，或点击上方快捷选项。';
+    input?.focus();
+    return;
+  }
+  if (btn?.disabled) return;
+  if (errEl) errEl.textContent = '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '提交中...';
+  }
+  try {
+    await api(`/api/groups/${encodeURIComponent(state.currentGroupId)}/blockers/${msgId}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decisionText, extendTotalRounds: kind === 'progress_checkpoint' }),
+    });
+    delete state.blockerDrafts[`${state.currentGroupId}:${msgId}`];
+    delete state.blockerComposing[msgId];
+    await loadGroupDetail(state.currentGroupId, false);
+    showToast('卡点已拍板解决');
+  } catch (e) {
+    if (errEl) errEl.textContent = e.message || '拍板提交失败，请重试';
+    showToast(e.message || '拍板提交失败', true);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '拍板';
+    }
+  }
+};
+
 window.quickResolve = async (msgId, optionText, kind) => {
   if (!confirm(`确认拍板：${optionText}？`)) return;
-  await api(`/api/groups/${encodeURIComponent(state.currentGroupId)}/blockers/${msgId}/resolve`, {
-    method: 'POST',
-    body: JSON.stringify({ decisionText: optionText, extendTotalRounds: kind === 'progress_checkpoint' }),
-  });
-  await loadGroupDetail(state.currentGroupId, false);
-  showToast('卡点已拍板解决');
+  try {
+    await api(`/api/groups/${encodeURIComponent(state.currentGroupId)}/blockers/${msgId}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decisionText: optionText, extendTotalRounds: kind === 'progress_checkpoint' }),
+    });
+    delete state.blockerDrafts[`${state.currentGroupId}:${msgId}`];
+    delete state.blockerComposing[msgId];
+    await loadGroupDetail(state.currentGroupId, false);
+    showToast('卡点已拍板解决');
+  } catch (e) {
+    showToast(e.message || '拍板提交失败', true);
+  }
 };
 
 window.openResolveModal = (msgId, kind) => {
   const maxTotal = state.currentGroup?.meta?.maxTotalRounds || 20;
+  const draft = state.currentGroupId ? (state.blockerDrafts[`${state.currentGroupId}:${msgId}`] || '') : '';
   openModal(`拍板解决卡点 #${msgId}`, `
     <div class="card">
-      <div class="field"><label>群主拍板结论</label><textarea id="resText" class="textarea" rows="3" placeholder="输入最终决定，成员将立刻执行"></textarea></div>
+      <div class="field"><label for="resText">群主拍板结论</label><textarea id="resText" class="textarea" rows="3" placeholder="输入最终决定，成员将立刻执行">${esc(draft)}</textarea></div>
       <div class="field">
-        <label>解决后状态机流转到</label>
+        <label for="resStatus">解决后状态机流转到</label>
         <select id="resStatus" class="select">
           <option value="in_progress">执行中</option><option value="reviewing">验收中</option>
           <option value="awaiting_owner_accept">待群主终验</option><option value="done">已完成</option>
         </select>
       </div>
       <label class="check-pill" style="margin-bottom:14px"><input type="checkbox" id="resExtend" ${kind === 'progress_checkpoint' ? 'checked' : ''} /><span>续批下一阶段总轮次（+${maxTotal} 轮）</span></label>
-      <button class="btn" style="width:100%" onclick="submitResolve(${msgId})">确认拍板</button>
+      <button type="button" class="btn" style="width:100%" onclick="submitResolve(${msgId})">确认拍板</button>
     </div>`);
 };
 
 window.submitResolve = async (msgId) => {
-  await api(`/api/groups/${encodeURIComponent(state.currentGroupId)}/blockers/${msgId}/resolve`, {
-    method: 'POST',
-    body: JSON.stringify({ decisionText: $('resText').value.trim() || '群主已拍板，继续推进', nextStatus: $('resStatus').value, extendTotalRounds: $('resExtend').checked }),
-  });
-  closeModal();
-  await loadGroupDetail(state.currentGroupId, false);
-  showToast('已拍板并取消置顶');
+  try {
+    await api(`/api/groups/${encodeURIComponent(state.currentGroupId)}/blockers/${msgId}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decisionText: $('resText').value.trim() || '群主已拍板，继续推进', nextStatus: $('resStatus').value, extendTotalRounds: $('resExtend').checked }),
+    });
+    delete state.blockerDrafts[`${state.currentGroupId}:${msgId}`];
+    delete state.blockerComposing[msgId];
+    closeModal();
+    await loadGroupDetail(state.currentGroupId, false);
+    showToast('已拍板并取消置顶');
+  } catch (e) {
+    showToast(e.message || '拍板提交失败', true);
+  }
 };
+
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest?.('[data-md-copy]');
+  if (!btn) return;
+  e.stopPropagation();
+  const codeText = btn.closest('.md-code-block')?.querySelector('pre code')?.textContent || '';
+  if (!codeText) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(codeText);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = codeText;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    const prev = btn.textContent;
+    btn.textContent = '已复制';
+    setTimeout(() => { btn.textContent = prev; }, 1400);
+  } catch {
+    showToast('复制失败，请手动选中代码复制', true);
+  }
+});
 
 // Edit Member Modal
 let editingAvatar = null;
