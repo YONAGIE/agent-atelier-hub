@@ -24,13 +24,14 @@ function createJsonClient(baseUrl, authHeaders = {}) {
   };
 }
 
-async function startTestServer(dataDir, ownerPasscode) {
+async function startTestServer(dataDir, ownerPasscode, extraOpts = {}) {
   const { createHubServer } = require('../server.js');
   const { server, service } = await createHubServer({
     dataDir,
     env: { OWNER_PASSCODE: ownerPasscode },
     host: '127.0.0.1',
     port: 0,
+    ...extraOpts,
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -470,6 +471,74 @@ test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), 
       await drSrv.close();
       fs.rmSync(drDir, { recursive: true, force: true });
     }
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Local-only first-run browser bootstrap: loopback-restricted, rejects proxied requests, atomic single-use owner creation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-local-boot-'));
+  const srv = await startTestServer(tmpDir, 'unused-bootstrap-pass-123', { localBootstrap: true });
+  try {
+    // 1. Direct loopback GET / sets HttpOnly SameSite=Strict bootstrap cookie (never in URL or body)
+    const indexRes = await fetch(`${srv.baseUrl}/`);
+    assert.equal(indexRes.status, 200);
+    const setCookies = indexRes.headers.getSetCookie ? indexRes.headers.getSetCookie() : [indexRes.headers.get('set-cookie') || ''];
+    const bootCookieHeader = setCookies.find((c) => c.startsWith('hub_local_bootstrap='));
+    assert.ok(bootCookieHeader, 'Fresh local loopback GET / must set HttpOnly hub_local_bootstrap cookie');
+    assert.match(bootCookieHeader, /HttpOnly/i);
+    assert.match(bootCookieHeader, /SameSite=Strict/i);
+    const cookiePair = bootCookieHeader.split(';')[0];
+
+    // 2. Proxied request with X-Forwarded-For MUST NOT see localBootstrapAvailable and MUST be rejected on POST
+    const proxiedMe = await (await fetch(`${srv.baseUrl}/api/auth/me`, {
+      headers: { Cookie: cookiePair, 'X-Forwarded-For': '203.0.113.10' },
+    })).json();
+    assert.equal(proxiedMe.localBootstrapAvailable, false, 'Proxied request must never be eligible for local bootstrap');
+    const proxiedPost = await fetch(`${srv.baseUrl}/api/auth/bootstrap-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair, 'X-Forwarded-For': '203.0.113.10' },
+      body: JSON.stringify({ username: 'attacker', password: 'EvilPassword123', name: '黑客' }),
+    });
+    assert.equal(proxiedPost.status, 403, 'Proxied bootstrap attempt must be rejected with 403');
+
+    // 3. Direct loopback /api/auth/me reports localBootstrapAvailable: true
+    const directMe = await (await fetch(`${srv.baseUrl}/api/auth/me`, { headers: { Cookie: cookiePair } })).json();
+    assert.equal(directMe.localBootstrapAvailable, true);
+
+    // 4. Direct loopback POST /api/auth/bootstrap-owner atomically creates owner and consumes bootstrap token
+    const bootRes = await fetch(`${srv.baseUrl}/api/auth/bootstrap-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        username: 'localowner',
+        password: 'LocalOwnerPass#2026',
+        name: '本机群主',
+        remark: '首次向导创建',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const bootData = await bootRes.json();
+    assert.equal(bootData.isOwner, true);
+    assert.equal(bootData.account.username, 'localowner');
+    assert.match(bootData.token, /^acc\./);
+
+    // 5. Second attempt with same cookie MUST fail with 403 (single-use consumed)
+    const replayRes = await fetch(`${srv.baseUrl}/api/auth/bootstrap-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ username: 'secondowner', password: 'AnotherPass#2026' }),
+    });
+    assert.equal(replayRes.status, 403, 'Bootstrap token must be strictly single-use');
+
+    // 6. Newly created owner account can log in normally with username + password
+    const loginRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'localowner', password: 'LocalOwnerPass#2026' }),
+    });
+    assert.equal(loginRes.status, 200);
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

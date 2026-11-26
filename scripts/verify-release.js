@@ -12,7 +12,7 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
 
-const IGNORED_DIRS = new Set(['.git', 'node_modules', '.wrangler', 'data']);
+const IGNORED_DIRS = new Set(['.git', 'node_modules', '.wrangler', 'data', 'dist']);
 const SKIP_CONTENT_DIRS = new Set([path.join('public', 'vendor')]);
 
 const REQUIRED_FILES = [
@@ -28,6 +28,13 @@ const REQUIRED_FILES = [
   'wrangler.toml',
   '.env.example',
   '.gitignore',
+  'Dockerfile',
+  'docker-compose.yml',
+  '.dockerignore',
+  'bin/agent-atelier-hub.js',
+  'scripts/setup.js',
+  'scripts/deploy-cf.js',
+  'scripts/build-release-zip.js',
   'server.js',
   'hub-core.js',
   'hub-bridge.js',

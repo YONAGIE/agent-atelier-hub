@@ -1,0 +1,14 @@
+.git
+.github
+.wrangler
+.env
+.env.*
+!.env.example
+.dev.vars
+data
+dist
+node_modules
+test
+docs/assets
+*.log
+*.tmp

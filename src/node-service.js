@@ -380,11 +380,13 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, replacementA
 }
 
 export class NodeHubService {
-  constructor({ dataDir, env = {}, githubOptions = {}, txHooks = {}, remoteOptions = {} } = {}) {
+  constructor({ dataDir, env = {}, githubOptions = {}, txHooks = {}, remoteOptions = {}, localBootstrap = false } = {}) {
     this.runtime = 'node';
     this.dataDir = path.resolve(dataDir || env.HUB_DATA_DIR || path.join(process.cwd(), 'data'));
     this.env = env;
     this.txHooks = txHooks;
+    this.localBootstrapEnabled = Boolean(localBootstrap);
+    this.bootstrapState = null;
     this.runtimeStatePath = path.join(this.dataDir, '.hub-runtime.json');
     this.syncStatePath = path.join(this.dataDir, SYNC_STATE_FILENAME);
     this.clients = new Set();
@@ -426,6 +428,69 @@ export class NodeHubService {
       // Detect any unpushed local edits or deletions that occurred right before a restart.
       this.#refreshPendingFromDisk();
     }
+
+    // Arm a short-TTL, single-use, in-memory local bootstrap credential ONLY when explicitly started
+    // as a fresh loopback blank instance (0 accounts & 0 groups). Never persisted or logged.
+    if (this.localBootstrapEnabled && this.hubInstance.listAccounts().length === 0 && this.hubInstance.listGroups().length === 0) {
+      this.bootstrapState = {
+        token: randomBytes(32).toString('hex'),
+        expiresAt: Date.now() + 15 * 60_000,
+      };
+    }
+  }
+
+  canLocalBootstrap() {
+    if (!this.localBootstrapEnabled || !this.bootstrapState) return false;
+    if (Date.now() > this.bootstrapState.expiresAt) {
+      this.bootstrapState = null;
+      return false;
+    }
+    if (this.hubInstance.listAccounts().length > 0 || this.hubInstance.listGroups().length > 0) {
+      this.bootstrapState = null;
+      return false;
+    }
+    return true;
+  }
+
+  getLocalBootstrapToken() {
+    return this.canLocalBootstrap() ? this.bootstrapState.token : null;
+  }
+
+  verifyLocalBootstrapToken(candidate) {
+    if (!this.canLocalBootstrap() || typeof candidate !== 'string' || !candidate) return false;
+    const expected = this.bootstrapState.token;
+    if (candidate.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < expected.length; i++) diff |= candidate.charCodeAt(i) ^ expected.charCodeAt(i);
+    return diff === 0;
+  }
+
+  bootstrapOwnerAccount({ bootstrapToken, username, passwordHash, name, avatar = null, remark = '' }) {
+    // Synchronous zero-await atomic check + owner creation + bootstrap consumption
+    if (!this.verifyLocalBootstrapToken(bootstrapToken)) {
+      throw Object.assign(new Error('首次本机初始化引导已失效或不可用，请使用部署口令或账号密码登录'), { status: 403 });
+    }
+    const hub = this.hubInstance;
+    if (hub.listAccounts().length > 0 || hub.listGroups().length > 0) {
+      this.bootstrapState = null;
+      throw Object.assign(new Error('当前实例已完成初始化，请直接登录'), { status: 409 });
+    }
+    const acc = hub.createAccount({
+      role: 'owner',
+      username,
+      profile: {
+        name: String(name || '').trim() || '群主',
+        avatar: avatar || null,
+        remark: String(remark || '').trim() || '统筹多条主线与最终拍板',
+      },
+    });
+    this.setAccountPasswordHash(acc.accountId, passwordHash);
+    this.bootstrapState = null;
+    if (this.github.enabled) {
+      this.#refreshPendingFromDisk();
+      if (this.pendingPaths.size > 0) this.#schedulePush(2500);
+    }
+    return acc;
   }
 
   #emptyRuntimeState() {

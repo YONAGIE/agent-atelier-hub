@@ -4,9 +4,37 @@
   "description": "Cross-tool multi-session AI group chat command center with multi-track state machines, 0-token auto-wakeup, human+AI collaboration, and personal GitHub private repo sync.",
   "license": "MIT",
   "main": "server.js",
+  "bin": {
+    "agent-atelier-hub": "./bin/agent-atelier-hub.js"
+  },
+  "files": [
+    "bin/",
+    "server.js",
+    "hub-core.js",
+    "hub-bridge.js",
+    "wait-message.js",
+    "mcp-server.js",
+    "cli.js",
+    "src/",
+    "public/",
+    "scripts/setup.js",
+    "scripts/deploy-cf.js",
+    "skill/",
+    "wrangler.toml",
+    ".env.example",
+    "Dockerfile",
+    "docker-compose.yml",
+    "README.md",
+    "README_EN.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "SECURITY.md",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "setup": "node scripts/setup.js",
-    "start": "node server.js",
+    "start": "node bin/agent-atelier-hub.js",
+    "start:server": "node server.js",
     "mcp": "node mcp-server.js",
     "cli": "node cli.js",
     "bridge": "node hub-bridge.js",
@@ -14,7 +42,9 @@
     "test": "node --test test/e2e-hub.test.js test/accounts-rbac.test.js test/remote-hubs.test.js test/github-sync.test.js test/storage-sql.test.js",
     "test:legacy": "node test-e2e.js",
     "verify:release": "node scripts/verify-release.js",
-    "deploy:cf": "npx wrangler deploy"
+    "release:zip": "node scripts/build-release-zip.js",
+    "deploy:cf": "npx wrangler deploy",
+    "deploy:cf:init": "node scripts/deploy-cf.js"
   },
   "engines": {
     "node": ">=20.0.0"

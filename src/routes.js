@@ -784,6 +784,46 @@ async function handleRequest(request, env, service) {
     }, { 'Set-Cookie': ownerCookie(token, secure) });
   }
 
+  // Local-only first-run browser bootstrap wizard (Node runtime + direct loopback + blank 0-account 0-group instance + short-TTL HttpOnly cookie)
+  if (method === 'POST' && pathname === '/api/auth/bootstrap-owner') {
+    if (service.runtime !== 'node' || typeof service.bootstrapOwnerAccount !== 'function') {
+      throw new RouteError(403, '仅本机空白启动模式支持首次网页引导建号');
+    }
+    if (request.headers.get('X-Hub-Direct-Loopback') !== '1') {
+      throw new RouteError(403, '首次网页引导建号仅限本机回环直连访问，代理或远程请求已拒绝');
+    }
+    const address = clientAddress(request);
+    if (!await service.allowLogin(`bootstrap:${address}`)) {
+      throw new RouteError(429, '初始化尝试次数过多，请稍后重试');
+    }
+    const bootstrapToken = cookie(request, 'hub_local_bootstrap') || request.headers.get('X-Bootstrap-Token') || '';
+    if (!bootstrapToken || !service.verifyLocalBootstrapToken(bootstrapToken)) {
+      throw new RouteError(403, '本机首次引导凭证无效或已过期，请使用部署口令或账号密码登录');
+    }
+    const body = await readJson(request, 64 * 1024);
+    const username = normalizeUsername(body.username);
+    const password = validatePassword(body.password);
+    const passwordHash = await hashPassword(password);
+    const acc = service.bootstrapOwnerAccount({
+      bootstrapToken,
+      username,
+      passwordHash,
+      name: String(body.name || '').trim() || '群主',
+      avatar: body.avatar || null,
+      remark: String(body.remark || '').trim() || '统筹多条主线与最终拍板',
+    });
+    const token = 'acc.' + newToken();
+    await service.createAccountSession(hex(await digest(token)), acc.accountId, 'owner', Date.now() + OWNER_SESSION_SECONDS * 1000);
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    headers.append('Set-Cookie', ownerCookie(token, secure));
+    headers.append('Set-Cookie', 'hub_local_bootstrap=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+    return new Response(JSON.stringify({ ok: true, role: 'owner', isOwner: true, account: acc, token }), { status: 201, headers });
+  }
+
   // Public one-time password reset (for disaster recovery or forgotten password; prevents same-name takeover)
   if (method === 'POST' && pathname === '/api/auth/reset-password') {
     const address = clientAddress(request);
@@ -860,6 +900,14 @@ async function handleRequest(request, env, service) {
     });
     const hasOwnerAccount = Boolean(metaInfo.ownerAccount && service.hasAccountPassword(metaInfo.ownerAccount.accountId));
     const currentAccount = owner ? metaInfo.ownerAccount : memberAccount;
+    const bootstrapCookie = cookie(request, 'hub_local_bootstrap') || '';
+    const localBootstrapAvailable = Boolean(
+      !owner && !isHumanAuthed
+      && service.runtime === 'node'
+      && request.headers.get('X-Hub-Direct-Loopback') === '1'
+      && typeof service.verifyLocalBootstrapToken === 'function'
+      && service.verifyLocalBootstrapToken(bootstrapCookie),
+    );
     return json(200, {
       authenticated: owner || isHumanAuthed,
       isOwner: owner,
@@ -869,6 +917,7 @@ async function handleRequest(request, env, service) {
       account: currentAccount || null,
       legacyMemberUpgrade: Boolean(humanSession && !memberAccount),
       needsOwnerAccountSetup: Boolean(owner && !hasOwnerAccount),
+      localBootstrapAvailable,
       hasOwnerAccount,
       legacyPasscodeEnabled: Boolean(env.OWNER_PASSCODE),
       configured: Boolean(env.OWNER_PASSCODE) || hasOwnerAccount,

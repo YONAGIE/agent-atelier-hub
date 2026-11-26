@@ -111,6 +111,7 @@ export class GitHubSync {
   #origin;
   #fetch;
   #retryDelayMs;
+  #privateVerified = false;
 
   constructor(env = {}, options = {}) {
     this.repo = (env.GITHUB_SYNC_REPO ?? '').trim();
@@ -215,12 +216,37 @@ export class GitHubSync {
     }
   }
 
-  async #classifyMissingRef(refStatus) {
-    // 1. Verify repository existence and token permission first.
-    const repoInfo = await this.#json('', '验证仓库权限');
+  async #verifyPrivateRepo() {
+    if (this.#privateVerified) return;
+    const repoInfo = await this.#json('', '验证私有仓库');
+    if (repoInfo?.private === false) {
+      throw new GitHubError(
+        '校验私有仓库',
+        403,
+        '检测到目标仓库为公开仓库（Public），已为保护群聊隐私拒绝同步；请改用私有（Private）仓库',
+      );
+    }
     if (repoInfo?.permissions && repoInfo.permissions.push === false) {
       throw new GitHubError('验证仓库写入权限', 403, '令牌缺少 Contents 写入权限');
     }
+    this.#privateVerified = true;
+    return repoInfo;
+  }
+
+  async #classifyMissingRef(refStatus) {
+    // 1. Verify repository existence, private visibility, and token permission first.
+    const repoInfo = await this.#json('', '验证仓库权限');
+    if (repoInfo?.private === false) {
+      throw new GitHubError(
+        '校验私有仓库',
+        403,
+        '检测到目标仓库为公开仓库（Public），已为保护群聊隐私拒绝同步；请改用私有（Private）仓库',
+      );
+    }
+    if (repoInfo?.permissions && repoInfo.permissions.push === false) {
+      throw new GitHubError('验证仓库写入权限', 403, '令牌缺少 Contents 写入权限');
+    }
+    this.#privateVerified = true;
     const defaultBranch = repoInfo?.default_branch || 'main';
 
     // 2. HTTP 409 on /git/ref explicitly indicates a 0-commit empty repository.
@@ -280,6 +306,7 @@ export class GitHubSync {
   }
 
   async inspect() {
+    await this.#verifyPrivateRepo();
     const snap = await this.#snapshot();
     const files = snap.files.map(({ path, sha, size }) => ({ path, sha, size }));
     const hasGroups = files.some(file => /^data\/groups\/[^/]+\/meta\.json$/u.test(file.path));
@@ -326,6 +353,7 @@ export class GitHubSync {
       throw new Error(`单次 GitHub 同步最多可处理 ${maxBatchFiles} 个文件。`);
     }
     if (files.length === 0) return { changed: 0, uploaded: 0, deleted: 0 };
+    await this.#verifyPrivateRepo();
 
     const desired = new Map();
     let size = 0;

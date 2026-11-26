@@ -60,17 +60,30 @@ async function loadRuntimeModules() {
   return cachedModules;
 }
 
+function isDirectLoopback(req) {
+  const remote = String(req.socket?.remoteAddress || '');
+  const isLoop = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!isLoop) return false;
+  if (req.headers['x-forwarded-for'] || req.headers['forwarded'] || req.headers['cf-connecting-ip'] || req.headers['x-real-ip']) {
+    return false;
+  }
+  return true;
+}
+
 function buildWebRequest(req, origin) {
   const url = new URL(req.url || '/', origin);
   const headers = new Headers();
+  const directLoop = isDirectLoopback(req);
   for (const [key, val] of Object.entries(req.headers)) {
     if (val === undefined) continue;
+    if (key.toLowerCase() === 'x-hub-direct-loopback') continue;
     if (Array.isArray(val)) {
       for (const item of val) headers.append(key, item);
     } else {
       headers.set(key, val);
     }
   }
+  if (directLoop) headers.set('x-hub-direct-loopback', '1');
   if (!headers.has('x-real-ip') && req.socket?.remoteAddress) {
     headers.set('x-real-ip', req.socket.remoteAddress);
   }
@@ -128,7 +141,7 @@ async function sendWebResponse(webRes, nodeRes, req) {
   }
 }
 
-function servePublicFile(pathname, res) {
+function servePublicFile(pathname, res, extraHeaders = {}) {
   let decoded;
   try {
     decoded = decodeURIComponent(pathname);
@@ -156,6 +169,7 @@ function servePublicFile(pathname, res) {
     'Content-Type': contentType,
     'Cache-Control': rel.startsWith('vendor/') ? 'public, max-age=86400' : 'no-cache',
     'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
   });
   fs.createReadStream(resolved).pipe(res);
 }
@@ -171,6 +185,7 @@ async function createHubServer(options = {}) {
     dataDir,
     env,
     githubOptions: options.githubOptions || {},
+    localBootstrap: Boolean(options.localBootstrap),
   });
 
   const server = http.createServer(async (req, res) => {
@@ -218,7 +233,15 @@ async function createHubServer(options = {}) {
       res.end('Method Not Allowed');
       return;
     }
-    servePublicFile(urlObj.pathname, res);
+    const extraHeaders = {};
+    if ((urlObj.pathname === '/' || urlObj.pathname === '/index.html') && isDirectLoopback(req)) {
+      const bootTok = service.getLocalBootstrapToken?.();
+      if (bootTok) {
+        extraHeaders['Set-Cookie'] = `hub_local_bootstrap=${bootTok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=900`;
+        extraHeaders['Cache-Control'] = 'no-store';
+      }
+    }
+    servePublicFile(urlObj.pathname, res, extraHeaders);
   });
 
   server.on('close', () => {

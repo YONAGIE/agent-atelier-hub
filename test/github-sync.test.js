@@ -32,6 +32,7 @@ function createMockGitHub({
   defaultBranch = 'main',
   mode = 'zero-commit', // 'zero-commit' | 'readme-only' | 'has-data'
   writable = true,
+  isPrivate = true,
   initialFiles = {},
 } = {}) {
   const blobs = new Map(); // sha -> Buffer
@@ -100,7 +101,7 @@ function createMockGitHub({
     if (req.method === 'GET' && sub === '') {
       return send(200, {
         full_name: `${owner}/${repo}`,
-        private: true,
+        private: isPrivate,
         default_branch: defaultBranch,
         permissions: { pull: true, push: writable },
       });
@@ -996,7 +997,7 @@ test('GitHubSync: avoids Workers Illegal invocation, retries transient failures 
     if (request.url.endsWith('/git/ref/heads/main')) {
       return Promise.resolve(new Response(JSON.stringify({ message: 'Git Repository is empty.' }), { status: 409 }));
     }
-    return Promise.resolve(new Response(JSON.stringify({ default_branch: 'main', permissions: { push: true } }), { status: 200 }));
+    return Promise.resolve(new Response(JSON.stringify({ private: true, default_branch: 'main', permissions: { push: true } }), { status: 200 }));
   }
 
   const gh = new GitHubSync(
@@ -1006,7 +1007,21 @@ test('GitHubSync: avoids Workers Illegal invocation, retries transient failures 
   assert.equal(gh.maxRetries, 3);
   const inspected = await gh.inspect();
   assert.equal(inspected.emptyRepo, true);
-  assert.equal(calls, 5, 'First call takes 4 attempts (3 retries) + 1 repo permission check');
+  assert.equal(calls, 6, 'First call takes 4 attempts (3 retries) for private repo check + 1 ref 409 + 1 classify check');
+
+  // 1b. Public GitHub repository MUST be blocked with HTTP 403 before inspecting or pushing any group data
+  const publicMock = createMockGitHub({ repo: 'public-oops', isPrivate: false, mode: 'zero-commit' });
+  await new Promise((resolve) => publicMock.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => publicMock.server.close(resolve)));
+  const publicOrigin = `http://127.0.0.1:${publicMock.server.address().port}`;
+  const ghPublic = new GitHubSync({
+    GITHUB_SYNC_REPO: 'tester/public-oops',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: publicOrigin,
+  });
+  await assert.rejects(() => ghPublic.inspect(), /公开仓库|Public/);
+  await assert.rejects(() => ghPublic.pushFiles([{ path: 'data/accounts.json', bytes: '{}' }]), /公开仓库|Public/);
 
   // 2. Non-retryable 401 fails fast on 1st attempt without wasting retries
   let authCalls = 0;

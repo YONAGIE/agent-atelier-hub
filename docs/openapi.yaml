@@ -224,6 +224,25 @@ paths:
         "403": { description: Recovered account has no local password yet; requires reset link or deployment passcode }
         "429": { description: Too many login attempts }
         "503": { description: OWNER_PASSCODE not configured }
+  /api/auth/bootstrap-owner:
+    post:
+      summary: First-run loopback-only atomic owner account setup wizard (Local Node blank instance only, requires HttpOnly bootstrap cookie)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 3, maxLength: 32 }
+                password: { type: string, minLength: 6 }
+                name: { type: string }
+                remark: { type: string }
+                avatar: { type: [object, string, "null"] }
+      responses:
+        "201": { description: Owner account created, bootstrap token consumed, and acc. session issued }
+        "403": { description: Non-loopback, proxied, already initialized, or expired bootstrap token }
   /api/auth/setup-owner:
     post:
       summary: Upgrade Owner deployment passcode session to persistent username + password + profile

@@ -9,6 +9,7 @@ hub-config.json
 node_modules/
 .wrangler/
 .dev.vars
+dist/
 *.log
 *.tmp
 

@@ -1875,6 +1875,57 @@ window.submitJoinCard = async (code, mode) => {
   }
 };
 
+function renderLocalBootstrapCard() {
+  const presets = (state.avatarPresets && state.avatarPresets.length) ? state.avatarPresets : [];
+  if (!presets.some((p) => p.id === joinCardAvatar) && presets[0]) joinCardAvatar = presets[0].id;
+  $('loginCardDefault').classList.add('hidden');
+  const box = $('loginCardSpecial');
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div class="brand-badge">${ICONS.logo}</div>
+    <h1 style="margin-bottom:4px">首次启动 · 创建群主账号</h1>
+    <p style="margin-bottom:14px">检测到这是全新的本机空白工作台，直接设置你的群主账号密码与资料即可进入（仅限本机首次初始化，无需翻找 .env）。</p>
+    <div style="text-align:left">
+      <div class="field"><label for="bootUser">群主账号</label><input id="bootUser" class="input" autocomplete="username" placeholder="3~32 位小写字母/数字，例如 admin" /></div>
+      <div class="field"><label for="bootPass">登录密码</label><input id="bootPass" class="input" type="password" autocomplete="new-password" placeholder="至少 6 位密码" /></div>
+      <div class="field"><label for="bootName">显示昵称</label><input id="bootName" class="input" value="群主" placeholder="新建群组会自动沿用你的昵称和头像" /></div>
+      <div class="field"><label for="bootRemark">个人备注（可选）</label><input id="bootRemark" class="input" value="统筹多条主线与最终拍板" /></div>
+      ${presets.length ? `<div class="field">
+        <label>选择头像</label>
+        <div class="avatar-grid" id="joinAvGrid" style="max-height:140px;overflow-y:auto">
+          ${presets.map((p) => `
+            <div class="av-opt ${joinCardAvatar === p.id ? 'active' : ''}" onclick="pickJoinAvatar('${esc(p.id)}', this)">
+              <div class="av">${renderPresetPortrait(p.id)}</div>
+              <span>${esc(p.label)}</span>
+            </div>`).join('')}
+        </div>
+      </div>` : ''}
+      <button type="button" class="btn" style="width:100%;padding:11px" onclick="submitLocalBootstrap()">创建群主账号并进入工作台</button>
+    </div>
+    <div id="bootCardErr" role="alert" style="color:var(--rose);margin-top:10px;font-size:13px;font-weight:500"></div>
+    <div style="margin-top:12px"><button type="button" class="btn sm secondary" onclick="exitSpecialLoginCard()">改用已有账号或部署口令登录</button></div>`;
+}
+
+window.submitLocalBootstrap = async () => {
+  const errEl = $('bootCardErr');
+  if (errEl) errEl.textContent = '';
+  try {
+    await api('/api/auth/bootstrap-owner', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: ($('bootUser')?.value || '').trim(),
+        password: $('bootPass')?.value || '',
+        name: ($('bootName')?.value || '').trim() || '群主',
+        remark: ($('bootRemark')?.value || '').trim(),
+        avatar: { type: 'preset', value: joinCardAvatar },
+      }),
+    });
+    await finishLoginBoot(null, '群主账号已创建，欢迎使用 Agent Atelier Hub');
+  } catch (e) {
+    if (errEl) errEl.textContent = e.message || '初始化失败';
+  }
+};
+
 function renderResetPasswordCard(code) {
   $('loginCardDefault').classList.add('hidden');
   const box = $('loginCardSpecial');
@@ -1986,6 +2037,10 @@ async function init() {
   if (!me.authenticated) {
     $('viewLogin').classList.remove('hidden');
     $('studioShell').classList.add('hidden');
+    if (me.localBootstrapAvailable) {
+      renderLocalBootstrapCard();
+      return;
+    }
     if (!state.hasOwnerAccount && $('legacyLoginDetails')) {
       $('legacyLoginDetails').open = true;
     }
