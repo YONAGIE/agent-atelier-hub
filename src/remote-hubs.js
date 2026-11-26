@@ -218,13 +218,29 @@ async function resolveAndPinTarget(targetUrl, lookupFn) {
   };
 }
 
-function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null } = {}) {
+function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null, timeoutMs = REMOTE_TIMEOUT_MS } = {}) {
   const { parsed, address, family } = target;
   const isHttps = parsed.protocol === 'https:';
   const transport = isHttps ? https : http;
   const port = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80);
+  const effectiveTimeout = Math.max(50, Number(timeoutMs) || REMOTE_TIMEOUT_MS);
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let resEnded = false;
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      resolve(val);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      reject(err);
+    };
+
     const req = transport.request(
       {
         protocol: parsed.protocol,
@@ -246,7 +262,7 @@ function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null }
             callback(null, address, family);
           }
         },
-        timeout: REMOTE_TIMEOUT_MS,
+        timeout: effectiveTimeout,
       },
       (res) => {
         const chunks = [];
@@ -254,19 +270,37 @@ function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null }
         res.on('data', (chunk) => {
           total += chunk.length;
           if (total > MAX_REMOTE_RESPONSE_BYTES) {
-            res.destroy();
-            reject(Object.assign(new Error('远程 Hub 响应体积超过限制'), { status: 502 }));
+            const err = Object.assign(new Error('远程 Hub 响应体积超过限制'), { status: 502 });
+            res.destroy(err);
+            req.destroy();
+            finishReject(err);
             return;
           }
           chunks.push(chunk);
         });
+        res.on('error', (err) => {
+          finishReject(Object.assign(new Error(`远程 Hub 响应读取错误：${err.message}`), { status: 502 }));
+        });
+        res.on('aborted', () => {
+          finishReject(Object.assign(new Error('远程 Hub 响应中途断开'), { status: 502 }));
+        });
+        res.on('close', () => {
+          if (!resEnded && !res.complete) {
+            finishReject(Object.assign(new Error('远程 Hub 响应提前关闭'), { status: 502 }));
+          }
+        });
         res.on('end', () => {
+          resEnded = true;
+          if (res.aborted || !res.complete) {
+            finishReject(Object.assign(new Error('远程 Hub 响应不完整'), { status: 502 }));
+            return;
+          }
           const outHeaders = new Headers();
           for (const [k, v] of Object.entries(res.headers || {})) {
             if (Array.isArray(v)) outHeaders.set(k, v.join(', '));
             else if (v !== undefined) outHeaders.set(k, String(v));
           }
-          resolve({
+          finishResolve({
             status: res.statusCode || 502,
             headers: outHeaders,
             body: Buffer.concat(chunks),
@@ -274,10 +308,20 @@ function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null }
         });
       },
     );
+
+    const deadlineTimer = setTimeout(() => {
+      const err = Object.assign(new Error('远程 Hub 请求超时'), { status: 504 });
+      req.destroy(err);
+      finishReject(err);
+    }, effectiveTimeout);
+    deadlineTimer.unref?.();
+
     req.on('timeout', () => {
-      req.destroy(Object.assign(new Error('远程 Hub 请求超时'), { status: 504 }));
+      const err = Object.assign(new Error('远程 Hub 请求超时'), { status: 504 });
+      req.destroy(err);
+      finishReject(err);
     });
-    req.on('error', (err) => reject(err));
+    req.on('error', (err) => finishReject(err));
     if (body && body.byteLength > 0) {
       req.write(Buffer.isBuffer(body) ? body : Buffer.from(body));
     }
@@ -286,9 +330,10 @@ function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null }
 }
 
 export class RemoteHubManager {
-  constructor(dataDir, { lookup = null } = {}) {
+  constructor(dataDir, { lookup = null, timeoutMs = REMOTE_TIMEOUT_MS } = {}) {
     this.filePath = path.join(path.resolve(dataDir), REMOTES_FILENAME);
     this.lookupFn = typeof lookup === 'function' ? lookup : ((host, opts) => dns.lookup(host, opts));
+    this.timeoutMs = Math.max(50, Number(timeoutMs) || REMOTE_TIMEOUT_MS);
     this.remotes = this.#load();
   }
 
@@ -342,6 +387,7 @@ export class RemoteHubManager {
           'Content-Length': String(payload.byteLength),
         },
         body: payload,
+        timeoutMs: this.timeoutMs,
       });
     } catch (err) {
       if (err.status) throw err;
@@ -433,7 +479,7 @@ export class RemoteHubManager {
 
     let upstream;
     try {
-      upstream = await sendPinnedRequest(target, { method: cleanMethod, headers, body: reqBody });
+      upstream = await sendPinnedRequest(target, { method: cleanMethod, headers, body: reqBody, timeoutMs: this.timeoutMs });
     } catch (err) {
       if (err.status) throw err;
       throw Object.assign(new Error(`远程 Hub 请求失败：${err.message}`), { status: 502 });

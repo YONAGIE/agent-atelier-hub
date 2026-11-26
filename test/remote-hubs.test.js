@@ -239,6 +239,54 @@ test('Hybrid local workspace: connect remote Hub, aggregate groups, enforce SSRF
       await new Promise((r) => htmlAttackSrv.close(r));
     }
 
+    // 5d. Abrupt partial-response disconnect (502) and overall request deadline timeout (504) MUST settle cleanly without hanging
+    const flakySrv = http.createServer((req, res) => {
+      if (req.url === '/api/auth/login' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, token: 'acc.' + 'b'.repeat(64), account: { profile: { name: '断流远端' } } }));
+        return;
+      }
+      if (req.url === '/api/groups') {
+        // Send partial body then abruptly destroy socket without ending response
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '500' });
+        res.write('{"groups":[');
+        setTimeout(() => req.socket.destroy(), 20);
+        return;
+      }
+      if (req.url === '/api/auth/me') {
+        // Stall past deadline without ending
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.write('{"stalled":');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((r) => flakySrv.listen(0, '127.0.0.1', r));
+    const origTimeout = localSrv.service.remotes.timeoutMs;
+    localSrv.service.remotes.timeoutMs = 250;
+    try {
+      const flakyOrigin = `http://127.0.0.1:${flakySrv.address().port}`;
+      const flakyConn = await localOwnerApi('/api/remotes/connect', {
+        method: 'POST',
+        body: JSON.stringify({ origin: flakyOrigin, username: 'flaky', password: 'Password123' }),
+      });
+      assert.equal(flakyConn.status, 201);
+      const flakyId = flakyConn.data.remote.id;
+
+      const abortedRes = await localOwnerApi(`/api/remotes/${encodeURIComponent(flakyId)}/api/groups`);
+      assert.equal(abortedRes.status, 502, 'Abrupt partial-response disconnect must settle with 502');
+
+      const timedOutRes = await localOwnerApi(`/api/remotes/${encodeURIComponent(flakyId)}/api/auth/me`);
+      assert.equal(timedOutRes.status, 504, 'Stalled remote response must settle with 504 at deadline');
+
+      await localOwnerApi(`/api/remotes/${encodeURIComponent(flakyId)}`, { method: 'DELETE' });
+    } finally {
+      localSrv.service.remotes.timeoutMs = origTimeout;
+      flakySrv.closeAllConnections?.();
+      await new Promise((r) => flakySrv.close(r));
+    }
+
     // 6. Immediate revocation when removed from online group: local proxy loses access immediately
     assert.equal((await remoteOwnerApi(`/api/groups/${encodeURIComponent(remoteGroup)}/members/${xmMemberId}`, { method: 'DELETE' })).status, 200);
     const afterKick = await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/groups/${encodeURIComponent(remoteGroup)}`);

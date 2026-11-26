@@ -371,12 +371,25 @@ test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), 
     })).status, 401, 'Old HM- passcode must be revoked after upgrade');
     assert.equal((await legacyApi(`/api/groups/${encodeURIComponent(gA)}`)).status, 401, 'Old legacy session must be revoked after upgrade');
 
-    // 5b. Invite card expiry / mid-redeem failure MUST share single timestamp or roll back cleanly with zero orphans
+    // Even if a legacy human. session were somehow created/retained for an already-bound member, auth middleware MUST reject it (401) and purge it!
+    const crypto = require('node:crypto');
+    const staleHumanToken = 'human.' + 'f'.repeat(64);
+    const staleHash = crypto.createHash('sha256').update(staleHumanToken).digest('hex');
+    srv.service.createHumanSession(staleHash, gA, oldMemberId, Date.now() + 60_000);
+    const staleClient = createJsonClient(baseUrl, { Authorization: `Bearer ${staleHumanToken}` });
+    assert.equal((await staleClient(`/api/groups/${encodeURIComponent(gA)}`)).status, 401, 'Legacy session for already-upgraded account must be rejected');
+    assert.equal(srv.service.lookupHumanSession(staleHash), null, 'Rejected stale legacy session must be purged');
+
+    // 5b. Invite card expiry / mid-redeem failure MUST share single timestamp or roll back cleanly with zero orphans (including meta.json & sessions/)
     const edgeCard = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}/human-invite-cards`, {
       method: 'POST', body: JSON.stringify({ isGroupAdmin: false, maxUses: 1 }),
     })).data.card.code;
     const membersBeforeFail = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}`)).data.members.length;
     const accountsBeforeFail = srv.service.hub().listAccounts().length;
+    const groupDirA = path.join(tmpDir, 'groups', gA);
+    const metaBeforeFail = fs.readFileSync(path.join(groupDirA, 'meta.json'), 'utf8');
+    const sessionsDirA = path.join(groupDirA, 'sessions');
+    const sessionsBeforeFail = fs.existsSync(sessionsDirA) ? fs.readdirSync(sessionsDirA).sort() : [];
     const origConsume = srv.service.consumeHumanInviteCard.bind(srv.service);
     srv.service.consumeHumanInviteCard = () => {
       throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
@@ -399,6 +412,9 @@ test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), 
     assert.equal(srv.service.hub().findAccountByUsername('ghostorphan'), null, 'Failed redeem must not leave orphan account');
     assert.equal(srv.service.hub().listAccounts().length, accountsBeforeFail, 'Account count must roll back cleanly');
     assert.equal((await ownerApi(`/api/groups/${encodeURIComponent(gA)}`)).data.members.length, membersBeforeFail, 'Member count must roll back cleanly');
+    assert.equal(fs.readFileSync(path.join(groupDirA, 'meta.json'), 'utf8'), metaBeforeFail, 'Failed redeem rollback must restore group meta.json');
+    const sessionsAfterFail = fs.existsSync(sessionsDirA) ? fs.readdirSync(sessionsDirA).sort() : [];
+    assert.deepEqual(sessionsAfterFail, sessionsBeforeFail, 'Failed redeem rollback must remove newly created session file');
     assert.equal(Object.keys(srv.service.state.accountCredentials).some((id) => !srv.service.hub().getAccount(id)), false, 'Credentials must not contain orphan entries');
 
     // 6. Verify public accounts.json contains ZERO password hashes or tokens

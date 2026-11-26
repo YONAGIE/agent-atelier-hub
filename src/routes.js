@@ -647,23 +647,23 @@ async function handleRequest(request, env, service) {
     }
     const cleanCode = String(body.passcode || '').trim().toUpperCase();
     if (cleanCode) {
-      const hp = await service.lookupHumanPasscode(hex(await digest(cleanCode)));
-      if (hp) {
-        const exists = await service.run((hub) => {
-          const g = hub.getGroup(hp.groupId);
-          return Boolean(g && g.members.some((m) => m.memberId === hp.memberId));
-        });
-        if (exists) {
-          const token = 'human.' + newToken();
-          await service.createHumanSession(hex(await digest(token)), hp.groupId, hp.memberId, Date.now() + OWNER_SESSION_SECONDS * 1000);
-          return json(200, {
-            ok: true,
-            role: 'member',
-            groupId: hp.groupId,
-            memberId: hp.memberId,
-            token,
-          }, { 'Set-Cookie': ownerCookie(token, secure) });
-        }
+      const passcodeHash = hex(await digest(cleanCode));
+      const token = 'human.' + newToken();
+      const tokenHash = hex(await digest(token));
+      // Atomic check-passcode + check-member-not-upgraded + issue-session prevents race with upgrade-legacy-member
+      const issued = await service.issueLegacyHumanSessionIfValid(
+        passcodeHash,
+        tokenHash,
+        Date.now() + OWNER_SESSION_SECONDS * 1000,
+      );
+      if (issued) {
+        return json(200, {
+          ok: true,
+          role: 'member',
+          groupId: issued.groupId,
+          memberId: issued.memberId,
+          token,
+        }, { 'Set-Cookie': ownerCookie(token, secure) });
       }
     }
     throw new RouteError(401, '账号、密码或口令错误');
@@ -833,7 +833,19 @@ async function handleRequest(request, env, service) {
   }
   const owner = legacyOwner || Boolean(accountObj && accountObj.role === 'owner');
   const memberAccount = (!owner && accountObj) ? accountObj : null;
-  const humanSession = (!owner && !memberAccount) ? await findHumanSession(request, service) : null;
+  let humanSession = (!owner && !memberAccount) ? await findHumanSession(request, service) : null;
+  if (humanSession) {
+    // Reject any legacy human session whose member has already been bound to a formal account (or removed)
+    const legacyStillValid = await service.run((hub) => {
+      const g = hub.getGroup(humanSession.groupId);
+      const mem = g?.members?.find((m) => m.memberId === humanSession.memberId);
+      return Boolean(mem && !mem.accountId);
+    });
+    if (!legacyStillValid) {
+      await service.deleteHumanSession(humanSession.tokenHash);
+      humanSession = null;
+    }
+  }
   const isHumanAuthed = Boolean(memberAccount || humanSession);
 
   if (method === 'GET' && pathname === '/api/auth/me') {

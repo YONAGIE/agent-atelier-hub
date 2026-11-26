@@ -946,13 +946,16 @@ export class NodeHubService {
       throw Object.assign(new Error('账号不存在'), { status: 401 });
     }
 
-    // Snapshot pre-redeem files and runtime entries so any mid-operation failure rolls back cleanly without orphans.
+    // Snapshot pre-redeem files, sessions directory, and runtime entries so any mid-operation failure rolls back cleanly without orphans.
     const accountsPath = path.join(this.dataDir, 'accounts.json');
     const groupDir = path.join(this.dataDir, 'groups', card.groupId);
-    const groupFiles = ['members.json', 'messages.json', 'state.json'].map((f) => path.join(groupDir, f));
+    const sessionsDir = path.join(groupDir, 'sessions');
+    const groupFiles = ['meta.json', 'members.json', 'messages.json', 'state.json'].map((f) => path.join(groupDir, f));
     const snapFile = (p) => (fs.existsSync(p) ? fs.readFileSync(p) : null);
     const prevAccountsBytes = snapFile(accountsPath);
     const prevGroupSnapshots = groupFiles.map((p) => [p, snapFile(p)]);
+    const hadSessionsDir = fs.existsSync(sessionsDir);
+    const prevSessionFiles = new Set(hadSessionsDir ? fs.readdirSync(sessionsDir) : []);
     const prevCardSnapshot = { ...card };
     let createdAccountId = null;
 
@@ -1002,13 +1005,23 @@ export class NodeHubService {
         result = { groupId: card.groupId, account: acc, member };
       }
     } catch (err) {
-      // Roll back accounts.json, group files, credentials, and card state completely
+      // Roll back accounts.json, group meta/members/messages/state, newly created session files, credentials, and card state completely
       try {
         if (prevAccountsBytes === null) fs.rmSync(accountsPath, { force: true });
         else fs.writeFileSync(accountsPath, prevAccountsBytes);
         for (const [p, bytes] of prevGroupSnapshots) {
           if (bytes === null) fs.rmSync(p, { force: true });
           else fs.writeFileSync(p, bytes);
+        }
+        if (fs.existsSync(sessionsDir)) {
+          for (const fname of fs.readdirSync(sessionsDir)) {
+            if (!prevSessionFiles.has(fname)) {
+              fs.rmSync(path.join(sessionsDir, fname), { force: true });
+            }
+          }
+          if (!hadSessionsDir) {
+            fs.rmSync(sessionsDir, { recursive: true, force: true });
+          }
         }
         if (createdAccountId) delete this.state.accountCredentials[createdAccountId];
         if (prevCardSnapshot.expiresAt > Date.now()) {
@@ -1199,6 +1212,26 @@ export class NodeHubService {
     return this.state.humanPasscodes[passcodeHash] || null;
   }
 
+  issueLegacyHumanSessionIfValid(passcodeHash, tokenHash, expiresAt) {
+    // Synchronous zero-await check + issuance guarantees mutual exclusion with upgrade-legacy-member revocation.
+    const hp = this.state.humanPasscodes[passcodeHash];
+    if (!hp) return null;
+    const g = this.hub().getGroup(hp.groupId);
+    const mem = g?.members?.find((m) => m.memberId === hp.memberId);
+    if (!mem || mem.accountId) {
+      delete this.state.humanPasscodes[passcodeHash];
+      this.#saveRuntimeState();
+      return null;
+    }
+    const now = Date.now();
+    for (const [k, v] of Object.entries(this.state.humanSessions)) {
+      if (v.expiresAt <= now) delete this.state.humanSessions[k];
+    }
+    this.state.humanSessions[tokenHash] = { groupId: hp.groupId, memberId: hp.memberId, expiresAt };
+    this.#saveRuntimeState();
+    return { groupId: hp.groupId, memberId: hp.memberId };
+  }
+
   createHumanSession(tokenHash, groupId, memberId, expiresAt) {
     const now = Date.now();
     for (const [k, v] of Object.entries(this.state.humanSessions)) {
@@ -1353,7 +1386,16 @@ export class NodeHubService {
   isClientSessionActive(client) {
     if (!client) return false;
     if (client.sessionType === 'human' && client.sessionTokenHash) {
-      return Boolean(this.lookupHumanSession(client.sessionTokenHash));
+      const sess = this.lookupHumanSession(client.sessionTokenHash);
+      if (!sess) return false;
+      try {
+        const g = this.hub().getGroup(sess.groupId);
+        const mem = g?.members?.find((m) => m.memberId === sess.memberId);
+        if (!mem || mem.accountId) return false;
+      } catch {
+        return false;
+      }
+      return true;
     }
     if (client.sessionType === 'account' && client.sessionTokenHash) {
       return Boolean(this.lookupAccountSession(client.sessionTokenHash));

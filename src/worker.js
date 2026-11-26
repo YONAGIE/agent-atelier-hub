@@ -594,6 +594,27 @@ export class HubRoomDO extends DurableObject {
     return row ? { groupId: row.group_id, memberId: row.member_id, displayName: row.display_name } : null;
   }
 
+  issueLegacyHumanSessionIfValid(passcodeHash, tokenHash, expiresAt) {
+    let issued = null;
+    this.ctx.storage.transactionSync(() => {
+      const hp = this.lookupHumanPasscode(passcodeHash);
+      if (!hp) return;
+      const g = this.hub().getGroup(hp.groupId);
+      const mem = g?.members?.find((m) => m.memberId === hp.memberId);
+      if (!mem || mem.accountId) {
+        this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ? AND member_id = ?', hp.groupId, hp.memberId);
+        return;
+      }
+      this.sql.exec('DELETE FROM human_sessions WHERE expires_at <= ?', Date.now());
+      this.sql.exec(
+        'INSERT INTO human_sessions(token, group_id, member_id, expires_at) VALUES (?, ?, ?, ?)',
+        tokenHash, hp.groupId, hp.memberId, expiresAt,
+      );
+      issued = { groupId: hp.groupId, memberId: hp.memberId };
+    });
+    return issued;
+  }
+
   createHumanSession(tokenHash, groupId, memberId, expiresAt) {
     this.sql.exec('DELETE FROM human_sessions WHERE expires_at <= ?', Date.now());
     this.sql.exec(
@@ -758,7 +779,16 @@ export class HubRoomDO extends DurableObject {
   isClientSessionActive(client) {
     if (!client) return false;
     if (client.sessionType === 'human' && client.sessionTokenHash) {
-      return Boolean(this.lookupHumanSession(client.sessionTokenHash));
+      const sess = this.lookupHumanSession(client.sessionTokenHash);
+      if (!sess) return false;
+      try {
+        const g = this.hub().getGroup(sess.groupId);
+        const mem = g?.members?.find((m) => m.memberId === sess.memberId);
+        if (!mem || mem.accountId) return false;
+      } catch {
+        return false;
+      }
+      return true;
     }
     if (client.sessionType === 'account' && client.sessionTokenHash) {
       return Boolean(this.lookupAccountSession(client.sessionTokenHash));
