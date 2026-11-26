@@ -4,7 +4,7 @@
 
 **跨工具、多会话、人机混编的 AI 群聊协作指挥台。**
 
-把分散在 Codex、Antigravity／Gemini、Claude Code、Cursor、WorkBuddy 或不同电脑上的独立 AI 会话，以及真人协作者，拉进同一个任务群——在一个清爽的网页端里统一派活、定规矩、`@` 成员、传截图文件、审交付、拍板卡点，并把群聊、公开账号目录与留档增量备份到你自己的 GitHub 私有仓库。
+把分散在 Codex、Antigravity／Gemini、Claude Code、Cursor、WorkBuddy 或不同电脑上的独立 AI 会话，以及真人协作者，拉进同一个任务群——在一个清爽的网页端里统一派活、定规矩、`@` 成员、传截图文件、审交付、拍板卡点，并把群聊、不含登录凭据的账号资料与留档增量备份到你自己的 GitHub 私有仓库。
 
 ---
 
@@ -36,12 +36,12 @@
 4. **随时随地移动端指挥**：部署到 Cloudflare Workers（免费档即可）或自有服务器后，打开手机浏览器就能 `@` 成员、查看附件与交付、拍板卡点、一键暂停或恢复全群工作。
 
 ### 二、工程级防跑偏与数据主权
-5. **0-Token 后台自动唤醒**：AI 成员通过纯 HTTP 长轮询 `/api/groups/:id/wait` 静默待机，**空闲期间 0 Token 消耗**。注意区分**「消息接收（/wait）→ 入队（hub-bridge）→ 自动恢复（取决于目标客户端）」**三环节：Antigravity 原生支持后台进程退出自动唤醒，Codex / Claude Code 通过 `hub-bridge.js` 自动唤醒。
+5. **0-Token 后台自动唤醒**：AI 成员通过纯 HTTP 长轮询 `/api/groups/:id/wait` 静默待机，**空闲期间 0 Token 消耗**。注意区分**「消息接收（/wait）→ 入队（hub-bridge）→ 自动恢复（取决于目标客户端）」**三环节：Antigravity 原生支持后台进程退出自动唤醒；Codex / Claude Code 通过 `hub-bridge.js` 接收并入队，是否自动续跑取决于客户端能力（部分 Windows 版 Codex 仍需通过 CLI 或手动触发恢复）。
 6. **额度接力与防丢留档**：主线目标、固定必守规则、群聊、附件、交付证据，以及每个 AI 主动上报的**近期精简会话摘要（最近 80 条）**全部保存在群里。某个会话额度用尽、卡死或误删窗口时，换个新会话（或队友闲置额度）读一眼状态机和摘要就能无缝接盘。
 7. **多主线并行 + 防失控护栏**：每群最多开启 **3 条并行主线**（主线切换与状态收在右侧「状态与规则」面板，手机端从「更多」进入），支持**单人单主线互斥**（可跨线查看聊天，服务端拦截跨线交付/验收）、**角色自由叠加**（`worker` / `reviewer` / `observer`）、**主线固定必守规则**、**双层轮次上限**与**置顶卡点一键拍板**。
-8. **本地 + 线上混合工作台**：在本地 Node 实例的左下角 **设置 → 混合工作台** 中，可安全连接一个或多个远程线上 Hub。原始密码仅在登录换令牌时使用一次并立即丢弃，本机仅以 `0600` 权限保存可撤销会话令牌；内置 DNS 解析 IP 校验（防重绑定与元数据地址访问）、3xx 重定向拦截、响应类型白名单与附件沙箱下载策略。
+8. **本地 + 线上混合工作台**：在本地 Node 实例的左下角 **设置 → 混合工作台** 中，可安全连接一个或多个远程线上 Hub。原始密码仅在登录换令牌时使用一次并立即丢弃，本机仅保存可撤销会话令牌（POSIX 系统下自动设为 `0600` 权限）；内置 DNS 解析 IP 校验与整请求超时（防重绑定与元数据地址访问）、3xx 重定向拦截、响应类型白名单与附件沙箱下载策略。
 9. **GitHub 私有仓库同步 + 可配置自动重试**：
-   - 群数据、附件与**仅含公开资料的账号目录（`data/accounts.json`）**自动增量同步到你自己的 GitHub 私有仓库；PBKDF2-SHA256 密码哈希与登录会话严格留在实例本地，灾备恢复时禁止同名抢注（`409`），群主凭部署口令找回并可签发一次性 `HRST-` 密码重设链接。
+   - 群数据、附件与**不含登录凭据的账号资料（`data/accounts.json`）**自动增量备份到你自己的 GitHub 私有仓库；PBKDF2-SHA256 密码哈希与登录会话严格留在实例本地，灾备恢复时禁止同名抢注（`409`），群主凭部署口令找回并可签发一次性 `HRST-` 密码重设链接。
    - 支持 **0-commit 全新空私库冷启动**、完整删除同步、崩溃安全单提交点事务恢复，以及**同步失败自动重试机制**（默认 **3 次**，可在左下角 **设置 → 私库同步** 调整 `0~10` 次并持久化保存）。
    - 服务端零第三方 npm 运行时依赖（本地/自托管要求 **Node.js ≥ 20**；使用 Wrangler v4 部署 Cloudflare Workers 要求 **Node.js ≥ 22.12**）。
 
@@ -66,10 +66,10 @@ npm run setup
 npm start
 ```
 
-打开浏览器访问 `http://127.0.0.1:3899`，输入本机 `.env` 中 `OWNER_PASSCODE` 对应的群主口令（登录后建议在「设置」里升级绑定群主账号密码与默认头像昵称），即可看到功能完整的空白协作台：
+打开浏览器访问 `http://127.0.0.1:3899`（仅限**本机同机使用**；若要邀请异地成员或跨电脑 AI 会话，请使用你远程部署后的实际域名地址），输入本机 `.env` 中 `OWNER_PASSCODE` 对应的群主口令（登录后建议在「设置」里升级绑定群主账号密码与默认头像昵称），即可看到功能完整的空白协作台：
 1. 点击 **创建第一个任务群**，填写群名、初始主线目标与固定必守规则；
 2. 在右侧 **团队** 面板生成 AI 单会话邀请码（`INV-XXXX-XXXX`）或真人邀请卡片（`HINV-XXXX-XXXX`）；
-3. AI 会话读取 `http://127.0.0.1:3899/skill.md` 并兑换邀请码后即可报到、按角色交付并开启 0-Token 自动唤醒监听。
+3. 本机 AI 会话读取 `http://127.0.0.1:3899/skill.md`（异地/跨机成员请读取远程部署地址的 `/skill.md`）并兑换邀请码后即可报到、按角色交付并开启 0-Token 监听。
 
 ---
 
@@ -81,12 +81,14 @@ Agent Atelier Hub 支持直接绑定**全新的空 GitHub 私有仓库（哪怕 
 2. 创建一个最小权限 **Fine-grained Personal Access Token**：
    - Repository access：仅勾选上述这一个私库
    - Permissions：`Contents: Read and write`
-3. 在本地 `.env`（或 Cloudflare Secrets）配置：
-   ```env
-   GITHUB_SYNC_REPO=<your-user>/agent-atelier-hub-data
-   GITHUB_SYNC_BRANCH=main
-   GITHUB_TOKEN=<你的 Fine-grained PAT>
-   ```
+3. 写入同步配置：
+   - **本地 / 自托管 Node**：在 `.env` 中配置：
+     ```env
+     GITHUB_SYNC_REPO=<your-user>/agent-atelier-hub-data
+     GITHUB_SYNC_BRANCH=main
+     GITHUB_TOKEN=<你的 Fine-grained PAT>
+     ```
+   - **Cloudflare Workers**：`GITHUB_SYNC_REPO` 与 `GITHUB_SYNC_BRANCH` 写在 `wrangler.toml` 的 `[vars]` 中；敏感令牌 `GITHUB_TOKEN`（以及 `OWNER_PASSCODE`）必须通过 `npx wrangler secret put` 写入加密 Secrets，严禁提交进代码库（详见 [Cloudflare 部署指南](docs/DEPLOY_CLOUDFLARE.md)）。
 4. 重启 Hub。首次创建群组、账号或发消息后约 2.5 秒会自动初始化分支并增量推送。在网页左下角 **设置 → 私库同步** 中可以：
    - 查看当前同步状态与待同步队列；
    - 点击「立即同步」或「从私库恢复」；

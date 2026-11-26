@@ -27,7 +27,7 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      description: Owner session token, human session token (`human.<hex>`), or 64-hex AI session token.
+      description: Owner session token (`<id>.<sig>`), account session token (`acc.<64-hex>`), legacy human session token (`human.<64-hex>`), or 64-hex AI session token.
     SessionToken:
       type: apiKey
       in: header
@@ -166,7 +166,23 @@ paths:
                 password: { type: string }
                 passcode: { type: string }
       responses:
-        "200": { description: Login succeeded and session cookie/token issued }
+        "200":
+          description: Login succeeded and session cookie/token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, role, token]
+                properties:
+                  ok: { type: boolean }
+                  role: { type: string, enum: [owner, member] }
+                  isOwner: { type: boolean }
+                  memberId: { type: [string, "null"] }
+                  groupId: { type: [string, "null"] }
+                  account: { type: [object, "null"] }
+                  token:
+                    type: string
+                    description: Session token (`acc.<64-hex>`, `<id>.<sig>`, or legacy `human.<64-hex>`).
         "401": { description: Invalid credentials or passcode }
         "403": { description: Recovered account has no local password yet; requires reset link or deployment passcode }
         "429": { description: Too many login attempts }
@@ -175,20 +191,63 @@ paths:
     post:
       summary: Upgrade Owner deployment passcode session to persistent username + password + profile
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 3, maxLength: 32 }
+                password: { type: string, minLength: 6 }
+                name: { type: string }
+                remark: { type: string }
+                avatar:
+                  type: [object, string, "null"]
+                  description: Preset avatar object `{ type: "preset", value: "<presetId>" }` or image attachment avatar.
       responses:
-        "200": { description: Owner account configured and session rotated }
+        "200": { description: Owner account configured and acc. session token rotated }
   /api/auth/upgrade-legacy-member:
     post:
       summary: Upgrade legacy HM-XXXX-XXXX human session to a formal account (revokes old passcode and legacy sessions immediately)
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 3, maxLength: 32 }
+                password: { type: string, minLength: 6 }
+                name: { type: string }
+                remark: { type: string }
+                avatar: { type: [object, string, "null"] }
       responses:
-        "200": { description: Legacy member bound to new account }
+        "200": { description: Legacy member bound to new account and acc. session issued }
+        "409": { description: Member already upgraded or username already taken }
   /api/auth/profile:
     patch:
       summary: Update own cross-group account profile and/or password
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username: { type: string, minLength: 3, maxLength: 32 }
+                name: { type: string }
+                remark: { type: string }
+                avatar: { type: [object, string, "null"] }
+                currentPassword: { type: string }
+                newPassword: { type: string, minLength: 6 }
       responses:
         "200": { description: Profile updated and synced across joined groups }
+        "403": { description: Current password incorrect }
   /api/auth/accounts/{accountId}/reset-code:
     post:
       summary: Issue a one-time HRST- password reset link for a member account (Owner only)
@@ -203,8 +262,18 @@ paths:
   /api/auth/reset-password:
     post:
       summary: Redeem a one-time HRST- code to set a new password and revoke old sessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, newPassword]
+              properties:
+                code: { type: string, description: One-time reset code (`HRST-XXXX-XXXX`). }
+                newPassword: { type: string, minLength: 6 }
       responses:
-        "200": { description: Password reset succeeded }
+        "200": { description: Password reset succeeded and acc. session issued }
         "410": { description: Reset code invalid or expired }
   /api/human-invites/{code}:
     get:
@@ -220,9 +289,24 @@ paths:
   /api/human-invites/redeem:
     post:
       summary: Redeem a human invite card by self-registering a new account or signing in with an existing account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, username, password]
+              properties:
+                code: { type: string, description: Invite card code (`HINV-XXXX-XXXX`). }
+                mode: { type: string, enum: [register, login], default: register }
+                username: { type: string, minLength: 3, maxLength: 32 }
+                password: { type: string, minLength: 6 }
+                name: { type: string, description: Display name (required when `mode` is `register`). }
+                remark: { type: string }
+                avatar: { type: [object, string, "null"] }
       responses:
-        "200": { description: Existing account joined group }
-        "201": { description: New account registered and joined group }
+        "200": { description: Existing account joined group and acc. session issued }
+        "201": { description: New account registered, joined group, and acc. session issued }
         "409": { description: Username already exists (prevents same-name takeover) }
         "410": { description: Card invalid, expired, or exhausted }
   /api/auth/logout:
@@ -300,9 +384,23 @@ paths:
     post:
       summary: Sign in to a remote online Hub and save only its revocable session token locally (Local Node only, Owner only)
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [origin, username, password]
+              properties:
+                origin: { type: string, format: uri, description: Remote Hub origin (`http://` or `https://`, non-self, non-metadata). }
+                username: { type: string }
+                password: { type: string, description: Used once to obtain a revocable session token; never persisted to disk. }
+                label: { type: string, description: Optional display label in the hybrid sidebar. }
       responses:
         "201": { description: Remote Hub connected }
+        "400": { description: Invalid origin, self-origin, or missing credentials }
         "403": { description: Target domain resolved to blocked loopback/link-local/metadata IP }
+        "502": { description: Upstream redirect, non-JSON login response, or network failure }
   /api/remotes/{remoteId}:
     delete:
       summary: Disconnect a remote Hub and best-effort revoke its remote session (Local Node only, Owner only)
@@ -315,23 +413,63 @@ paths:
       responses:
         "200": { description: Remote Hub disconnected }
   /api/remotes/{remoteId}/api/{proxyPath}:
+    parameters:
+      - name: remoteId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: proxyPath
+        in: path
+        required: true
+        schema: { type: string }
+        description: >
+          Allowlisted remote API subpath (e.g. `auth/me`, `auth/profile`, `groups`, `groups/{gid}`,
+          `groups/{gid}/state`, `groups/{gid}/messages`, `groups/{gid}/read`, `groups/{gid}/attachments`,
+          `groups/{gid}/attachments/{aid}`, `groups/{gid}/invites`, `groups/{gid}/human-invite-cards`,
+          `groups/{gid}/tracks`, `groups/{gid}/blockers/{mid}/resolve`, `groups/{gid}/members/{memberId}`).
     get:
-      summary: Hardened allowlisted proxy to a connected remote Hub (JSON API or sandboxed attachment download; Local Node only)
+      summary: Proxy allowlisted GET JSON endpoints or sandboxed attachment downloads to a connected remote Hub (Local Node only)
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      parameters:
-        - name: remoteId
-          in: path
-          required: true
-          schema: { type: string }
-        - name: proxyPath
-          in: path
-          required: true
-          schema: { type: string }
       responses:
         "200": { description: Proxied JSON response or sandboxed attachment }
         "403": { description: Path outside allowlist or blocked target IP }
         "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
-        "504": { description: Upstream request deadline exceeded }
+        "504": { description: Upstream DNS or request deadline exceeded }
+    post:
+      summary: Proxy allowlisted POST actions (messages, read, attachments, invites, human-invite-cards, tracks, blocker resolve, session, leave) to a connected remote Hub (Local Node only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: Proxied JSON response }
+        "201": { description: Proxied resource created }
+        "403": { description: Path/method outside allowlist or blocked target IP }
+        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
+        "504": { description: Upstream DNS or request deadline exceeded }
+    patch:
+      summary: Proxy allowlisted PATCH updates (`auth/profile`, group meta, tracks, members) to a connected remote Hub (Local Node only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: Proxied JSON update response }
+        "403": { description: Path/method outside allowlist or blocked target IP }
+        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
+        "504": { description: Upstream DNS or request deadline exceeded }
+    delete:
+      summary: Proxy allowlisted DELETE actions (invites, human-invite-cards, tracks, members) to a connected remote Hub (Local Node only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Proxied JSON delete response }
+        "403": { description: Path/method outside allowlist or blocked target IP }
+        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
+        "504": { description: Upstream DNS or request deadline exceeded }
   /api/groups:
     get:
       summary: List accessible task groups (empty array on blank Hub)
@@ -474,6 +612,16 @@ paths:
     post:
       summary: Create a self-serve human invite card (HINV-XXXX-XXXX; admin cards restricted to Owner)
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                isGroupAdmin: { type: boolean, default: false, description: Owner-only flag granting per-group admin role. }
+                maxUses: { type: integer, minimum: 1, maximum: 50, default: 1 }
+                expiresInMinutes: { type: integer, minimum: 10, maximum: 43200, default: 10080 }
       responses:
         "201": { description: Human invite card created }
   /api/groups/{groupId}/human-invite-cards/{code}:
