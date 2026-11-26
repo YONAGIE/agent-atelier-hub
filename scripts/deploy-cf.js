@@ -137,38 +137,106 @@ async function promptSecret(promptText, rl) {
   });
 }
 
-async function verifyPrivateRepo(repo, token) {
+function validateGitBranchName(branch) {
+  const raw = String(branch ?? '').trim();
+  if (!raw || raw.length > 255) {
+    throw new Error('分支名不能为空且长度不能超过 255 字符');
+  }
+  if (raw === '@' || raw.startsWith('/') || raw.endsWith('/') || raw.includes('//')) {
+    throw new Error(`分支名 "${raw}" 不符合 Git 分支命名规范`);
+  }
+  if (raw.includes('..') || raw.includes('@{')) {
+    throw new Error(`分支名 "${raw}" 不能包含 ".." 或 "@{"`);
+  }
+  // Disallow ASCII control chars, whitespace, and git-check-ref-format forbidden characters (plus quotes)
+  if (/[\x00-\x20\x7f~^:?*[\\\]"']/.test(raw)) {
+    throw new Error(`分支名 "${raw}" 包含 Git 禁止字符、空格或控制字符`);
+  }
+  const parts = raw.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..' || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock')) {
+      throw new Error(`分支名 "${raw}" 包含非法路径段 "${part}"`);
+    }
+  }
+  return raw;
+}
+
+function serializeTomlString(value) {
+  const str = String(value ?? '');
+  if (/[\r\n\0]/.test(str)) {
+    throw new Error('TOML 配置值不能包含换行或空字符');
+  }
+  return JSON.stringify(str);
+}
+
+async function verifyPrivateRepo(repo, token, branch = 'main', options = {}) {
   const clean = String(repo || '').trim();
   if (!/^[\w.-]+\/[\w.-]+$/.test(clean)) {
     throw new Error('仓库格式无效，应为 owner/repo');
   }
+  const cleanBranch = validateGitBranchName(branch);
+  const apiOrigin = String(options.apiOrigin || 'https://api.github.com').replace(/\/+$/, '');
+  const fetchFn = options.fetch || globalThis.fetch;
   const [owner, name] = clean.split('/');
-  const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'agent-atelier-hub',
-      'X-GitHub-Api-Version': '2022-11-28',
-    },
-  });
+  const repoBase = `${apiOrigin}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  const reqHeaders = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'agent-atelier-hub',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+
+  const res = await fetchFn(repoBase, { headers: reqHeaders });
   if (!res.ok) {
     throw new Error(`无法访问仓库 ${clean}（HTTP ${res.status}），请检查仓库名与 Fine-grained PAT 权限`);
   }
   const info = await res.json();
+  const visibility = typeof info?.visibility === 'string' ? info.visibility.trim().toLowerCase() : null;
+  if (visibility && visibility !== 'private') {
+    throw new Error(`目标仓库 ${clean} 可见性为 ${info.visibility}（非 Private 私有库），已拒绝绑定！请改用 Private 私有仓库`);
+  }
   if (!info || info.private !== true) {
     throw new Error(`目标仓库 ${clean} 不是私有仓库（Private），已拒绝绑定！请改用 Private 私有仓库`);
   }
   if (info.permissions && info.permissions.push === false) {
     throw new Error(`令牌对 ${clean} 缺少 Contents 写入权限`);
   }
-  return info;
+
+  // Validate branch compatibility BEFORE mutating wrangler.toml or writing Secrets:
+  // - 0-commit empty repo (HTTP 409 or 0 branches): any valid branch name is allowed.
+  // - Non-empty repo: target branch MUST exist on remote (prevents misspelled branch).
+  const encodedBranch = cleanBranch.split('/').map(encodeURIComponent).join('/');
+  const refRes = await fetchFn(`${repoBase}/git/ref/heads/${encodedBranch}`, { headers: reqHeaders });
+  if (!refRes.ok) {
+    if (refRes.status === 409) {
+      return { info, branch: cleanBranch, emptyRepo: true };
+    }
+    if (refRes.status === 404) {
+      const brRes = await fetchFn(`${repoBase}/branches?per_page=1`, { headers: reqHeaders });
+      if (brRes.ok) {
+        const branches = await brRes.json();
+        if (Array.isArray(branches) && branches.length === 0) {
+          return { info, branch: cleanBranch, emptyRepo: true };
+        }
+      }
+      const defBr = info.default_branch || 'main';
+      throw new Error(`分支 "${cleanBranch}" 在仓库 ${clean} 中不存在（仓库默认分支为 "${defBr}"），已中止且未写入任何配置或 Secret`);
+    }
+    throw new Error(`校验同步分支 "${cleanBranch}" 失败（HTTP ${refRes.status}），已中止且未写入任何配置或 Secret`);
+  }
+  return { info, branch: cleanBranch, emptyRepo: false };
 }
 
-function updateWranglerVars(repo, branch) {
-  let content = fs.readFileSync(WRANGLER_TOML, 'utf8');
-  content = content.replace(/^GITHUB_SYNC_REPO\s*=\s*"[^"]*"/m, `GITHUB_SYNC_REPO = "${repo}"`);
-  content = content.replace(/^GITHUB_SYNC_BRANCH\s*=\s*"[^"]*"/m, `GITHUB_SYNC_BRANCH = "${branch}"`);
-  fs.writeFileSync(WRANGLER_TOML, content, 'utf8');
+function updateWranglerVars(repo, branch, tomlPath = WRANGLER_TOML) {
+  const cleanRepo = String(repo || '').trim();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(cleanRepo)) {
+    throw new Error('仓库格式无效，应为 owner/repo');
+  }
+  const cleanBranch = validateGitBranchName(branch);
+  let content = fs.readFileSync(tomlPath, 'utf8');
+  content = content.replace(/^GITHUB_SYNC_REPO\s*=\s*"[^"]*"/m, `GITHUB_SYNC_REPO = ${serializeTomlString(cleanRepo)}`);
+  content = content.replace(/^GITHUB_SYNC_BRANCH\s*=\s*"[^"]*"/m, `GITHUB_SYNC_BRANCH = ${serializeTomlString(cleanBranch)}`);
+  fs.writeFileSync(tomlPath, content, 'utf8');
 }
 
 async function main() {
@@ -258,13 +326,13 @@ async function main() {
     const wantSync = (await rl.question('是否绑定/更新你自己的 GitHub 私有仓库备份？(y/N): ')).trim().toLowerCase();
     if (wantSync === 'y' || wantSync === 'yes') {
       const repo = (await rl.question('私有仓库名（格式 owner/repo）: ')).trim();
-      const branch = (await rl.question('分支名（默认 main）: ')).trim() || 'main';
+      const branch = validateGitBranchName((await rl.question('分支名（默认 main）: ')).trim() || 'main');
       const token = await promptSecret('仅限该私库 Contents 读写权限的 Fine-grained PAT（输入不回显）: ', rl);
       if (!repo || !token) throw new Error('仓库名和 PAT 均不能为空');
-      console.log('正在验证仓库为 Private 私有库且具备写入权限...');
-      await verifyPrivateRepo(repo, token);
+      console.log('正在验证仓库为 Private 私有库、分支有效且具备写入权限...');
+      await verifyPrivateRepo(repo, token, branch);
       syncConfig = { repo, branch, token };
-      console.log(`已校验私有仓库 ${repo} (${branch}) 权限通过。`);
+      console.log(`已校验私有仓库 ${repo} (${branch}) 权限与分支通过。`);
     }
 
     // === PHASE 2: Apply validated changes & write Secrets strictly via stdin ===
@@ -309,4 +377,11 @@ if (require.main === module) {
   });
 }
 
-module.exports = { checkNodeForWrangler, runWrangler, verifyPrivateRepo };
+module.exports = {
+  checkNodeForWrangler,
+  runWrangler,
+  validateGitBranchName,
+  serializeTomlString,
+  verifyPrivateRepo,
+  updateWranglerVars,
+};

@@ -43,6 +43,7 @@ function createMockGitHub({
   let failBlobReadAfter = Infinity;
   let blobReadCount = 0;
   let currentPrivate = isPrivate;
+  let currentVisibility = undefined;
   let writeAttempts = 0;
 
   function storeBlob(buf) {
@@ -107,6 +108,7 @@ function createMockGitHub({
         permissions: { pull: true, push: writable },
       };
       if (currentPrivate !== undefined) repoPayload.private = currentPrivate;
+      if (currentVisibility !== undefined) repoPayload.visibility = currentVisibility;
       return send(200, repoPayload);
     }
 
@@ -235,6 +237,9 @@ function createMockGitHub({
     server,
     setPrivate(val) {
       currentPrivate = val;
+    },
+    setVisibility(val) {
+      currentVisibility = val;
     },
     getWriteAttempts() {
       return writeAttempts;
@@ -1070,6 +1075,48 @@ test('GitHubSync: avoids Workers Illegal invocation, retries transient failures 
     /无法确认|私有/,
   );
   assert.equal(flipMock.getWriteAttempts(), writesAfterBatch1, 'Ambiguous metadata must fail-closed with ZERO write requests');
+
+  // Enterprise internal repo (`private: true` + `visibility: "internal"`) MUST be rejected with ZERO write requests
+  flipMock.setPrivate(true);
+  flipMock.setVisibility('internal');
+  await assert.rejects(() => ghFlip.inspect(), /internal|非 Private/);
+  await assert.rejects(
+    () => ghFlip.pushFiles([{ path: 'data/accounts.json', bytes: '{"v":4}' }]),
+    /internal|非 Private/,
+  );
+  assert.equal(flipMock.getWriteAttempts(), writesAfterBatch1, 'Enterprise internal repo must be rejected with ZERO write requests');
+
+  // 1d. Cloudflare wizard (`scripts/deploy-cf.js`) pre-validation: reject internal visibility, invalid git branch names,
+  //     and missing remote branches on non-empty repos BEFORE mutating wrangler.toml or writing Secrets.
+  const deployCf = require(path.join(__dirname, '..', 'scripts', 'deploy-cf.js'));
+  for (const badBranch of ['', 'main..dev', 'feat bad', 'bad"quote', '/main', 'main/', 'a//b', 'feat.lock', '.hidden', 'a@{b}', '@']) {
+    assert.throws(() => deployCf.validateGitBranchName(badBranch), /分支名/);
+  }
+  assert.equal(deployCf.validateGitBranchName('release/v1.0-hub'), 'release/v1.0-hub');
+  assert.equal(deployCf.serializeTomlString('release/v1.0-hub'), '"release/v1.0-hub"');
+
+  await assert.rejects(
+    () => deployCf.verifyPrivateRepo('tester/flip-visibility', 'test-pat-123456', 'main', { apiOrigin: flipOrigin }),
+    /internal|非 Private/,
+  );
+  flipMock.setVisibility('private');
+  await assert.rejects(
+    () => deployCf.verifyPrivateRepo('tester/flip-visibility', 'test-pat-123456', 'nonexistent-branch', { apiOrigin: flipOrigin }),
+    /不存在/,
+  );
+  const okCfRepo = await deployCf.verifyPrivateRepo('tester/flip-visibility', 'test-pat-123456', 'main', { apiOrigin: flipOrigin });
+  assert.equal(okCfRepo.branch, 'main');
+  assert.equal(okCfRepo.emptyRepo, false);
+
+  const tmpTomlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-cf-toml-'));
+  t.after(() => fs.rmSync(tmpTomlDir, { recursive: true, force: true }));
+  const tmpToml = path.join(tmpTomlDir, 'wrangler.toml');
+  fs.writeFileSync(tmpToml, 'name = "test"\n[vars]\nGITHUB_SYNC_REPO = ""\nGITHUB_SYNC_BRANCH = "main"\n', 'utf8');
+  assert.throws(() => deployCf.updateWranglerVars('tester/flip-visibility', 'bad"branch', tmpToml), /分支名/);
+  assert.match(fs.readFileSync(tmpToml, 'utf8'), /GITHUB_SYNC_BRANCH = "main"/, 'Invalid branch must not mutate wrangler.toml');
+  deployCf.updateWranglerVars('tester/flip-visibility', 'release/v1.0', tmpToml);
+  assert.match(fs.readFileSync(tmpToml, 'utf8'), /GITHUB_SYNC_REPO = "tester\/flip-visibility"/);
+  assert.match(fs.readFileSync(tmpToml, 'utf8'), /GITHUB_SYNC_BRANCH = "release\/v1\.0"/);
 
   // 2. Non-retryable 401 fails fast on 1st attempt without wasting retries
   let authCalls = 0;

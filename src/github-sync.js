@@ -217,8 +217,16 @@ export class GitHubSync {
 
   async #verifyPrivateRepo() {
     // Always re-verify repository visibility against GitHub API on every inspect/write batch
-    // and fail-closed whenever metadata is missing, ambiguous, or non-private.
+    // and fail-closed whenever metadata is missing, ambiguous, public, or non-private (e.g. Enterprise internal).
     const repoInfo = await this.#json('', '验证私有仓库');
+    const visibility = typeof repoInfo?.visibility === 'string' ? repoInfo.visibility.trim().toLowerCase() : null;
+    if (visibility && visibility !== 'private') {
+      throw new GitHubError(
+        '校验私有仓库',
+        403,
+        `检测到目标仓库可见性为 ${repoInfo.visibility}（非 Private 私有库），已为保护群聊隐私拒绝同步；请改用私有（Private）仓库`,
+      );
+    }
     if (!repoInfo || typeof repoInfo !== 'object' || repoInfo.private !== true) {
       if (repoInfo?.private === false) {
         throw new GitHubError(
