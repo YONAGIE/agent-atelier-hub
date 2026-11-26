@@ -487,6 +487,32 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
   assert.ok(bridgeDryRun.stdout.includes('dry-run check OK'));
   assert.ok(!bridgeDryRun.stdout.includes(agent1.sessionToken));
 
+  // 7b. Blocker resolves only once (duplicate resolve returns 409 without second decision)
+  const blockerPost = await agent1Api(`/api/groups/${encodeURIComponent(gid)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      trackId: t1,
+      type: 'blocker',
+      content: '### 待确认\n- 含引号选项与重复提交保护',
+      blockerOptions: ['采用 "双引号" & \'单引号\' 方案', '保持现状'],
+    }),
+  });
+  assert.equal(blockerPost.status, 201);
+  const blockerId = blockerPost.data.message.id;
+  const firstResolve = await ownerApi(`/api/groups/${encodeURIComponent(gid)}/blockers/${blockerId}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify({ decisionText: '首次拍板生效' }),
+  });
+  assert.equal(firstResolve.status, 200);
+  const secondResolve = await ownerApi(`/api/groups/${encodeURIComponent(gid)}/blockers/${blockerId}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify({ decisionText: '重复拍板应被拒绝' }),
+  });
+  assert.equal(secondResolve.status, 409);
+  const feedAfterBlocker = await ownerApi(`/api/groups/${encodeURIComponent(gid)}/messages`);
+  const decisionsForBlocker = feedAfterBlocker.data.messages.filter((m) => m.type === 'decision' && m.content.includes(`#${blockerId}`));
+  assert.equal(decisionsForBlocker.length, 1);
+
   // 8. Dissolve group -> wakes /wait with dissolved=true and revokes all member tokens
   const latestBeforeDissolve = (await agent1Api(`/api/groups/${encodeURIComponent(gid)}/messages`)).data.latestId;
   const dissolveWait = agent1Api(`/api/groups/${encodeURIComponent(gid)}/wait?sinceId=${latestBeforeDissolve}&timeout=10`);

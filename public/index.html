@@ -1309,6 +1309,7 @@ const state = {
   imeComposing: false,
   blockerDrafts: {},
   blockerComposing: {},
+  resolvingBlockers: {},
   replyToMsg: null,
 };
 
@@ -1485,7 +1486,9 @@ async function api(path, opts = {}) {
   try { data = text ? JSON.parse(text) : {}; } catch { /* non-JSON proxy/edge response */ }
   if (!res.ok) {
     const snippet = !data.error && text ? `：${text.replace(/<[^>]+>/g, ' ').trim().slice(0, 48)}` : '';
-    throw new Error(data.error || `请求失败 (${res.status})${snippet}`);
+    const err = new Error(data.error || `请求失败 (${res.status})${snippet}`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -2107,13 +2110,15 @@ function renderStage(keepScroll) {
       dock.innerHTML = scopedBlockers.map((b) => {
         const draftKey = `${gid}:${b.id}`;
         const draftVal = state.blockerDrafts[draftKey] || '';
+        const locked = Boolean(state.resolvingBlockers[draftKey]);
+        const disAttr = locked ? ' disabled' : '';
         const useMd = bubbleMarkdown && b.contentFormat !== 'text';
         const bodyHtml = useMd
           ? `<div class="bi-text bubble-markdown">${renderMarkdownHtml(b.content)}</div>`
           : `<div class="bi-text bi-text-plain">${esc(b.content)}</div>`;
         const optsHtml = state.isOwner && b.blockerOptions && b.blockerOptions.length
           ? `<div class="bi-opts">
-              ${b.blockerOptions.map((o) => `<button type="button" class="opt-btn" onclick="quickResolve(${b.id}, ${JSON.stringify(o).replace(/"/g, '&quot;')}, '${esc(b.blockerKind || '')}')">${esc(o)}</button>`).join('')}
+              ${b.blockerOptions.map((o, optIdx) => `<button type="button" class="opt-btn" data-blocker-action="quick" data-blocker-id="${b.id}" data-blocker-opt-idx="${optIdx}"${disAttr}>${esc(o)}</button>`).join('')}
             </div>`
           : '';
         const customInputHtml = state.isOwner
@@ -2125,13 +2130,9 @@ function renderStage(keepScroll) {
                   data-blocker-id="${b.id}"
                   rows="1"
                   aria-label="输入自定义拍板决定 #${b.id}"
-                  placeholder="也可以直接输入你的拍板决定（Enter 发送，Shift+Enter 换行）..."
-                  oninput="onBlockerDraftInput(${b.id}, this)"
-                  oncompositionstart="state.blockerComposing[${b.id}] = true"
-                  oncompositionend="state.blockerComposing[${b.id}] = false"
-                  onkeydown="onBlockerDraftKeydown(event, ${b.id}, '${esc(b.blockerKind || '')}')"
+                  placeholder="也可以直接输入你的拍板决定（Enter 发送，Shift+Enter 换行）..."${disAttr}
                 >${esc(draftVal)}</textarea>
-                <button type="button" id="biSubmit_${b.id}" class="btn danger bi-custom-submit" onclick="submitInlineResolve(${b.id}, '${esc(b.blockerKind || '')}')">拍板</button>
+                <button type="button" id="biSubmit_${b.id}" class="btn danger bi-custom-submit" data-blocker-action="inline" data-blocker-id="${b.id}"${disAttr}>${locked ? '提交中...' : '拍板'}</button>
               </div>
               <div id="biErr_${b.id}" class="bi-custom-err" role="alert"></div>
             </div>`
@@ -2143,7 +2144,7 @@ function renderStage(keepScroll) {
               <span class="bi-badge">待拍板 #${b.id}</span>
               <span>${b.trackTitle ? `${esc(b.trackTitle)} · ` : ''}${esc(b.senderName)}</span>
             </span>
-            ${state.isOwner ? `<button type="button" class="btn sm secondary" onclick="openResolveModal(${b.id}, '${esc(b.blockerKind || '')}')">${ICONS.gavel}更多设置</button>` : ''}
+            ${state.isOwner ? `<button type="button" class="btn sm secondary" data-blocker-action="modal" data-blocker-id="${b.id}"${disAttr}>${ICONS.gavel}更多设置</button>` : ''}
           </div>
           ${bodyHtml}
           ${state.isOwner ? `<div class="bi-actions">${optsHtml}${customInputHtml}</div>` : ''}
@@ -3422,15 +3423,82 @@ window.saveGroupSettings = async () => {
 };
 
 // Blocker Resolve & Markdown Code Copy
+function getOpenBlocker(msgId) {
+  const id = Number(msgId);
+  return (state.currentGroup?.openBlockers || []).find((b) => Number(b.id) === id) || null;
+}
+
+function blockerLockKey(gid, msgId) {
+  return `${gid}:${Number(msgId)}`;
+}
+
+function isBlockerLocked(gid, msgId) {
+  return Boolean(gid && state.resolvingBlockers[blockerLockKey(gid, msgId)]);
+}
+
+function setBlockerLocked(gid, msgId, locked) {
+  const id = Number(msgId);
+  const key = blockerLockKey(gid, id);
+  if (locked) state.resolvingBlockers[key] = true;
+  else delete state.resolvingBlockers[key];
+
+  const card = document.querySelector(`[data-blocker-card="${id}"]`);
+  if (card) {
+    card.querySelectorAll('button, textarea').forEach((el) => { el.disabled = locked; });
+  }
+  const inlineBtn = $(`biSubmit_${id}`);
+  if (inlineBtn) inlineBtn.textContent = locked ? '提交中...' : '拍板';
+  const modalBtn = $('resSubmitBtn');
+  if (modalBtn && Number(modalBtn.getAttribute('data-resolve-modal-id')) === id) {
+    modalBtn.disabled = locked;
+    modalBtn.textContent = locked ? '提交中...' : '确认拍板';
+  }
+}
+
 function autoResizeBlockerInput(el) {
   if (!el) return;
   el.style.height = 'auto';
   el.style.height = `${Math.min(110, Math.max(36, el.scrollHeight))}px`;
 }
 
+async function executeBlockerResolve(msgId, payload, { closeDialog = false, errEl = null, successToast = '卡点已拍板解决' } = {}) {
+  const gid = state.currentGroupId;
+  const id = Number(msgId);
+  if (!gid || !id || isBlockerLocked(gid, id)) return false;
+
+  if (errEl) errEl.textContent = '';
+  setBlockerLocked(gid, id, true);
+  try {
+    await api(`/api/groups/${encodeURIComponent(gid)}/blockers/${id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    delete state.blockerDrafts[blockerLockKey(gid, id)];
+    delete state.blockerComposing[id];
+    if (closeDialog) closeModal();
+    await loadGroupDetail(gid, false);
+    showToast(successToast);
+    return true;
+  } catch (e) {
+    if (e?.status === 409) {
+      delete state.blockerDrafts[blockerLockKey(gid, id)];
+      delete state.blockerComposing[id];
+      if (closeDialog) closeModal();
+      await loadGroupDetail(gid, false);
+      showToast(e.message || '该卡点已拍板解决');
+      return false;
+    }
+    if (errEl) errEl.textContent = e.message || '拍板提交失败，请重试';
+    showToast(e.message || '拍板提交失败', true);
+    return false;
+  } finally {
+    setBlockerLocked(gid, id, false);
+  }
+}
+
 window.onBlockerDraftInput = (msgId, el) => {
   if (state.currentGroupId) {
-    state.blockerDrafts[`${state.currentGroupId}:${msgId}`] = el.value;
+    state.blockerDrafts[blockerLockKey(state.currentGroupId, msgId)] = el.value;
   }
   const errEl = $(`biErr_${msgId}`);
   if (errEl) errEl.textContent = '';
@@ -3445,60 +3513,48 @@ window.onBlockerDraftKeydown = (e, msgId, kind) => {
 };
 
 window.submitInlineResolve = async (msgId, kind) => {
-  const input = $(`biInput_${msgId}`);
-  const btn = $(`biSubmit_${msgId}`);
-  const errEl = $(`biErr_${msgId}`);
+  const id = Number(msgId);
+  const gid = state.currentGroupId;
+  if (isBlockerLocked(gid, id)) return;
+  const input = $(`biInput_${id}`);
+  const errEl = $(`biErr_${id}`);
   const decisionText = (input?.value || '').trim();
   if (!decisionText) {
     if (errEl) errEl.textContent = '请先输入你的拍板决定，或点击上方快捷选项。';
     input?.focus();
     return;
   }
-  if (btn?.disabled) return;
-  if (errEl) errEl.textContent = '';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '提交中...';
-  }
-  try {
-    await api(`/api/groups/${encodeURIComponent(state.currentGroupId)}/blockers/${msgId}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ decisionText, extendTotalRounds: kind === 'progress_checkpoint' }),
-    });
-    delete state.blockerDrafts[`${state.currentGroupId}:${msgId}`];
-    delete state.blockerComposing[msgId];
-    await loadGroupDetail(state.currentGroupId, false);
-    showToast('卡点已拍板解决');
-  } catch (e) {
-    if (errEl) errEl.textContent = e.message || '拍板提交失败，请重试';
-    showToast(e.message || '拍板提交失败', true);
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = '拍板';
-    }
-  }
+  const blocker = getOpenBlocker(id);
+  const resolvedKind = kind || blocker?.blockerKind || '';
+  await executeBlockerResolve(id, {
+    decisionText,
+    extendTotalRounds: resolvedKind === 'progress_checkpoint',
+  }, { errEl });
 };
 
 window.quickResolve = async (msgId, optionText, kind) => {
+  const id = Number(msgId);
+  const gid = state.currentGroupId;
+  if (isBlockerLocked(gid, id)) return;
   if (!confirm(`确认拍板：${optionText}？`)) return;
-  try {
-    await api(`/api/groups/${encodeURIComponent(state.currentGroupId)}/blockers/${msgId}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ decisionText: optionText, extendTotalRounds: kind === 'progress_checkpoint' }),
-    });
-    delete state.blockerDrafts[`${state.currentGroupId}:${msgId}`];
-    delete state.blockerComposing[msgId];
-    await loadGroupDetail(state.currentGroupId, false);
-    showToast('卡点已拍板解决');
-  } catch (e) {
-    showToast(e.message || '拍板提交失败', true);
-  }
+  if (isBlockerLocked(gid, id)) return;
+  const blocker = getOpenBlocker(id);
+  const resolvedKind = kind || blocker?.blockerKind || '';
+  await executeBlockerResolve(id, {
+    decisionText: optionText,
+    extendTotalRounds: resolvedKind === 'progress_checkpoint',
+  });
 };
 
 window.openResolveModal = (msgId, kind) => {
+  const id = Number(msgId);
+  const gid = state.currentGroupId;
+  if (isBlockerLocked(gid, id)) return;
+  const blocker = getOpenBlocker(id);
+  const resolvedKind = kind || blocker?.blockerKind || '';
   const maxTotal = state.currentGroup?.meta?.maxTotalRounds || 20;
-  const draft = state.currentGroupId ? (state.blockerDrafts[`${state.currentGroupId}:${msgId}`] || '') : '';
-  openModal(`拍板解决卡点 #${msgId}`, `
+  const draft = gid ? (state.blockerDrafts[blockerLockKey(gid, id)] || '') : '';
+  openModal(`拍板解决卡点 #${id}`, `
     <div class="card">
       <div class="field"><label for="resText">群主拍板结论</label><textarea id="resText" class="textarea" rows="3" placeholder="输入最终决定，成员将立刻执行">${esc(draft)}</textarea></div>
       <div class="field">
@@ -3508,26 +3564,65 @@ window.openResolveModal = (msgId, kind) => {
           <option value="awaiting_owner_accept">待群主终验</option><option value="done">已完成</option>
         </select>
       </div>
-      <label class="check-pill" style="margin-bottom:14px"><input type="checkbox" id="resExtend" ${kind === 'progress_checkpoint' ? 'checked' : ''} /><span>续批下一阶段总轮次（+${maxTotal} 轮）</span></label>
-      <button type="button" class="btn" style="width:100%" onclick="submitResolve(${msgId})">确认拍板</button>
+      <label class="check-pill" style="margin-bottom:14px"><input type="checkbox" id="resExtend" ${resolvedKind === 'progress_checkpoint' ? 'checked' : ''} /><span>续批下一阶段总轮次（+${maxTotal} 轮）</span></label>
+      <button type="button" id="resSubmitBtn" data-resolve-modal-id="${id}" class="btn" style="width:100%" onclick="submitResolve(${id})">确认拍板</button>
     </div>`);
 };
 
 window.submitResolve = async (msgId) => {
-  try {
-    await api(`/api/groups/${encodeURIComponent(state.currentGroupId)}/blockers/${msgId}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ decisionText: $('resText').value.trim() || '群主已拍板，继续推进', nextStatus: $('resStatus').value, extendTotalRounds: $('resExtend').checked }),
-    });
-    delete state.blockerDrafts[`${state.currentGroupId}:${msgId}`];
-    delete state.blockerComposing[msgId];
-    closeModal();
-    await loadGroupDetail(state.currentGroupId, false);
-    showToast('已拍板并取消置顶');
-  } catch (e) {
-    showToast(e.message || '拍板提交失败', true);
-  }
+  const id = Number(msgId);
+  await executeBlockerResolve(id, {
+    decisionText: $('resText').value.trim() || '群主已拍板，继续推进',
+    nextStatus: $('resStatus').value,
+    extendTotalRounds: $('resExtend').checked,
+  }, { closeDialog: true, successToast: '已拍板并取消置顶' });
 };
+
+const blockerDockEl = $('blockerDock');
+if (blockerDockEl) {
+  blockerDockEl.addEventListener('click', (e) => {
+    const actionEl = e.target.closest?.('[data-blocker-action]');
+    if (!actionEl || actionEl.disabled) return;
+    const action = actionEl.getAttribute('data-blocker-action');
+    const msgId = Number(actionEl.getAttribute('data-blocker-id'));
+    if (!msgId) return;
+    const blocker = getOpenBlocker(msgId);
+    const kind = blocker?.blockerKind || '';
+    if (action === 'quick') {
+      const optIdx = Number(actionEl.getAttribute('data-blocker-opt-idx'));
+      const optText = Array.isArray(blocker?.blockerOptions) ? blocker.blockerOptions[optIdx] : null;
+      if (typeof optText === 'string') window.quickResolve(msgId, optText, kind);
+    } else if (action === 'inline') {
+      window.submitInlineResolve(msgId, kind);
+    } else if (action === 'modal') {
+      window.openResolveModal(msgId, kind);
+    }
+  });
+  blockerDockEl.addEventListener('input', (e) => {
+    const ta = e.target.closest?.('.bi-custom-input');
+    if (!ta) return;
+    const msgId = Number(ta.getAttribute('data-blocker-id'));
+    if (msgId) window.onBlockerDraftInput(msgId, ta);
+  });
+  blockerDockEl.addEventListener('compositionstart', (e) => {
+    const ta = e.target.closest?.('.bi-custom-input');
+    const msgId = Number(ta?.getAttribute('data-blocker-id'));
+    if (msgId) state.blockerComposing[msgId] = true;
+  });
+  blockerDockEl.addEventListener('compositionend', (e) => {
+    const ta = e.target.closest?.('.bi-custom-input');
+    const msgId = Number(ta?.getAttribute('data-blocker-id'));
+    if (msgId) state.blockerComposing[msgId] = false;
+  });
+  blockerDockEl.addEventListener('keydown', (e) => {
+    const ta = e.target.closest?.('.bi-custom-input');
+    if (!ta) return;
+    const msgId = Number(ta.getAttribute('data-blocker-id'));
+    if (!msgId) return;
+    const blocker = getOpenBlocker(msgId);
+    window.onBlockerDraftKeydown(e, msgId, blocker?.blockerKind || '');
+  });
+}
 
 document.addEventListener('click', async (e) => {
   const btn = e.target.closest?.('[data-md-copy]');

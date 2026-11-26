@@ -1580,6 +1580,11 @@ function createHub({
     if (idx === -1) throw new Error(`消息不存在: ${messageId}`);
     const target = messages[idx];
     if (target.type !== 'blocker') throw new Error('该消息不是卡点');
+    if (target.blockerStatus !== 'open') {
+      const err = new Error('该卡点已拍板解决，请勿重复提交');
+      err.status = 409;
+      throw err;
+    }
 
     const trk = state.tracks.find((t) => t.id === target.trackId) || state.tracks[0];
     const ts = nowIso();
