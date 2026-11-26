@@ -48,6 +48,7 @@ function collectDataFiles(dataDir) {
 }
 
 const SWAP_TX_FILENAME = '.hub-swap-tx.json';
+const SYNC_STATE_FILENAME = '.hub-sync-state.json';
 const BACKUP_DIR_PREFIX = '.groups-backup-';
 
 function isInsideDataDir(dataDir, targetPath) {
@@ -71,15 +72,21 @@ function moveOrCopyDir(src, dest) {
 }
 
 /**
- * Recovers from a hard crash (e.g. SIGKILL / power loss) that interrupted swapGroupsDirSafely.
- * MUST run before #refreshPendingFromDisk() so missing live groups/ during an aborted swap
- * is NEVER misinterpreted as user-initiated deletion of all groups.
+ * Recovers from any hard crash during a transactional restore (directory swap + `.hub-sync-state.json` write).
+ * MUST run BEFORE loading `.hub-sync-state.json` and BEFORE computing `#refreshPendingFromDisk()`.
+ *
+ * Transaction phases:
+ *  - `swapping`:       Directory swap not finished -> roll back `backupDir -> groups/` so disk matches old sync state.
+ *  - `applying_state`: Directory swap finished, new `.hub-sync-state.json` write was interrupted -> replay `nextSyncState`
+ *                      atomically to `.hub-sync-state.json` so disk and sync baseline are 100% consistent, then clean backup.
+ *  - `committed`:      Both directory and sync state are already durable -> clean residual backup and tx file.
  */
 export function recoverInterruptedSwap(dataDir) {
   const root = path.resolve(dataDir);
   if (!fs.existsSync(root)) return { recovered: false };
   const liveGroupsDir = path.join(root, 'groups');
   const txPath = path.join(root, SWAP_TX_FILENAME);
+  const syncStatePath = path.join(root, SYNC_STATE_FILENAME);
 
   if (fs.existsSync(txPath)) {
     let tx = null;
@@ -97,6 +104,25 @@ export function recoverInterruptedSwap(dataDir) {
       return { recovered: true, action: 'cleaned_committed_backup' };
     }
 
+    if (tx?.state === 'applying_state') {
+      if (tx.nextSyncState && typeof tx.nextSyncState === 'object') {
+        // Replay writing the new sync baseline so live groups/ and .hub-sync-state.json match atomically.
+        writeJsonAtomic(syncStatePath, tx.nextSyncState);
+        writeJsonAtomic(txPath, { state: 'committed', backupDir, committedAt: new Date().toISOString() });
+        if (backupDir && fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
+        if (replacementDir && fs.existsSync(replacementDir)) fs.rmSync(replacementDir, { recursive: true, force: true });
+        fs.rmSync(txPath, { force: true });
+        return { recovered: true, action: 'replayed_sync_state' };
+      }
+      // If nextSyncState was unexpectedly missing, roll back directory to backupDir to stay consistent with old baseline.
+      if (backupDir && fs.existsSync(backupDir)) {
+        if (fs.existsSync(liveGroupsDir)) fs.rmSync(liveGroupsDir, { recursive: true, force: true });
+        moveOrCopyDir(backupDir, liveGroupsDir);
+        fs.rmSync(txPath, { force: true });
+        return { recovered: true, action: 'rolled_back_missing_next_state' };
+      }
+    }
+
     // State is 'swapping' (or corrupt tx): roll back to backupDir if it still exists.
     if (backupDir && fs.existsSync(backupDir)) {
       if (fs.existsSync(liveGroupsDir)) {
@@ -110,9 +136,12 @@ export function recoverInterruptedSwap(dataDir) {
       return { recovered: true, action: 'rolled_back_from_tx' };
     }
 
-    // Backup no longer exists: if live is missing and replacement is intact, finish applying replacement.
+    // Backup no longer exists: if live is missing and replacement is intact, finish applying replacement + state.
     if (!fs.existsSync(liveGroupsDir) && replacementDir && fs.existsSync(replacementDir)) {
       moveOrCopyDir(replacementDir, liveGroupsDir);
+      if (tx?.nextSyncState && typeof tx.nextSyncState === 'object') {
+        writeJsonAtomic(syncStatePath, tx.nextSyncState);
+      }
       fs.rmSync(txPath, { force: true });
       return { recovered: true, action: 'completed_from_replacement' };
     }
@@ -141,22 +170,28 @@ export function recoverInterruptedSwap(dataDir) {
 }
 
 /**
- * Crash-safe transactional directory swap for live groups/ using a persisted `.hub-swap-tx.json` journal.
- * If the process is force-killed at any point during the swap, recoverInterruptedSwap() on next boot
- * deterministically restores the intact directory before any pending deletion diff is computed.
+ * Crash-safe unified transaction combining live `groups/` swap AND `.hub-sync-state.json` persistence.
+ * Neither the backup nor the transaction journal is removed until the new sync baseline is durably written.
  */
-function swapGroupsDirSafely(dataDir, replacementDir) {
+function commitRestoreTransaction(dataDir, { replacementDir = null, swapDirectory = true, nextSyncState = null } = {}) {
   const root = path.resolve(dataDir);
   const liveGroupsDir = path.join(root, 'groups');
   const txPath = path.join(root, SWAP_TX_FILENAME);
+  const syncStatePath = path.join(root, SYNC_STATE_FILENAME);
   const backupDir = path.join(root, `${BACKUP_DIR_PREFIX}${process.pid}-${Date.now()}`);
-  const hadLive = fs.existsSync(liveGroupsDir);
+  const hadLive = swapDirectory && fs.existsSync(liveGroupsDir);
+
+  if (!swapDirectory) {
+    if (nextSyncState) writeJsonAtomic(syncStatePath, nextSyncState);
+    return;
+  }
 
   writeJsonAtomic(txPath, {
     state: 'swapping',
     backupDir: hadLive ? backupDir : null,
     replacementDir: replacementDir ? path.resolve(replacementDir) : null,
     targetEmpty: !replacementDir,
+    nextSyncState,
     startedAt: new Date().toISOString(),
   });
 
@@ -166,6 +201,18 @@ function swapGroupsDirSafely(dataDir, replacementDir) {
   try {
     if (replacementDir && fs.existsSync(replacementDir)) {
       moveOrCopyDir(replacementDir, liveGroupsDir);
+    }
+    if (nextSyncState) {
+      // Advance journal to applying_state BEFORE writing .hub-sync-state.json while keeping backupDir intact.
+      writeJsonAtomic(txPath, {
+        state: 'applying_state',
+        backupDir: hadLive ? backupDir : null,
+        replacementDir: null,
+        targetEmpty: !replacementDir,
+        nextSyncState,
+        swappedAt: new Date().toISOString(),
+      });
+      writeJsonAtomic(syncStatePath, nextSyncState);
     }
     writeJsonAtomic(txPath, {
       state: 'committed',
@@ -177,7 +224,7 @@ function swapGroupsDirSafely(dataDir, replacementDir) {
     }
     fs.rmSync(txPath, { force: true });
   } catch (err) {
-    // Synchronous rollback if an error is thrown before process exit.
+    // Synchronous rollback restores live groups/ so both directory and old sync baseline stay intact.
     fs.rmSync(liveGroupsDir, { recursive: true, force: true });
     if (hadLive && fs.existsSync(backupDir)) {
       moveOrCopyDir(backupDir, liveGroupsDir);
@@ -401,11 +448,23 @@ export class NodeHubService {
               reason: '远端私库目前暂无群组备份，已保留本地数据（如需上传请点击“立即同步”）',
             };
           }
-          if (hadSyncedBefore && localGroups.length > 0) {
-            // Remote intentionally moved to a committed empty snapshot: clear stale local groups
-            // instead of re-queueing and pushing deleted groups back to remote.
-            swapGroupsDirSafely(this.dataDir, null);
-          }
+          const now = new Date().toISOString();
+          const shouldClearLocal = hadSyncedBefore && localGroups.length > 0;
+          const nextSyncState = {
+            repo: this.github.repo,
+            branch: this.github.branch,
+            syncedCommit: inspection.head,
+            syncedDigests: {},
+            pendingPaths: {},
+            emptyRemote: true,
+            lastPullAt: now,
+            lastSyncAt: this.syncMeta.lastSyncAt,
+          };
+          commitRestoreTransaction(this.dataDir, {
+            replacementDir: null,
+            swapDirectory: shouldClearLocal,
+            nextSyncState,
+          });
           this.syncedCommit = inspection.head;
           this.syncedDigests.clear();
           this.pendingPaths.clear();
@@ -415,10 +474,9 @@ export class NodeHubService {
           }
           this.syncMeta.ready = true;
           this.syncMeta.emptyRemote = true;
-          this.syncMeta.lastPullAt = new Date().toISOString();
+          this.syncMeta.lastPullAt = now;
           this.syncMeta.lastError = null;
-          this.#saveSyncState();
-          if (hadSyncedBefore && localGroups.length > 0) {
+          if (shouldClearLocal) {
             this.broadcast({ groupId: '*', kind: 'github_pulled' });
           }
           return { restored: true, emptyRemote: true, emptyRepo: false, pulled: 0 };
@@ -451,10 +509,11 @@ export class NodeHubService {
         return { restored: true, emptyRemote: true, emptyRepo: true, pulled: 0 };
       }
 
-      // Case 3: Remote has group data -> stage, validate, then atomically swap live groups/.
+      // Case 3: Remote has group data -> stage, validate, then atomically commit directory swap + new sync baseline.
       const stageDir = path.join(this.dataDir, `.restore-${process.pid}-${Date.now()}`);
       fs.mkdirSync(stageDir, { recursive: true });
       const nextDigests = new Map();
+      const now = new Date().toISOString();
       try {
         for (const file of inspection.files) {
           const bytes = await this.github.readFile(file.sha);
@@ -469,7 +528,21 @@ export class NodeHubService {
         if (!stageHub.listGroups().length) throw new Error('恢复的群组文件无法读取');
 
         const stageGroupsDir = path.join(stageDir, 'groups');
-        swapGroupsDirSafely(this.dataDir, stageGroupsDir);
+        const nextSyncState = {
+          repo: this.github.repo,
+          branch: this.github.branch,
+          syncedCommit: inspection.head,
+          syncedDigests: Object.fromEntries(nextDigests.entries()),
+          pendingPaths: {},
+          emptyRemote: false,
+          lastPullAt: now,
+          lastSyncAt: this.syncMeta.lastSyncAt,
+        };
+        commitRestoreTransaction(this.dataDir, {
+          replacementDir: stageGroupsDir,
+          swapDirectory: true,
+          nextSyncState,
+        });
       } finally {
         fs.rmSync(stageDir, { recursive: true, force: true });
       }
@@ -479,9 +552,8 @@ export class NodeHubService {
       this.pendingPaths.clear();
       this.syncMeta.ready = true;
       this.syncMeta.emptyRemote = false;
-      this.syncMeta.lastPullAt = new Date().toISOString();
+      this.syncMeta.lastPullAt = now;
       this.syncMeta.lastError = null;
-      this.#saveSyncState();
       this.broadcast({ groupId: '*', kind: 'github_pulled' });
       return { restored: true, emptyRemote: false, pulled: inspection.files.length };
     } catch (error) {

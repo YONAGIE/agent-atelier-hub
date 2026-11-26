@@ -46,7 +46,7 @@ data/
   - 纯新增/更新使用轻量 `base_tree` 增量提交；
   - 当批次包含删除操作（如解散群组）时，为规避 GitHub `POST /git/trees` 在 `base_tree` 下删空嵌套子目录或清空整个仓库返回 HTTP 404 的限制，`src/github-sync.js` 会**不使用 `base_tree` 而是重建完整根 Tree**：完整保留仓库中所有非 `data/` 顶级条目（如用户的 `README.md`）与剩余存活的 `data/` 文件；若整个仓库即将变为 0 文件，则自动写入极轻量的 `data/.hub-keep` 占位文件。
   - 删除最后一个群并推送归零后，远端不再存在任何 `data/groups/*/meta.json`；新实例或旧本地实例再次同步时，已解散的群不会复活。
-- **硬崩溃事务保护（`.hub-swap-tx.json`）**：从私库拉取恢复时，先全部下载到临时 staging 目录并逐文件校验大小和可读性，随后写入 `.hub-swap-tx.json` 事务标记并通过备份目录原子交换 `groups/`。即使进程在 `groups/` 改名为 `.groups-backup-*` 后、写入新目录前被强制终止（如 `SIGKILL` / 断电），下次启动会**在计算任何 `pending` 差异之前**自动按事务日志或孤立备份还原 `groups/`，绝不会把未完成交换误判为「用户删光所有群」而向远端发送删除提交。
+- **硬崩溃统一事务保护（`.hub-swap-tx.json`）**：目录切换与新 `.hub-sync-state.json` 基线落盘封装在同一笔可重放事务（`swapping` → `applying_state` → `committed`）中，**新基线落盘前保留事务记录和 `.groups-backup-*` 备份**。无论进程在目录改名中途（`swapping`）还是目录已切换但新基线未落盘前（`applying_state`）被强制终止，下次启动都会在计算任何 `pending` 差异之前，先按事务日志回滚目录或幂等重放 `nextSyncState` 完成整笔恢复，绝不会出现目录与旧基线错位导致误删远端群或把旧快照误排为本地修改。
 - **手动触发**：群主可在网页左下角 **设置 → 私库同步** 点击：
   - **立即同步**（`POST /api/sync`）：立刻将当前待同步队列推送至 GitHub；
   - **从私库恢复**（`POST /api/sync/pull`）：在无待推变更时，从 GitHub 私库拉取最新全量备份并原子替换当前视图（若远端为空而本地已有群数据，会保护本地数据不被误清空）。

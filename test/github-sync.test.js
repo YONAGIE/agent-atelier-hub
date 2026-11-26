@@ -626,3 +626,131 @@ test('NodeHubService hard-kill crash recovery: interrupted directory swap never 
   recoveredB.dispose();
 });
 
+test('NodeHubService unified replayable tx: crash after directory swap before saving sync baseline when remote has advanced', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const mock = createMockGitHub({ mode: 'zero-commit' });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+
+  const dirPeer = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-tx-peer-'));
+  const dirEmptyCrash = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-tx-empty-'));
+  const dirNonEmptyCrash = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-tx-nonempty-'));
+
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    fs.rmSync(dirPeer, { recursive: true, force: true });
+    fs.rmSync(dirEmptyCrash, { recursive: true, force: true });
+    fs.rmSync(dirNonEmptyCrash, { recursive: true, force: true });
+  });
+
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  };
+
+  // 1. Peer creates group with fixed ID `shared-team` and pushes it.
+  const peer = new NodeHubService({ dataDir: dirPeer, env });
+  await peer.startupSync();
+  await peer.run((hub) => hub.createGroup({ id: 'shared-team', name: '初始版本群', trackTitle: '主线一', goal: 'v1' }));
+  assert.ok(!(await peer.push()).error);
+
+  // Both local instances sync v1 locally so they have old `.hub-sync-state.json` referencing `shared-team`.
+  const instEmpty = new NodeHubService({ dataDir: dirEmptyCrash, env });
+  await instEmpty.startupSync();
+  assert.equal(instEmpty.hub().listGroups().length, 1);
+  instEmpty.dispose();
+
+  const instNonEmpty = new NodeHubService({ dataDir: dirNonEmptyCrash, env });
+  await instNonEmpty.startupSync();
+  assert.equal(instNonEmpty.hub().listGroups().length, 1);
+  instNonEmpty.dispose();
+
+  // 2. Peer deletes `shared-team` (remote becomes committed empty snapshot), then recreates SAME ID `shared-team` (remote advances!).
+  await peer.run((hub) => hub.deleteGroup('shared-team'));
+  const delPush = await peer.push();
+  assert.ok(!delPush.error);
+  const emptyCommitHead = delPush.head;
+
+  await peer.run((hub) => hub.createGroup({ id: 'shared-team', name: '远端重建新群', trackTitle: '主线一', goal: 'v2' }));
+  const v2Push = await peer.push();
+  assert.ok(!v2Push.error);
+  const v2CommitHead = v2Push.head;
+  peer.dispose();
+
+  // Case A (Empty swap crash before baseline write, while remote has already rebuilt `shared-team`!):
+  // Simulate instEmpty swapped live groups/ -> .groups-backup-* (targetEmpty=true), wrote `applying_state` tx with empty nextSyncState,
+  // and crashed BEFORE writing `.hub-sync-state.json` (which still holds old v1 syncedDigests!).
+  const backupEmpty = path.join(dirEmptyCrash, '.groups-backup-77777-1700000000002');
+  fs.renameSync(path.join(dirEmptyCrash, 'groups'), backupEmpty);
+  fs.writeFileSync(path.join(dirEmptyCrash, '.hub-swap-tx.json'), JSON.stringify({
+    state: 'applying_state',
+    backupDir: backupEmpty,
+    replacementDir: null,
+    targetEmpty: true,
+    nextSyncState: {
+      repo: env.GITHUB_SYNC_REPO,
+      branch: env.GITHUB_SYNC_BRANCH,
+      syncedCommit: emptyCommitHead,
+      syncedDigests: {},
+      pendingPaths: {},
+      emptyRemote: true,
+      lastPullAt: new Date().toISOString(),
+      lastSyncAt: null,
+    },
+  }));
+
+  // Reboot instEmpty: MUST replay empty nextSyncState BEFORE pending scan (0 deletions!), then pull rebuilt remote v2 group intact!
+  const rebootEmpty = new NodeHubService({ dataDir: dirEmptyCrash, env });
+  assert.equal((await rebootEmpty.status()).pending, 0, 'Replayed empty baseline must produce 0 pending deletions');
+  const startEmpty = await rebootEmpty.startupSync();
+  assert.equal(startEmpty.restored, true);
+  assert.equal(rebootEmpty.hub().getGroup('shared-team')?.meta?.name, '远端重建新群');
+  assert.equal((await rebootEmpty.status()).pending, 0);
+  // Remote rebuilt group MUST still exist on GitHub untouched!
+  const remoteMeta = JSON.parse(mock.getBranchFiles('main')['data/groups/shared-team/meta.json'].toString('utf8'));
+  assert.equal(remoteMeta.name, '远端重建新群');
+  rebootEmpty.dispose();
+
+  // Case B (Non-empty restore crash after directory swap before baseline write):
+  // Simulate instNonEmpty already swapped v2 files into live `groups/`, recorded `applying_state` with v2 digests,
+  // and crashed BEFORE updating `.hub-sync-state.json` (which still had v1 digests).
+  const v2Files = mock.getBranchFiles('main');
+  const backupNonEmpty = path.join(dirNonEmptyCrash, '.groups-backup-77778-1700000000003');
+  fs.renameSync(path.join(dirNonEmptyCrash, 'groups'), backupNonEmpty);
+  const v2Digests = {};
+  for (const [repoPath, buf] of Object.entries(v2Files)) {
+    if (!repoPath.startsWith('data/groups/')) continue;
+    const rel = repoPath.slice('data/'.length);
+    const target = path.join(dirNonEmptyCrash, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, buf);
+    v2Digests[repoPath] = crypto.createHash('sha256').update(buf).digest('hex');
+  }
+  fs.writeFileSync(path.join(dirNonEmptyCrash, '.hub-swap-tx.json'), JSON.stringify({
+    state: 'applying_state',
+    backupDir: backupNonEmpty,
+    replacementDir: null,
+    targetEmpty: false,
+    nextSyncState: {
+      repo: env.GITHUB_SYNC_REPO,
+      branch: env.GITHUB_SYNC_BRANCH,
+      syncedCommit: v2CommitHead,
+      syncedDigests: v2Digests,
+      pendingPaths: {},
+      emptyRemote: false,
+      lastPullAt: new Date().toISOString(),
+      lastSyncAt: null,
+    },
+  }));
+
+  // Reboot instNonEmpty: MUST replay v2 baseline so restored files are NOT misqueued as local pending modifications!
+  const rebootNonEmpty = new NodeHubService({ dataDir: dirNonEmptyCrash, env });
+  assert.equal((await rebootNonEmpty.status()).pending, 0, 'Replayed v2 baseline must not misqueue restored files as pending');
+  assert.equal(rebootNonEmpty.hub().getGroup('shared-team')?.meta?.name, '远端重建新群');
+  assert.equal(fs.existsSync(backupNonEmpty), false);
+  assert.equal(fs.existsSync(path.join(dirNonEmptyCrash, '.hub-swap-tx.json')), false);
+  rebootNonEmpty.dispose();
+});
+
