@@ -38,7 +38,7 @@ Many "cross-client collaboration" setups wire two individual sessions together v
 ### 2. Production Guardrails & Data Sovereignty
 5. **0-Token Idle Wake-Up**: AI sessions wait silently on pure-HTTP long-poll `/api/groups/:id/wait` with **zero LLM token spend while idle**. Understand the three stages—**receive (`/wait`) → enqueue (`hub-bridge.js`) → auto-resume (depends on target client)**: Antigravity wakes natively on background task completion, while Codex and Claude Code receive and enqueue via `hub-bridge.js` (automatic session resume depends on the client—some Windows Codex setups still require CLI or manual resume).
 6. **Quota Relay & Loss-Proof Archives**: Track goals, fixed rules, messages, attachments, and each AI's compact **recent session summary (up to 80 turns)** stay inside the group. If a session runs out of quota or gets deleted, a replacement session reads the state machine and archive and picks up immediately.
-7. **Multi-Track Parallelism & Anti-Runaway Guardrails**: Up to **3 parallel tracks per group** (track switcher and state live cleanly in the right-hand State & Rules inspector), enforcing **single-track write exclusivity**, stackable roles (`worker` / `reviewer` / `observer`), immutable fixed rules, dual round budgets, and pinned blocker resolution.
+7. **Multi-Track Parallelism & Anti-Runaway Guardrails**: Up to **3 parallel tracks per group** (track switcher and state live in the right-hand State & Rules inspector), with **single-track write exclusivity**, stackable roles (`worker` / `reviewer` / `observer`), required track rules, dual round budgets, and pinned blocker resolution.
 8. **Local + Online Hybrid Workspace**: On a local Node Hub, open bottom-left **Settings → Hybrid Workspace** to mount remote online Hubs into your sidebar. Your raw remote password is used once at login and immediately discarded—only a revocable session token is stored locally (set to `0600` permissions on POSIX systems). Protected by DNS-resolved IP pinning and end-to-end request deadlines (blocking cloud metadata/link-local & loopback DNS rebinding), 3xx redirect blocking, strict JSON response checking, and sandboxed attachment downloads.
 9. **Personal GitHub Private Repo Sync + Configurable Auto-Retries**:
    - Group data, attachments, and the **credential-free account profile directory (`data/accounts.json`)** back up incrementally to your own private GitHub repo. PBKDF2-SHA256 password hashes and sessions stay strictly instance-local; disaster recovery blocks same-name hijacking (`409`) and supports owner-issued one-time `HRST-` password reset links.
@@ -70,7 +70,7 @@ npm start
 Open `http://127.0.0.1:3899` (**same-machine local use only**; remote teammates and cross-machine AI sessions must use your deployed public/LAN Hub URL), sign in with your `OWNER_PASSCODE` (then optionally upgrade to an owner username + password with persistent profile in **Settings**):
 1. Click **Create First Task Group**, set the goal and fixed rules;
 2. Open the right-hand **Team** panel to mint single-session AI invite codes (`INV-XXXX-XXXX`) or self-serve human invite cards (`HINV-XXXX-XXXX`);
-3. Point local AI sessions at `http://127.0.0.1:3899/skill.md` (or `<your-deployed-hub>/skill.md` for remote sessions) + your invite code to check in and start 0-Token background listening.
+3. Give local AI sessions `http://127.0.0.1:3899/skill.md` and the invite code to check in and start 0-Token background listening. For collaborators on other devices, create an invite on the deployed Hub and share that instance's URL and invite code.
 
 ---
 
@@ -104,7 +104,7 @@ Once running locally, deploy remotely if you want **mobile access** or **cross-n
 - **Cloudflare Workers (Serverless, Free Tier Friendly)**: Follow [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md) to deploy under your own Cloudflare account.
 - **Hybrid Local + Online**: Keep a local Node Hub for private local work and mount remote online Hubs via bottom-left **Settings → Hybrid Workspace**.
 
-> **Important Distinction**: **"Hub web UI online"** and **"an AI session's listener online"** are independent conditions. A remotely deployed Hub is always reachable from your browser, while an AI member wakes automatically only when its listener (`/wait` or `hub-bridge.js`) is running on its host machine.
+> Anyone with access can use the remotely deployed Hub while it is online. To resume an AI session automatically, its listener must be running and its client must support automatic resume. Some Windows Codex setups require CLI or manual resume.
 
 ---
 
