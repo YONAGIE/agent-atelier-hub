@@ -309,11 +309,13 @@ export class HubRoomDO extends DurableObject {
     for (const cid of cascadedIds) {
       this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, cid);
     }
+    this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId && c.memberId === memberId);
   }
 
   revokeLegacyHumanPasscodeAndSessions(groupId, memberId) {
     this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ? AND member_id = ?', groupId, memberId);
     this.sql.exec('DELETE FROM human_sessions WHERE group_id = ? AND member_id = ?', groupId, memberId);
+    this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId && c.memberId === memberId);
   }
 
   async redeemHumanInviteCard(code, opts = {}) {
@@ -326,9 +328,10 @@ export class HubRoomDO extends DurableObject {
       }
     }
     const cleanCode = String(code || '').trim().toUpperCase();
+    const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
     let result;
     this.ctx.storage.transactionSync(() => {
-      const card = this.getHumanInviteCard(cleanCode);
+      const card = this.getHumanInviteCard(cleanCode, nowMs);
       if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
       const hub = this.hub();
       const group = hub.getGroup(card.groupId);
@@ -356,7 +359,7 @@ export class HubRoomDO extends DurableObject {
           initialStatus: 'online',
         });
         this.setAccountPasswordHash(acc.accountId, opts.passwordHash);
-        this.consumeHumanInviteCard(cleanCode);
+        this.consumeHumanInviteCard(cleanCode, nowMs);
         result = { groupId: card.groupId, account: acc, member: joined.member };
         return;
       }
@@ -379,7 +382,7 @@ export class HubRoomDO extends DurableObject {
         });
         member = joined.member;
       }
-      this.consumeHumanInviteCard(cleanCode);
+      this.consumeHumanInviteCard(cleanCode, nowMs);
       result = { groupId: card.groupId, account: acc, member };
     });
     this.broadcast({ groupId: result.groupId, kind: 'member_joined' });
@@ -395,6 +398,7 @@ export class HubRoomDO extends DurableObject {
     this.sql.exec('DELETE FROM human_invite_cards WHERE group_id = ?', groupId);
     this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ?', groupId);
     this.sql.exec('DELETE FROM human_sessions WHERE group_id = ?', groupId);
+    this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId);
   }
 
   setAccountPasswordHash(accountId, passwordHash) {
@@ -433,10 +437,12 @@ export class HubRoomDO extends DurableObject {
 
   deleteAccountSession(tokenHash) {
     this.sql.exec('DELETE FROM account_sessions WHERE token = ?', tokenHash);
+    this.closeClients((c) => c.sessionType === 'account' && c.sessionTokenHash === tokenHash);
   }
 
   revokeAccountSessions(accountId) {
     this.sql.exec('DELETE FROM account_sessions WHERE account_id = ?', accountId);
+    this.closeClients((c) => c.sessionType === 'account' && c.accountId === accountId);
   }
 
   createHumanInviteCard({ groupId, isGroupAdmin = false, maxUses = 1, expiresInMinutes = 7 * 24 * 60, createdBy = 'owner' }) {
@@ -482,7 +488,7 @@ export class HubRoomDO extends DurableObject {
     }));
   }
 
-  getHumanInviteCard(code) {
+  getHumanInviteCard(code, nowMs = Date.now()) {
     const clean = String(code || '').trim().toUpperCase();
     const r = first(
       this.sql,
@@ -490,7 +496,7 @@ export class HubRoomDO extends DurableObject {
       clean,
     );
     if (!r) return null;
-    if (r.expires_at <= Date.now()) {
+    if (r.expires_at <= nowMs) {
       this.sql.exec('DELETE FROM human_invite_cards WHERE code = ?', clean);
       return null;
     }
@@ -507,9 +513,9 @@ export class HubRoomDO extends DurableObject {
     };
   }
 
-  consumeHumanInviteCard(code) {
+  consumeHumanInviteCard(code, nowMs = Date.now()) {
     const clean = String(code || '').trim().toUpperCase();
-    const card = this.getHumanInviteCard(clean);
+    const card = this.getHumanInviteCard(clean, nowMs);
     if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
     const nextUsed = card.usedCount + 1;
     if (nextUsed >= card.maxUses) {
@@ -591,6 +597,7 @@ export class HubRoomDO extends DurableObject {
 
   deleteHumanSession(tokenHash) {
     this.sql.exec('DELETE FROM human_sessions WHERE token = ?', tokenHash);
+    this.closeClients((c) => c.sessionType === 'human' && c.sessionTokenHash === tokenHash);
   }
 
   createInvite({ groupId, trackId = null, roles = ['observer'], maxUses = 1, expiresInMinutes = 60, createdBy = 'owner' }) {
@@ -712,6 +719,7 @@ export class HubRoomDO extends DurableObject {
 
   deleteSession(tokenHash) {
     this.sql.exec('DELETE FROM owner_sessions WHERE token = ?', tokenHash);
+    this.closeClients((c) => c.sessionType === 'owner' && c.sessionTokenHash === tokenHash);
   }
 
   allowLogin(address) {
@@ -723,8 +731,34 @@ export class HubRoomDO extends DurableObject {
       RETURNING attempts`, address, window));
   }
 
+  closeClients(predicate) {
+    for (const client of [...this.clients]) {
+      try {
+        if (predicate(client)) client.close();
+      } catch { /* ignore */ }
+    }
+  }
+
+  isClientSessionActive(client) {
+    if (!client) return false;
+    if (client.sessionType === 'human' && client.sessionTokenHash) {
+      return Boolean(this.lookupHumanSession(client.sessionTokenHash));
+    }
+    if (client.sessionType === 'account' && client.sessionTokenHash) {
+      return Boolean(this.lookupAccountSession(client.sessionTokenHash));
+    }
+    if (client.sessionType === 'owner' && client.sessionTokenHash) {
+      return Boolean(this.hasSession(client.sessionTokenHash));
+    }
+    return true;
+  }
+
   canClientReceiveEvent(client, change) {
     if (!change || !client) return false;
+    if (!this.isClientSessionActive(client)) {
+      client.close();
+      return false;
+    }
     if (client.isOwner) return true;
     const targetGid = change.groupId;
     if (!targetGid || targetGid === '*') return true;
@@ -743,7 +777,7 @@ export class HubRoomDO extends DurableObject {
 
   broadcast(change) {
     const data = encoder.encode('event: hub_update\ndata: ' + JSON.stringify({ ...change, ts: new Date().toISOString() }) + '\n\n');
-    for (const client of this.clients) {
+    for (const client of [...this.clients]) {
       if (!this.canClientReceiveEvent(client, change)) continue;
       if (client.controller.desiredSize <= 0) client.close();
       else client.controller.enqueue(data);
@@ -879,7 +913,7 @@ export class HubRoomDO extends DurableObject {
     });
   }
 
-  events(request, { memberId = null, groupId = null, isOwner = false, accountId = null } = {}) {
+  events(request, { memberId = null, groupId = null, isOwner = false, accountId = null, sessionType = null, sessionTokenHash = null } = {}) {
     let client;
     const stream = new ReadableStream({
       start: controller => {
@@ -893,10 +927,18 @@ export class HubRoomDO extends DurableObject {
           }
         };
         const timer = setInterval(() => {
+          if (!this.isClientSessionActive(client)) {
+            close();
+            return;
+          }
           if (memberId) this.humanPresence.set(this.presenceKey(groupId, memberId), Date.now());
           if (controller.desiredSize > 0) controller.enqueue(encoder.encode(': ping\n\n'));
         }, 25_000);
-        client = { controller, timer, close, memberId, groupId: groupId || '*', isOwner: Boolean(isOwner), accountId: accountId || null };
+        client = {
+          controller, timer, close, memberId, groupId: groupId || '*',
+          isOwner: Boolean(isOwner), accountId: accountId || null,
+          sessionType: sessionType || null, sessionTokenHash: sessionTokenHash || null,
+        };
         this.clients.add(client);
         if (memberId) this.touchHumanPresence(groupId, memberId);
         request.signal.addEventListener('abort', close, { once: true });

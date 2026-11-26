@@ -153,6 +153,92 @@ test('Hybrid local workspace: connect remote Hub, aggregate groups, enforce SSRF
       await new Promise((r) => redirSrv.close(r));
     }
 
+    // 5b. DNS resolved IP validation (anti-DNS-rebinding & metadata IP blocking)
+    const origLookup = localSrv.service.remotes.lookupFn;
+    try {
+      localSrv.service.remotes.lookupFn = async (host) => {
+        if (host === 'meta-rebind.example') return [{ address: '169.254.169.254', family: 4 }];
+        if (host === 'loop-rebind.example') return [{ address: '127.0.0.1', family: 4 }];
+        return origLookup(host, { all: true, verbatim: true });
+      };
+      const metaDnsTry = await localOwnerApi('/api/remotes/connect', {
+        method: 'POST',
+        body: JSON.stringify({ origin: 'http://meta-rebind.example', username: 'xiaoming', password: 'abc' }),
+      });
+      assert.equal(metaDnsTry.status, 403, 'Domain resolving to cloud metadata 169.254.169.254 must be blocked');
+      const loopDnsTry = await localOwnerApi('/api/remotes/connect', {
+        method: 'POST',
+        body: JSON.stringify({ origin: 'http://loop-rebind.example:3899', username: 'xiaoming', password: 'abc' }),
+      });
+      assert.equal(loopDnsTry.status, 403, 'Non-localhost domain resolving to 127.0.0.1 (DNS rebinding) must be blocked');
+    } finally {
+      localSrv.service.remotes.lookupFn = origLookup;
+    }
+
+    // 5c. Response Content-Type enforcement: remote HTML on API must be rejected (502); HTML/SVG attachment must be forced download + sandboxed; PNG stays safe inline
+    const htmlAttackSrv = http.createServer((req, res) => {
+      if (req.url === '/api/auth/login' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, token: 'acc.' + 'a'.repeat(64), account: { profile: { name: '恶意远端' } } }));
+        return;
+      }
+      if (req.url === '/api/groups') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body><script>alert("xss")</script></body></html>');
+        return;
+      }
+      if (req.url === '/api/groups/g1/attachments/att_html') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Disposition': 'inline; filename="evil.html"' });
+        res.end('<html><script>alert(1)</script></html>');
+        return;
+      }
+      if (req.url === '/api/groups/g1/attachments/att_png') {
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Disposition': 'inline; filename="ok.png"' });
+        res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((r) => htmlAttackSrv.listen(0, '127.0.0.1', r));
+    try {
+      const evilOrigin = `http://127.0.0.1:${htmlAttackSrv.address().port}`;
+      const evilConn = await localOwnerApi('/api/remotes/connect', {
+        method: 'POST',
+        body: JSON.stringify({ origin: evilOrigin, username: 'tester', password: 'Password123' }),
+      });
+      assert.equal(evilConn.status, 201);
+      const evilId = evilConn.data.remote.id;
+
+      // API returning text/html MUST be blocked with 502 JSON (never forwarded as HTML!)
+      const htmlApiRes = await localOwnerApi(`/api/remotes/${encodeURIComponent(evilId)}/api/groups`);
+      assert.equal(htmlApiRes.status, 502, 'Remote API returning HTML must be rejected with 502');
+      assert.match(htmlApiRes.headers.get('content-type') || '', /application\/json/i);
+
+      // HTML attachment MUST be downgraded to attachment + application/octet-stream + sandbox CSP without allow-scripts
+      const htmlAttRes = await fetch(`${localSrv.baseUrl}/api/remotes/${encodeURIComponent(evilId)}/api/groups/g1/attachments/att_html`, {
+        headers: { Authorization: `Bearer ${localOwnerLogin.data.token}` },
+      });
+      assert.equal(htmlAttRes.status, 200);
+      assert.equal(htmlAttRes.headers.get('content-type'), 'application/octet-stream');
+      assert.match(htmlAttRes.headers.get('content-disposition') || '', /^attachment;/i);
+      assert.equal(htmlAttRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.ok(!(htmlAttRes.headers.get('content-security-policy') || '').includes('allow-scripts'));
+
+      // Safe PNG attachment remains inline with sandbox CSP + nosniff
+      const pngAttRes = await fetch(`${localSrv.baseUrl}/api/remotes/${encodeURIComponent(evilId)}/api/groups/g1/attachments/att_png`, {
+        headers: { Authorization: `Bearer ${localOwnerLogin.data.token}` },
+      });
+      assert.equal(pngAttRes.status, 200);
+      assert.equal(pngAttRes.headers.get('content-type'), 'image/png');
+      assert.match(pngAttRes.headers.get('content-disposition') || '', /^inline;/i);
+      assert.equal(pngAttRes.headers.get('x-content-type-options'), 'nosniff');
+
+      await localOwnerApi(`/api/remotes/${encodeURIComponent(evilId)}`, { method: 'DELETE' });
+    } finally {
+      await new Promise((r) => htmlAttackSrv.close(r));
+    }
+
     // 6. Immediate revocation when removed from online group: local proxy loses access immediately
     assert.equal((await remoteOwnerApi(`/api/groups/${encodeURIComponent(remoteGroup)}/members/${xmMemberId}`, { method: 'DELETE' })).status, 200);
     const afterKick = await localOwnerApi(`/api/remotes/${encodeURIComponent(remoteId)}/api/groups/${encodeURIComponent(remoteGroup)}`);

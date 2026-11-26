@@ -1,8 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import dns from 'node:dns/promises';
 import { randomBytes } from 'node:crypto';
 
 const REMOTES_FILENAME = '.hub-remotes.json';
+const REMOTE_TIMEOUT_MS = 15_000;
+const MAX_REMOTE_RESPONSE_BYTES = 30 * 1024 * 1024;
+const ATTACHMENT_GET_PATTERN = /^\/api\/groups\/[^/]+\/attachments\/[^/]+$/;
+const SAFE_INLINE_ATTACHMENT_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/avif',
+  'text/plain',
+]);
 
 const ALLOWED_REMOTE_ROUTES = [
   { methods: ['GET'], pattern: /^\/api\/auth\/me$/ },
@@ -13,7 +30,7 @@ const ALLOWED_REMOTE_ROUTES = [
   { methods: ['GET', 'POST'], pattern: /^\/api\/groups\/[^/]+\/messages$/ },
   { methods: ['POST'], pattern: /^\/api\/groups\/[^/]+\/read$/ },
   { methods: ['GET', 'POST'], pattern: /^\/api\/groups\/[^/]+\/attachments$/ },
-  { methods: ['GET'], pattern: /^\/api\/groups\/[^/]+\/attachments\/[^/]+$/ },
+  { methods: ['GET'], pattern: ATTACHMENT_GET_PATTERN },
   { methods: ['GET', 'POST'], pattern: /^\/api\/groups\/[^/]+\/invites$/ },
   { methods: ['DELETE'], pattern: /^\/api\/groups\/[^/]+\/invites\/[^/]+$/ },
   { methods: ['GET', 'POST'], pattern: /^\/api\/groups\/[^/]+\/human-invite-cards$/ },
@@ -34,11 +51,65 @@ function writeJsonSecure(filePath, data) {
   try { fs.chmodSync(filePath, 0o600); } catch { /* ignore on Windows */ }
 }
 
+function stripBrackets(hostname) {
+  return String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+}
+
+function isExplicitLoopbackHost(hostname) {
+  const host = stripBrackets(hostname);
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+function extractMappedIpv4(ip) {
+  const lower = stripBrackets(ip);
+  const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(lower);
+  if (dotted && net.isIP(dotted[1]) === 4) return dotted[1];
+  const hexPair = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
+  if (hexPair) {
+    const hi = parseInt(hexPair[1], 16);
+    const lo = parseInt(hexPair[2], 16);
+    if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+      return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+    }
+  }
+  return null;
+}
+
+export function isBlockedIpAddress(rawIp, { allowLoopback = false } = {}) {
+  const ip = stripBrackets(rawIp);
+  if (!ip) return true;
+  const mappedV4 = extractMappedIpv4(ip);
+  if (mappedV4) return isBlockedIpAddress(mappedV4, { allowLoopback });
+
+  const family = net.isIP(ip);
+  if (family === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8 unspecified
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+    if (a >= 224) return true; // multicast & reserved
+    if (a === 127) return !allowLoopback; // 127.0.0.0/8 loopback
+    return false;
+  }
+  if (family === 6) {
+    if (ip === '::' || /^0{1,4}(:0{1,4}){0,7}$/.test(ip)) return true; // unspecified
+    if (ip === '::1' || /^0{0,4}(:0{0,4}){6}:0*1$/.test(ip)) return !allowLoopback; // loopback
+    if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true; // fe80::/10 link-local
+    if (/^f[cd][0-9a-f]{2}:/i.test(ip)) return true; // fc00::/7 unique local
+    if (/^ff[0-9a-f]{2}:/i.test(ip)) return true; // ff00::/8 multicast
+    return false;
+  }
+  return true;
+}
+
 function isBlockedRemoteHost(hostname) {
-  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const host = stripBrackets(hostname);
   if (!host) return true;
-  if (host === '0.0.0.0' || host === '::' || host === 'metadata.google.internal') return true;
-  if (/^169\.254\./.test(host) || /^fe80:/i.test(host) || /^fc00:/i.test(host) || /^fd[0-9a-f]{2}:/i.test(host)) return true;
+  if (host === 'metadata.google.internal' || host.endsWith('.metadata.google.internal')) return true;
+  if (net.isIP(host)) {
+    return isBlockedIpAddress(host, { allowLoopback: isExplicitLoopbackHost(host) });
+  }
   return false;
 }
 
@@ -78,9 +149,146 @@ export function isAllowedRemotePath(method, apiPath) {
   return ALLOWED_REMOTE_ROUTES.some((rule) => rule.methods.includes(cleanMethod) && rule.pattern.test(raw));
 }
 
+function parseBaseMime(headerValue) {
+  return String(headerValue || '').split(';')[0].trim().toLowerCase();
+}
+
+function isJsonContentType(headerValue) {
+  const mime = parseBaseMime(headerValue);
+  return /^application\/(?:[a-z0-9.+-]+\+)?json$/i.test(mime);
+}
+
+function sanitizeDispositionFilename(headerValue) {
+  const raw = String(headerValue || '');
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(raw);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1]).replace(/[\r\n"/\\]/g, '_').trim();
+      if (decoded) return decoded;
+    } catch { /* fallback */ }
+  }
+  const plainMatch = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(raw);
+  if (plainMatch && plainMatch[1]) {
+    const clean = plainMatch[1].replace(/[\r\n"/\\]/g, '_').trim();
+    if (clean) return clean;
+  }
+  return 'attachment.bin';
+}
+
+function encodeRfc5987(name) {
+  const safe = typeof name.toWellFormed === 'function' ? name.toWellFormed() : name;
+  return encodeURIComponent(safe).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+async function resolveAndPinTarget(targetUrl, lookupFn) {
+  const parsed = new URL(targetUrl);
+  const host = stripBrackets(parsed.hostname);
+  if (isBlockedRemoteHost(host)) {
+    throw Object.assign(new Error('远程 Hub 目标地址指向受限制的网段或元数据地址，已拒绝连接'), { status: 400 });
+  }
+  const allowLoopback = isExplicitLoopbackHost(host);
+  const directFamily = net.isIP(host);
+  if (directFamily) {
+    if (isBlockedIpAddress(host, { allowLoopback })) {
+      throw Object.assign(new Error('远程 Hub 目标 IP 不在允许连接范围内，已拒绝连接'), { status: 400 });
+    }
+    return { parsed, address: host, family: directFamily };
+  }
+
+  let resolved;
+  try {
+    resolved = await lookupFn(host, { all: true, verbatim: true });
+  } catch (err) {
+    throw Object.assign(new Error(`无法解析远程 Hub 域名（${host}）：${err.message}`), { status: 502 });
+  }
+  const records = Array.isArray(resolved) ? resolved : (resolved ? [resolved] : []);
+  if (!records.length) {
+    throw Object.assign(new Error(`无法解析远程 Hub 域名（${host}）`), { status: 502 });
+  }
+  for (const rec of records) {
+    if (!rec?.address || isBlockedIpAddress(rec.address, { allowLoopback })) {
+      throw Object.assign(new Error('远程 Hub 域名解析到受限制的内网回环或元数据地址，已拒绝连接'), { status: 403 });
+    }
+  }
+  const picked = records[0];
+  return {
+    parsed,
+    address: picked.address,
+    family: picked.family || net.isIP(picked.address) || 4,
+  };
+}
+
+function sendPinnedRequest(target, { method = 'GET', headers = {}, body = null } = {}) {
+  const { parsed, address, family } = target;
+  const isHttps = parsed.protocol === 'https:';
+  const transport = isHttps ? https : http;
+  const port = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80);
+
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        host: parsed.hostname,
+        port,
+        path: `${parsed.pathname}${parsed.search}`,
+        method,
+        headers: {
+          Host: parsed.host,
+          ...headers,
+        },
+        servername: isHttps && !net.isIP(stripBrackets(parsed.hostname)) ? parsed.hostname : undefined,
+        lookup: (_hostname, opts, cb) => {
+          const callback = typeof opts === 'function' ? opts : cb;
+          if (opts && typeof opts === 'object' && opts.all) {
+            callback(null, [{ address, family }]);
+          } else {
+            callback(null, address, family);
+          }
+        },
+        timeout: REMOTE_TIMEOUT_MS,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > MAX_REMOTE_RESPONSE_BYTES) {
+            res.destroy();
+            reject(Object.assign(new Error('远程 Hub 响应体积超过限制'), { status: 502 }));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const outHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            if (Array.isArray(v)) outHeaders.set(k, v.join(', '));
+            else if (v !== undefined) outHeaders.set(k, String(v));
+          }
+          resolve({
+            status: res.statusCode || 502,
+            headers: outHeaders,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error('远程 Hub 请求超时'), { status: 504 }));
+    });
+    req.on('error', (err) => reject(err));
+    if (body && body.byteLength > 0) {
+      req.write(Buffer.isBuffer(body) ? body : Buffer.from(body));
+    }
+    req.end();
+  });
+}
+
 export class RemoteHubManager {
-  constructor(dataDir) {
+  constructor(dataDir, { lookup = null } = {}) {
     this.filePath = path.join(path.resolve(dataDir), REMOTES_FILENAME);
+    this.lookupFn = typeof lookup === 'function' ? lookup : ((host, opts) => dns.lookup(host, opts));
     this.remotes = this.#load();
   }
 
@@ -123,25 +331,38 @@ export class RemoteHubManager {
       throw Object.assign(new Error('请输入远程 Hub 的账号和密码'), { status: 400 });
     }
 
+    const target = await resolveAndPinTarget(`${cleanOrigin}/api/auth/login`, this.lookupFn);
+    const payload = Buffer.from(JSON.stringify({ username: cleanUser, password: cleanPass }), 'utf8');
     let res;
     try {
-      res = await fetch(`${cleanOrigin}/api/auth/login`, {
+      res = await sendPinnedRequest(target, {
         method: 'POST',
-        redirect: 'manual',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: cleanUser, password: cleanPass }),
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': String(payload.byteLength),
+        },
+        body: payload,
       });
     } catch (err) {
+      if (err.status) throw err;
       throw Object.assign(new Error(`无法连接到远程 Hub（${cleanOrigin}）：${err.message}`), { status: 502 });
     }
     if (res.status >= 300 && res.status < 400) {
       throw Object.assign(new Error('远程 Hub 返回了重定向响应，已为保护凭证自动拦截'), { status: 502 });
     }
-    const text = await res.text();
+    if (!isJsonContentType(res.headers.get('content-type'))) {
+      throw Object.assign(new Error('远程 Hub 登录接口返回了非 JSON 响应，已拒绝连接'), { status: 502 });
+    }
+    const text = res.body.toString('utf8');
     let data = {};
-    try { data = text ? JSON.parse(text) : {}; } catch { /* non-JSON */ }
-    if (!res.ok || !data.token) {
-      throw Object.assign(new Error(data.error || `远程登录失败 (HTTP ${res.status})`), { status: res.status === 401 || res.status === 403 ? res.status : 502 });
+    try { data = text ? JSON.parse(text) : {}; } catch {
+      throw Object.assign(new Error('远程 Hub 登录响应 JSON 解析失败'), { status: 502 });
+    }
+    if (res.status < 200 || res.status >= 300 || !data.token) {
+      throw Object.assign(
+        new Error(data.error || `远程登录失败 (HTTP ${res.status})`),
+        { status: res.status === 401 || res.status === 403 ? res.status : 502 },
+      );
     }
 
     const hostLabel = String(label || '').trim() || new URL(cleanOrigin).host;
@@ -176,9 +397,9 @@ export class RemoteHubManager {
     const [removed] = this.remotes.splice(idx, 1);
     this.#save();
     try {
-      await fetch(`${removed.origin}/api/auth/logout`, {
+      const target = await resolveAndPinTarget(`${removed.origin}/api/auth/logout`, this.lookupFn);
+      await sendPinnedRequest(target, {
         method: 'POST',
-        redirect: 'manual',
         headers: { Authorization: `Bearer ${removed.token}` },
       });
     } catch {
@@ -196,36 +417,81 @@ export class RemoteHubManager {
     }
 
     const targetUrl = `${remote.origin}${apiPath}${search || ''}`;
+    const target = await resolveAndPinTarget(targetUrl, this.lookupFn);
+
     const headers = {
       Authorization: `Bearer ${remote.token}`,
     };
     const ct = request.headers.get('Content-Type');
     if (ct) headers['Content-Type'] = ct;
 
-    const init = { method: cleanMethod, redirect: 'manual', headers };
+    let reqBody = null;
     if (!['GET', 'HEAD'].includes(cleanMethod) && request.body) {
-      init.body = await request.arrayBuffer();
+      reqBody = Buffer.from(await request.arrayBuffer());
+      headers['Content-Length'] = String(reqBody.byteLength);
     }
 
     let upstream;
     try {
-      upstream = await fetch(targetUrl, init);
+      upstream = await sendPinnedRequest(target, { method: cleanMethod, headers, body: reqBody });
     } catch (err) {
+      if (err.status) throw err;
       throw Object.assign(new Error(`远程 Hub 请求失败：${err.message}`), { status: 502 });
     }
     if (upstream.status >= 300 && upstream.status < 400) {
       throw Object.assign(new Error('远程 Hub 返回了重定向响应，已为保护凭证自动拦截'), { status: 502 });
     }
 
-    const outHeaders = new Headers({
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    });
-    for (const h of ['Content-Type', 'Content-Disposition']) {
-      const v = upstream.headers.get(h);
-      if (v) outHeaders.set(h, v);
+    const isAttachmentDownload = cleanMethod === 'GET' && ATTACHMENT_GET_PATTERN.test(apiPath);
+    const upstreamCt = upstream.headers.get('content-type') || '';
+
+    if (isAttachmentDownload) {
+      // Non-2xx attachment errors must never pass through remote HTML to the local Hub origin.
+      if (upstream.status < 200 || upstream.status >= 300) {
+        if (isJsonContentType(upstreamCt)) {
+          return new Response(upstream.body, {
+            status: upstream.status,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            },
+          });
+        }
+        return Response.json(
+          { error: `远程附件获取失败 (HTTP ${upstream.status})` },
+          {
+            status: upstream.status === 401 || upstream.status === 403 || upstream.status === 404 ? upstream.status : 502,
+            headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+          },
+        );
+      }
+
+      const mime = parseBaseMime(upstreamCt);
+      const forceDownload = new URLSearchParams(search || '').get('download') === '1';
+      const safeInline = !forceDownload && SAFE_INLINE_ATTACHMENT_MIMES.has(mime);
+      const fileName = sanitizeDispositionFilename(upstream.headers.get('content-disposition'));
+      const outHeaders = new Headers({
+        'Content-Type': safeInline ? mime : 'application/octet-stream',
+        'Content-Disposition': `${safeInline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeRfc5987(fileName)}`,
+        'Content-Security-Policy': "sandbox; default-src 'none'; form-action 'none'",
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
-    const buf = await upstream.arrayBuffer();
-    return new Response(buf, { status: upstream.status, headers: outHeaders });
+
+    // All non-attachment API routes MUST return JSON (never forward HTML/SVG/JS into local Hub origin).
+    if (upstream.status !== 204 && !isJsonContentType(upstreamCt)) {
+      throw Object.assign(new Error('远程 Hub 返回了非 JSON 响应类型，已为保护本地工作台安全拦截'), { status: 502 });
+    }
+    return new Response(upstream.status === 204 ? null : upstream.body, {
+      status: upstream.status,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   }
 }

@@ -318,7 +318,7 @@ test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), 
     assert.ok(!sseBuf.includes(gA), 'SSE must not leak events for groups the account is not in');
     assert.ok(sseBuf.includes(gB), 'SSE must deliver events for groups the account belongs to');
 
-    // 5. Legacy HM- member upgrades to full account preserving memberId & invitedBy AND revoking old passcode/session
+    // 5. Legacy HM- member upgrades to full account preserving memberId & invitedBy AND revoking old passcode/session & closing open SSE
     const legacyHm = await ownerApi(`/api/groups/${encodeURIComponent(gA)}/human-invites`, {
       method: 'POST', body: JSON.stringify({ name: '旧成员小周', remark: '历史留存' }),
     });
@@ -328,17 +328,78 @@ test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), 
       method: 'POST', body: JSON.stringify({ passcode: legacyHm.data.passcode }),
     });
     const legacyApi = createJsonClient(baseUrl, { Authorization: `Bearer ${legacyLogin.data.token}` });
+
+    // Open an SSE stream using the legacy human session BEFORE upgrading
+    const legacySseRes = await fetch(`${baseUrl}/api/events`, {
+      headers: { Authorization: `Bearer ${legacyLogin.data.token}` },
+    });
+    assert.equal(legacySseRes.status, 200);
+    const legacySseReader = legacySseRes.body.getReader();
+    const legacyFirstChunk = await legacySseReader.read();
+    assert.equal(legacyFirstChunk.done, false);
+
     const upgraded = await legacyApi('/api/auth/upgrade-legacy-member', {
       method: 'POST',
       body: JSON.stringify({ username: 'zhoulegacy', password: 'ZhouPassword123', name: '小周正式版' }),
     });
     assert.equal(upgraded.status, 200);
     assert.equal(upgraded.data.member.memberId, oldMemberId);
+
+    // Emit a new message in Group A after upgrade: old legacy SSE stream MUST be closed and receive ZERO post-upgrade events!
+    await ownerApi(`/api/groups/${encodeURIComponent(gA)}/messages`, {
+      method: 'POST', body: JSON.stringify({ type: 'chat', content: '升级后旧流不可见消息' }),
+    });
+    const drainLegacy = async () => {
+      let rest = '';
+      for (;;) {
+        const { done, value } = await legacySseReader.read();
+        if (done) break;
+        rest += sseDecoder.decode(value, { stream: true });
+      }
+      return rest;
+    };
+    const legacyAfterText = await Promise.race([
+      drainLegacy(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Legacy SSE stream did not close after upgrade')), 2000)),
+    ]);
+    assert.ok(!legacyAfterText.includes('hub_update') || !legacyAfterText.includes('"kind":"message"'),
+      'Closed legacy SSE stream must not deliver post-upgrade group message events');
+
     // Old HM- passcode & old human. session MUST be revoked immediately!
     assert.equal((await anon('/api/auth/login', {
       method: 'POST', body: JSON.stringify({ passcode: legacyHm.data.passcode }),
     })).status, 401, 'Old HM- passcode must be revoked after upgrade');
     assert.equal((await legacyApi(`/api/groups/${encodeURIComponent(gA)}`)).status, 401, 'Old legacy session must be revoked after upgrade');
+
+    // 5b. Invite card expiry / mid-redeem failure MUST share single timestamp or roll back cleanly with zero orphans
+    const edgeCard = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}/human-invite-cards`, {
+      method: 'POST', body: JSON.stringify({ isGroupAdmin: false, maxUses: 1 }),
+    })).data.card.code;
+    const membersBeforeFail = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}`)).data.members.length;
+    const accountsBeforeFail = srv.service.hub().listAccounts().length;
+    const origConsume = srv.service.consumeHumanInviteCard.bind(srv.service);
+    srv.service.consumeHumanInviteCard = () => {
+      throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
+    };
+    try {
+      const failRedeem = await anon('/api/human-invites/redeem', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: edgeCard,
+          mode: 'register',
+          username: 'ghostorphan',
+          password: 'GhostPassword123',
+          name: '幽灵账号',
+        }),
+      });
+      assert.equal(failRedeem.status, 410);
+    } finally {
+      srv.service.consumeHumanInviteCard = origConsume;
+    }
+    assert.equal(srv.service.hub().findAccountByUsername('ghostorphan'), null, 'Failed redeem must not leave orphan account');
+    assert.equal(srv.service.hub().listAccounts().length, accountsBeforeFail, 'Account count must roll back cleanly');
+    assert.equal((await ownerApi(`/api/groups/${encodeURIComponent(gA)}`)).data.members.length, membersBeforeFail, 'Member count must roll back cleanly');
+    assert.equal(Object.keys(srv.service.state.accountCredentials).some((id) => !srv.service.hub().getAccount(id)), false, 'Credentials must not contain orphan entries');
 
     // 6. Verify public accounts.json contains ZERO password hashes or tokens
     const rawAccountsFile = fs.readFileSync(path.join(tmpDir, 'accounts.json'), 'utf8');

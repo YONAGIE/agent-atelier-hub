@@ -104,16 +104,30 @@ function clientAddress(request) {
 
 async function findHumanSession(request, service) {
   for (const token of humanTokens(request)) {
-    const session = await service.lookupHumanSession(hex(await digest(token)));
-    if (session) return session;
+    const tokenHash = hex(await digest(token));
+    const session = await service.lookupHumanSession(tokenHash);
+    if (session) return { ...session, tokenHash };
   }
   return null;
 }
 
 async function findAccountSession(request, service) {
   for (const token of accountTokens(request)) {
-    const session = await service.lookupAccountSession(hex(await digest(token)));
-    if (session) return session;
+    const tokenHash = hex(await digest(token));
+    const session = await service.lookupAccountSession(tokenHash);
+    if (session) return { ...session, tokenHash };
+  }
+  return null;
+}
+
+async function findOwnerSessionHash(request, passcode, service) {
+  if (!passcode) return null;
+  for (const token of ownerTokens(request)) {
+    const [id, signature] = token.split('.');
+    const tokenHash = hex(await digest(token));
+    if (await sameSecret(signature, await signOwnerId(id, passcode)) && await service.hasSession(tokenHash)) {
+      return tokenHash;
+    }
   }
   return null;
 }
@@ -810,7 +824,8 @@ async function handleRequest(request, env, service) {
     });
   }
 
-  const legacyOwner = await isOwner(request, env.OWNER_PASSCODE, service);
+  const legacyOwnerTokenHash = await findOwnerSessionHash(request, env.OWNER_PASSCODE, service);
+  const legacyOwner = Boolean(legacyOwnerTokenHash);
   const rawAccountSession = legacyOwner ? null : await findAccountSession(request, service);
   let accountObj = null;
   if (rawAccountSession) {
@@ -972,11 +987,20 @@ async function handleRequest(request, env, service) {
     if (scopedSession && !owner && !isHumanAuthed && !hasAgentKey) {
       throw new RouteError(403, '单会话凭证请直接轮询所属群的 /messages 与 /state 接口');
     }
+    const sessionType = legacyOwnerTokenHash
+      ? 'owner'
+      : (rawAccountSession ? 'account' : (humanSession ? 'human' : 'agent'));
+    const sessionTokenHash = legacyOwnerTokenHash
+      || rawAccountSession?.tokenHash
+      || humanSession?.tokenHash
+      || null;
     return service.events(request, {
       isOwner: owner || hasAgentKey,
-      accountId: memberAccount ? memberAccount.accountId : null,
+      accountId: memberAccount ? memberAccount.accountId : (accountObj?.accountId || null),
       memberId: owner ? 'owner' : (memberAccount ? memberAccount.accountId : (humanSession ? humanSession.memberId : null)),
       groupId: humanSession ? humanSession.groupId : '*',
+      sessionType,
+      sessionTokenHash,
     });
   }
   if (method === 'POST' && ['/api/sync', '/api/sync/pull'].includes(pathname)) {

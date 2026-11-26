@@ -328,7 +328,10 @@
   .avatar-stack .av-mini:first-child { margin-left: 0; }
 
   /* Slim Track Strip */
-  .track-bar-row { display: flex; align-items: center; gap: 6px; }
+  .state-track-picker { flex-wrap: wrap; margin-bottom: 10px; }
+  .state-track-picker .seg-btn { min-width: 0; max-width: 100%; }
+  .state-track-picker .seg-btn > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+  .state-track-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   .seg-control {
     flex: 1; display: flex; align-items: center; gap: 4px;
     background: var(--bg-subtle); padding: 3px; border-radius: 9px;
@@ -1073,7 +1076,7 @@
   .team-directory :is(.av-wrap,.av), .team-history .av, .msg-row :is(.av-wrap,.av,.msg-meta) { cursor:default; }
   .more-section { display:flex; flex-direction:column; gap:8px; }
   .more-section .card-title { margin-bottom:0; }
-  :is(.team-directory button,.team-invites summary,.insp-tab,.team-mobile-entry,#groupMoreBtn):focus-visible {
+  :is(.team-directory button,.team-invites summary,.state-track-picker .seg-btn,.insp-tab,.team-mobile-entry,#groupMoreBtn):focus-visible {
     outline:2px solid var(--accent); outline-offset:2px;
   }
   @media (max-width:1023px) {
@@ -1190,13 +1193,6 @@
         <button class="icon-btn desktop-only active" id="toggleInspectorBtn" aria-controls="groupInspector" aria-expanded="true" aria-label="右侧面板" title="展开/收起右侧面板"></button>
       </div>
 
-      <!-- Multi-Track Segmented Bar -->
-      <div class="track-bar-row">
-        <div class="seg-control" id="trackSegBar"></div>
-      </div>
-
-      <!-- Visual Pipeline Strip -->
-      <div id="pipelineWrap"></div>
     </header>
 
     <!-- Paused Banner & Pinned Blockers -->
@@ -1627,6 +1623,15 @@ async function silentRefreshNow() {
 function startRealtimeSafetyPoll() {
   if (state.pollTimer) return;
   state.pollTimer = setInterval(silentRefreshNow, 3500);
+}
+
+function reconnectRealtime() {
+  clearTimeout(sseReconnectTimer);
+  if (state.sse) {
+    try { state.sse.close(); } catch { /* ignore */ }
+    state.sse = null;
+  }
+  if (state.authed && !document.hidden) connectRealtime();
 }
 
 function connectRealtime() {
@@ -2080,8 +2085,6 @@ function renderEmptyHubStage() {
   state.lastMsgSig = '';
   $('chatTitle').textContent = 'Agent Atelier Hub';
   $('chatSub').textContent = '空白工作台已就绪';
-  $('trackSegBar').innerHTML = '';
-  $('pipelineWrap').innerHTML = '';
   $('pauseBanner').classList.add('hidden');
   $('blockerDock').classList.add('hidden');
   $('sendBtn').disabled = true;
@@ -2130,7 +2133,7 @@ function renderGroupList() {
           <div class="gt-name">${g._remoteId ? `<span class="chip accent" style="padding:0 5px;font-size:10px;margin-right:4px" title="${esc(g._remoteOrigin)}">${esc(g._remoteLabel || '线上')}</span>` : ''}${esc(g.name)}</div>
           <div class="gt-badges">
             ${unread > 0 ? `<span class="unread-badge" title="${unread} 条未读消息">${unread > 99 ? '99+' : unread}</span>` : ''}
-            ${g.openBlockerCount > 0 ? `<span class="chip rose">${g.openBlockerCount} 卡点</span>` : `<span class="chip">${g.trackCount}/3 线</span>`}
+            ${g.openBlockerCount > 0 ? `<span class="chip rose">${g.openBlockerCount} 卡点</span>` : ''}
           </div>
         </div>
         <div class="gt-preview">${esc(last)}</div>
@@ -2278,6 +2281,7 @@ window.submitAccountProfile = async (isInitFlow) => {
       state.needsOwnerAccountSetup = false;
       state.legacyMemberUpgrade = false;
       state.hasOwnerAccount = true;
+      reconnectRealtime();
     } else {
       const payload = { ...profile };
       const nextPass = $('accNewPass')?.value || '';
@@ -2524,10 +2528,11 @@ function getActiveTrack() {
   return tracks.find((t) => t.id === state.selectedTrackId) || tracks[0] || null;
 }
 
-window.selectTrack = (trackId) => {
+window.selectTrack = (trackId, control) => {
   state.selectedTrackId = trackId;
   renderStage(false);
   renderInspector();
+  if (control?.closest('#modalBody')) closeModal();
 };
 
 function formatShortTime(iso) {
@@ -2641,29 +2646,6 @@ function renderStage(keepScroll) {
     } else {
       pb.classList.add('hidden');
       pb.innerHTML = '';
-    }
-
-    $('trackSegBar').innerHTML = [
-      `<button class="seg-btn ${state.selectedTrackId === 'ALL' ? 'active' : ''}" onclick="selectTrack('ALL')">全部</button>`,
-      ...tracks.map((t) => `
-        <button class="seg-btn ${state.selectedTrackId === t.id ? 'active' : ''}" onclick="selectTrack('${esc(t.id)}')">
-          <span class="dot-ind ${t.status === 'blocked' ? 'blocked' : t.status === 'reviewing' ? 'reviewing' : ''}"></span>
-          <span>${esc(t.title.slice(0, 8))}</span>
-        </button>
-      `),
-    ].join('');
-
-    // Slim 1-line status/rule bar (replaces bulky multi-node pipeline card!)
-    const focusTrk = activeTrk || tracks[0];
-    if (focusTrk) {
-      const stLabel = state.taskStates[focusTrk.status]?.label || focusTrk.status;
-      $('pipelineWrap').innerHTML = `
-        <div class="track-quick-info">
-          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(stLabel)} · 议题 ${focusTrk.currentTopicRound}/${focusTrk.maxTopicRounds} · 总 ${focusTrk.currentTotalRound}/${focusTrk.totalRoundBudget}</span>
-          <span class="chip" style="padding:2px 8px;font-size:11px;flex-shrink:0">${(focusTrk.rules || []).length} 条规则</span>
-        </div>`;
-    } else {
-      $('pipelineWrap').innerHTML = '';
     }
 
     composerMentions.render();
@@ -2939,10 +2921,22 @@ function renderStateInspectorHtml() {
   const totalPct = Math.min(100, Math.round((trk.currentTotalRound / Math.max(1, trk.totalRoundBudget)) * 100));
   const visAtts = (g.state.attachments || []).filter((a) => !a.isAvatar && (!a.trackId || a.trackId === trk.id));
 
+  const trackOptions = [{ id: 'ALL', title: '全部' }, ...g.state.tracks];
+  const trackStatus = state.taskStates[trk.status]?.label || trk.status;
+
   return `
     <div class="card">
+      <div class="seg-control state-track-picker" role="group" aria-label="切换主线">
+        ${trackOptions.map((option) => {
+          const selected = state.selectedTrackId === option.id;
+          return `<button type="button" class="seg-btn ${selected ? 'active' : ''}" aria-pressed="${selected}" data-inspector-track="${esc(option.id)}" onclick="selectTrack(this.dataset.inspectorTrack, this)">
+            ${option.status ? `<span aria-hidden="true" class="dot-ind ${option.status === 'blocked' ? 'blocked' : option.status === 'reviewing' ? 'reviewing' : ''}"></span>` : ''}
+            <span>${esc(option.title)}</span>
+          </button>`;
+        }).join('')}
+      </div>
       <div class="card-title">
-        <span>${esc(trk.title)}</span>
+        <span class="state-track-heading">${esc(trk.title)} <span class="chip">${esc(trackStatus)}</span></span>
         ${isGroupManager() ? `<button class="btn sm secondary" onclick="openTrackEditModal('${esc(trk.id)}')">${ICONS.edit}编辑主线</button>` : ''}
       </div>
       <div style="font-size:13px;color:var(--text-2);margin-bottom:12px">${esc(trk.goal)}</div>
@@ -3332,11 +3326,17 @@ function renderInspector() {
     else content = renderHistoryInspectorHtml();
   }
   if (state.lastInspectorSig === content) return;
-  const focusedPanel = document.activeElement?.closest?.('[data-state-panel]')?.getAttribute('data-state-panel') || null;
+  const body = $('inspectorBody');
+  const active = document.activeElement;
+  const focusedPanel = body.contains(active) && active.matches('[data-state-panel] > summary') ? active.parentElement.dataset.statePanel : null;
+  const focusedTrack = body.contains(active) ? active.dataset.inspectorTrack : null;
   state.lastInspectorSig = content;
-  $('inspectorBody').innerHTML = content;
+  body.innerHTML = content;
   if (focusedPanel) {
-    $('inspectorBody').querySelector(`[data-state-panel="${focusedPanel}"] > summary`)?.focus({ preventScroll: true });
+    body.querySelector(`[data-state-panel="${focusedPanel}"] > summary`)?.focus({ preventScroll: true });
+  }
+  if (focusedTrack) {
+    [...body.querySelectorAll('[data-inspector-track]')].find((button) => button.dataset.inspectorTrack === focusedTrack)?.focus({ preventScroll: true });
   }
 }
 

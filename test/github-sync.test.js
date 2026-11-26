@@ -938,4 +938,44 @@ test('NodeHubService accounts-only backup restore: restores data/accounts.json w
   assert.equal(accs[0].profile.name, '独立群主');
   assert.equal((await svcB.status()).pending, 0, 'Sync baseline must include restored accounts.json with 0 pending');
   svcB.dispose();
+
+  // Rollback test when prior local instance has NO accounts.json and baseline write fails before commit point:
+  // Newly installed accounts.json MUST be removed on rollback (leaving zero leftover accounts.json)!
+  const dirNoPriorAcc = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-acconly-rollback-'));
+  try {
+    assert.equal(fs.existsSync(path.join(dirNoPriorAcc, 'accounts.json')), false);
+    const svcFail = new NodeHubService({
+      dataDir: dirNoPriorAcc,
+      env,
+      txHooks: {
+        writeSyncState() {
+          throw new Error('ENOSPC: simulated baseline write failure during accounts restore');
+        },
+      },
+    });
+    const failed = await svcFail.startupSync();
+    assert.equal(failed.restored, false);
+    assert.equal(fs.existsSync(path.join(dirNoPriorAcc, 'accounts.json')), false,
+      'Rollback must delete newly written accounts.json when no prior accounts.json existed');
+    assert.equal(fs.existsSync(path.join(dirNoPriorAcc, '.hub-swap-tx.json')), false);
+    svcFail.dispose();
+
+    // Hard-crash recovery test when tx was left in 'swapping' with hadLiveAccounts: false
+    fs.writeFileSync(path.join(dirNoPriorAcc, 'accounts.json'), JSON.stringify({ version: 1, accounts: [{ accountId: 'acc_leak' }] }));
+    fs.writeFileSync(path.join(dirNoPriorAcc, '.hub-swap-tx.json'), JSON.stringify({
+      state: 'swapping',
+      txId: 'tx_no_prior_acc',
+      hadLiveGroups: false,
+      hadLiveAccounts: false,
+      backupDir: null,
+      accountsBackupFile: null,
+    }));
+    const svcRecovered = new NodeHubService({ dataDir: dirNoPriorAcc, env });
+    assert.equal(fs.existsSync(path.join(dirNoPriorAcc, 'accounts.json')), false,
+      'recoverInterruptedSwap must delete newly written accounts.json when hadLiveAccounts was false');
+    assert.equal(fs.existsSync(path.join(dirNoPriorAcc, '.hub-swap-tx.json')), false);
+    svcRecovered.dispose();
+  } finally {
+    fs.rmSync(dirNoPriorAcc, { recursive: true, force: true });
+  }
 });

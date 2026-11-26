@@ -161,24 +161,40 @@ export function recoverInterruptedSwap(dataDir) {
       if (backupDir && fs.existsSync(backupDir)) {
         if (fs.existsSync(liveGroupsDir)) fs.rmSync(liveGroupsDir, { recursive: true, force: true });
         moveOrCopyDir(backupDir, liveGroupsDir);
+      } else if (tx.hadLiveGroups === false && fs.existsSync(liveGroupsDir)) {
+        fs.rmSync(liveGroupsDir, { recursive: true, force: true });
       }
       if (accountsBackupFile && fs.existsSync(accountsBackupFile)) {
         fs.rmSync(liveAccountsFile, { force: true });
         moveOrCopyDir(accountsBackupFile, liveAccountsFile);
+      } else if (tx.hadLiveAccounts === false && fs.existsSync(liveAccountsFile)) {
+        fs.rmSync(liveAccountsFile, { force: true });
       }
       fs.rmSync(txPath, { force: true });
       return { recovered: true, action: 'rolled_back_missing_next_state' };
     }
 
     // State is 'swapping' (or corrupt tx): only roll back if baseline was NOT already committed for this tx.
-    if (!isBaselineAlreadyAtOrBeyond(currentState, tx) && ((backupDir && fs.existsSync(backupDir)) || (accountsBackupFile && fs.existsSync(accountsBackupFile)))) {
+    if (
+      !isBaselineAlreadyAtOrBeyond(currentState, tx)
+      && (
+        (backupDir && fs.existsSync(backupDir))
+        || (accountsBackupFile && fs.existsSync(accountsBackupFile))
+        || tx?.hadLiveGroups === false
+        || tx?.hadLiveAccounts === false
+      )
+    ) {
       if (backupDir && fs.existsSync(backupDir)) {
         if (fs.existsSync(liveGroupsDir)) fs.rmSync(liveGroupsDir, { recursive: true, force: true });
         moveOrCopyDir(backupDir, liveGroupsDir);
+      } else if (tx?.hadLiveGroups === false && fs.existsSync(liveGroupsDir)) {
+        fs.rmSync(liveGroupsDir, { recursive: true, force: true });
       }
       if (accountsBackupFile && fs.existsSync(accountsBackupFile)) {
         fs.rmSync(liveAccountsFile, { force: true });
         moveOrCopyDir(accountsBackupFile, liveAccountsFile);
+      } else if (tx?.hadLiveAccounts === false && fs.existsSync(liveAccountsFile)) {
+        fs.rmSync(liveAccountsFile, { force: true });
       }
       cleanupReplacementFiles();
       fs.rmSync(txPath, { force: true });
@@ -258,10 +274,14 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, replacementA
   let baselineCommitted = false;
   let movedOldToBackup = false;
   let movedOldAccountsToBackup = false;
+  let installedReplacementDir = false;
+  let installedReplacementAccounts = false;
   try {
     writeTx(txPath, {
       state: 'swapping',
       txId,
+      hadLiveGroups: hadLive,
+      hadLiveAccounts,
       backupDir: hadLive ? backupDir : null,
       replacementDir: replacementDir ? path.resolve(replacementDir) : null,
       accountsBackupFile: hadLiveAccounts ? accountsBackupFile : null,
@@ -277,6 +297,7 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, replacementA
     }
     if (replacementDir && fs.existsSync(replacementDir)) {
       moveOrCopyDir(replacementDir, liveGroupsDir);
+      installedReplacementDir = true;
     }
     if (hadLiveAccounts) {
       moveOrCopyDir(liveAccountsFile, accountsBackupFile);
@@ -284,11 +305,14 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, replacementA
     }
     if (replacementAccountsFile && fs.existsSync(replacementAccountsFile)) {
       moveOrCopyDir(replacementAccountsFile, liveAccountsFile);
+      installedReplacementAccounts = true;
     }
     if (nextSyncState) {
       writeTx(txPath, {
         state: 'applying_state',
         txId,
+        hadLiveGroups: hadLive,
+        hadLiveAccounts,
         backupDir: hadLive ? backupDir : null,
         replacementDir: null,
         accountsBackupFile: hadLiveAccounts ? accountsBackupFile : null,
@@ -307,10 +331,14 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, replacementA
         if (movedOldToBackup) {
           fs.rmSync(liveGroupsDir, { recursive: true, force: true });
           if (fs.existsSync(backupDir)) moveOrCopyDir(backupDir, liveGroupsDir);
+        } else if (installedReplacementDir) {
+          fs.rmSync(liveGroupsDir, { recursive: true, force: true });
         }
         if (movedOldAccountsToBackup) {
           fs.rmSync(liveAccountsFile, { force: true });
           if (fs.existsSync(accountsBackupFile)) moveOrCopyDir(accountsBackupFile, liveAccountsFile);
+        } else if (installedReplacementAccounts) {
+          fs.rmSync(liveAccountsFile, { force: true });
         }
         fs.rmSync(txPath, { force: true });
       } catch {
@@ -352,7 +380,7 @@ function commitRestoreTransaction(dataDir, { replacementDir = null, replacementA
 }
 
 export class NodeHubService {
-  constructor({ dataDir, env = {}, githubOptions = {}, txHooks = {} } = {}) {
+  constructor({ dataDir, env = {}, githubOptions = {}, txHooks = {}, remoteOptions = {} } = {}) {
     this.runtime = 'node';
     this.dataDir = path.resolve(dataDir || env.HUB_DATA_DIR || path.join(process.cwd(), 'data'));
     this.env = env;
@@ -371,7 +399,7 @@ export class NodeHubService {
     // MUST recover any interrupted directory swap / baseline write BEFORE reading groups or computing pending diffs.
     recoverInterruptedSwap(this.dataDir);
     this.state = this.#loadRuntimeState();
-    this.remotes = new RemoteHubManager(this.dataDir);
+    this.remotes = new RemoteHubManager(this.dataDir, remoteOptions);
     this.hubInstance = core.createHub({ dataDir: this.dataDir });
 
     const persisted = this.#loadSyncState();
@@ -863,6 +891,7 @@ export class NodeHubService {
       delete this.state.memberTokens[`${groupId}::${cid}`];
     }
     this.#saveRuntimeState();
+    this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId && c.memberId === memberId);
   }
 
   revokeLegacyHumanPasscodeAndSessions(groupId, memberId) {
@@ -873,6 +902,7 @@ export class NodeHubService {
       if (v.groupId === groupId && v.memberId === memberId) delete this.state.humanSessions[k];
     }
     this.#saveRuntimeState();
+    this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId && c.memberId === memberId);
   }
 
   async redeemHumanInviteCard(code, opts = {}) {
@@ -884,48 +914,46 @@ export class NodeHubService {
         if (!this.syncMeta.ready) throw unavailable(restored?.error || '正在从 GitHub 私库初始化或恢复，请稍后重试');
       }
     }
-    // Synchronous atomic block (zero awaits) ensures concurrent single-use redeems can never double-grant!
+    // Synchronous atomic block (zero awaits) using ONE shared authorization timestamp + rollback on any failure.
     const cleanCode = String(code || '').trim().toUpperCase();
-    const card = this.getHumanInviteCard(cleanCode);
+    const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+    const card = this.getHumanInviteCard(cleanCode, nowMs);
     if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
     const hub = this.hub();
     if (!hub.getGroup(card.groupId)) throw Object.assign(new Error('目标群组不存在或已解散'), { status: 404 });
 
-    let result;
     if (opts.mode === 'register') {
       if (hub.findAccountByUsername(opts.username)) {
         throw Object.assign(new Error(`账号「${opts.username}」已被占用，若这是你的账号请切换「已有账号登录入群」`), { status: 409 });
       }
-      const acc = hub.createAccount({
-        username: opts.username,
-        role: 'member',
-        profile: { name: opts.displayName, avatar: opts.avatar || null, remark: opts.remark || '' },
-      });
-      const joined = hub.joinGroup(card.groupId, {
-        accountId: acc.accountId,
-        name: acc.profile.name,
-        avatar: acc.profile.avatar,
-        remark: acc.profile.remark || '协作群成员',
-        clientType: 'human',
-        isHuman: true,
-        isGroupAdmin: card.isGroupAdmin,
-        roles: ['worker'],
-        invitedBy: card.createdBy || 'owner',
-        initialStatus: 'online',
-      });
-      this.setAccountPasswordHash(acc.accountId, opts.passwordHash);
-      this.consumeHumanInviteCard(cleanCode);
-      result = { groupId: card.groupId, account: acc, member: joined.member };
-    } else {
-      const acc = hub.getAccount(opts.existingAccountId);
-      if (!acc) throw Object.assign(new Error('账号不存在'), { status: 401 });
-      let member = null;
-      if (acc.role !== 'owner') {
+    } else if (!hub.getAccount(opts.existingAccountId)) {
+      throw Object.assign(new Error('账号不存在'), { status: 401 });
+    }
+
+    // Snapshot pre-redeem files and runtime entries so any mid-operation failure rolls back cleanly without orphans.
+    const accountsPath = path.join(this.dataDir, 'accounts.json');
+    const groupDir = path.join(this.dataDir, 'groups', card.groupId);
+    const groupFiles = ['members.json', 'messages.json', 'state.json'].map((f) => path.join(groupDir, f));
+    const snapFile = (p) => (fs.existsSync(p) ? fs.readFileSync(p) : null);
+    const prevAccountsBytes = snapFile(accountsPath);
+    const prevGroupSnapshots = groupFiles.map((p) => [p, snapFile(p)]);
+    const prevCardSnapshot = { ...card };
+    let createdAccountId = null;
+
+    let result;
+    try {
+      if (opts.mode === 'register') {
+        const acc = hub.createAccount({
+          username: opts.username,
+          role: 'member',
+          profile: { name: opts.displayName, avatar: opts.avatar || null, remark: opts.remark || '' },
+        });
+        createdAccountId = acc.accountId;
         const joined = hub.joinGroup(card.groupId, {
           accountId: acc.accountId,
-          name: acc.profile?.name || acc.username,
-          avatar: acc.profile?.avatar || null,
-          remark: acc.profile?.remark || '协作群成员',
+          name: acc.profile.name,
+          avatar: acc.profile.avatar,
+          remark: acc.profile.remark || '协作群成员',
           clientType: 'human',
           isHuman: true,
           isGroupAdmin: card.isGroupAdmin,
@@ -933,10 +961,46 @@ export class NodeHubService {
           invitedBy: card.createdBy || 'owner',
           initialStatus: 'online',
         });
-        member = joined.member;
+        this.setAccountPasswordHash(acc.accountId, opts.passwordHash);
+        this.consumeHumanInviteCard(cleanCode, nowMs);
+        result = { groupId: card.groupId, account: acc, member: joined.member };
+      } else {
+        const acc = hub.getAccount(opts.existingAccountId);
+        let member = null;
+        if (acc.role !== 'owner') {
+          const joined = hub.joinGroup(card.groupId, {
+            accountId: acc.accountId,
+            name: acc.profile?.name || acc.username,
+            avatar: acc.profile?.avatar || null,
+            remark: acc.profile?.remark || '协作群成员',
+            clientType: 'human',
+            isHuman: true,
+            isGroupAdmin: card.isGroupAdmin,
+            roles: ['worker'],
+            invitedBy: card.createdBy || 'owner',
+            initialStatus: 'online',
+          });
+          member = joined.member;
+        }
+        this.consumeHumanInviteCard(cleanCode, nowMs);
+        result = { groupId: card.groupId, account: acc, member };
       }
-      this.consumeHumanInviteCard(cleanCode);
-      result = { groupId: card.groupId, account: acc, member };
+    } catch (err) {
+      // Roll back accounts.json, group files, credentials, and card state completely
+      try {
+        if (prevAccountsBytes === null) fs.rmSync(accountsPath, { force: true });
+        else fs.writeFileSync(accountsPath, prevAccountsBytes);
+        for (const [p, bytes] of prevGroupSnapshots) {
+          if (bytes === null) fs.rmSync(p, { force: true });
+          else fs.writeFileSync(p, bytes);
+        }
+        if (createdAccountId) delete this.state.accountCredentials[createdAccountId];
+        if (prevCardSnapshot.expiresAt > Date.now()) {
+          this.state.humanInviteCards[cleanCode] = prevCardSnapshot;
+        }
+        this.#saveRuntimeState();
+      } catch { /* best-effort rollback */ }
+      throw err;
     }
 
     this.broadcast({ groupId: result.groupId, kind: 'member_joined' });
@@ -964,6 +1028,7 @@ export class NodeHubService {
       if (v.groupId === groupId) delete this.state.humanSessions[k];
     }
     this.#saveRuntimeState();
+    this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId);
   }
 
   setAccountPasswordHash(accountId, passwordHash) {
@@ -997,6 +1062,7 @@ export class NodeHubService {
   deleteAccountSession(tokenHash) {
     delete this.state.accountSessions[tokenHash];
     this.#saveRuntimeState();
+    this.closeClients((c) => c.sessionType === 'account' && c.sessionTokenHash === tokenHash);
   }
 
   revokeAccountSessions(accountId) {
@@ -1004,6 +1070,7 @@ export class NodeHubService {
       if (v.accountId === accountId) delete this.state.accountSessions[k];
     }
     this.#saveRuntimeState();
+    this.closeClients((c) => c.sessionType === 'account' && c.accountId === accountId);
   }
 
   createHumanInviteCard({ groupId, isGroupAdmin = false, maxUses = 1, expiresInMinutes = 7 * 24 * 60, createdBy = 'owner' }) {
@@ -1039,11 +1106,11 @@ export class NodeHubService {
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
 
-  getHumanInviteCard(code) {
+  getHumanInviteCard(code, nowMs = Date.now()) {
     const clean = String(code || '').trim().toUpperCase();
     const rec = this.state.humanInviteCards[clean];
     if (!rec) return null;
-    if (rec.expiresAt <= Date.now()) {
+    if (rec.expiresAt <= nowMs) {
       delete this.state.humanInviteCards[clean];
       this.#saveRuntimeState();
       return null;
@@ -1052,9 +1119,9 @@ export class NodeHubService {
     return rec;
   }
 
-  consumeHumanInviteCard(code) {
+  consumeHumanInviteCard(code, nowMs = Date.now()) {
     const clean = String(code || '').trim().toUpperCase();
-    const card = this.getHumanInviteCard(clean);
+    const card = this.getHumanInviteCard(clean, nowMs);
     if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
     const nextUsed = card.usedCount + 1;
     if (nextUsed >= card.maxUses) {
@@ -1134,6 +1201,7 @@ export class NodeHubService {
   deleteHumanSession(tokenHash) {
     delete this.state.humanSessions[tokenHash];
     this.#saveRuntimeState();
+    this.closeClients((c) => c.sessionType === 'human' && c.sessionTokenHash === tokenHash);
   }
 
   createInvite({ groupId, trackId = null, roles = ['observer'], maxUses = 1, expiresInMinutes = 60, createdBy = 'owner' }) {
@@ -1239,6 +1307,7 @@ export class NodeHubService {
   deleteSession(tokenHash) {
     delete this.state.ownerSessions[tokenHash];
     this.#saveRuntimeState();
+    this.closeClients((c) => c.sessionType === 'owner' && c.sessionTokenHash === tokenHash);
   }
 
   allowLogin(address) {
@@ -1257,8 +1326,34 @@ export class NodeHubService {
     return true;
   }
 
+  closeClients(predicate) {
+    for (const client of [...this.clients]) {
+      try {
+        if (predicate(client)) client.close();
+      } catch { /* ignore */ }
+    }
+  }
+
+  isClientSessionActive(client) {
+    if (!client) return false;
+    if (client.sessionType === 'human' && client.sessionTokenHash) {
+      return Boolean(this.lookupHumanSession(client.sessionTokenHash));
+    }
+    if (client.sessionType === 'account' && client.sessionTokenHash) {
+      return Boolean(this.lookupAccountSession(client.sessionTokenHash));
+    }
+    if (client.sessionType === 'owner' && client.sessionTokenHash) {
+      return Boolean(this.hasSession(client.sessionTokenHash));
+    }
+    return true;
+  }
+
   canClientReceiveEvent(client, change) {
     if (!change || !client) return false;
+    if (!this.isClientSessionActive(client)) {
+      client.close();
+      return false;
+    }
     if (client.isOwner) return true;
     const targetGid = change.groupId;
     if (!targetGid || targetGid === '*') return true;
@@ -1277,7 +1372,7 @@ export class NodeHubService {
 
   broadcast(change) {
     const data = encoder.encode('event: hub_update\ndata: ' + JSON.stringify({ ...change, ts: new Date().toISOString() }) + '\n\n');
-    for (const client of this.clients) {
+    for (const client of [...this.clients]) {
       if (!this.canClientReceiveEvent(client, change)) continue;
       try {
         if (client.controller.desiredSize <= 0) client.close();
@@ -1418,7 +1513,7 @@ export class NodeHubService {
     });
   }
 
-  events(request, { memberId = null, groupId = null, isOwner = false, accountId = null } = {}) {
+  events(request, { memberId = null, groupId = null, isOwner = false, accountId = null, sessionType = null, sessionTokenHash = null } = {}) {
     let client;
     const stream = new ReadableStream({
       start: controller => {
@@ -1432,11 +1527,19 @@ export class NodeHubService {
           }
         };
         const timer = setInterval(() => {
+          if (!this.isClientSessionActive(client)) {
+            close();
+            return;
+          }
           if (memberId) this.humanPresence.set(this.presenceKey(groupId, memberId), Date.now());
           if (controller.desiredSize > 0) controller.enqueue(encoder.encode(': ping\n\n'));
         }, 25_000);
         timer.unref?.();
-        client = { controller, timer, close, memberId, groupId: groupId || '*', isOwner: Boolean(isOwner), accountId: accountId || null };
+        client = {
+          controller, timer, close, memberId, groupId: groupId || '*',
+          isOwner: Boolean(isOwner), accountId: accountId || null,
+          sessionType: sessionType || null, sessionTokenHash: sessionTokenHash || null,
+        };
         this.clients.add(client);
         if (memberId) this.touchHumanPresence(groupId, memberId);
         request?.signal?.addEventListener('abort', close, { once: true });
