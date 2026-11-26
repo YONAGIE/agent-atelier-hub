@@ -64,9 +64,33 @@ function isDirectLoopback(req) {
   const remote = String(req.socket?.remoteAddress || '');
   const isLoop = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
   if (!isLoop) return false;
-  if (req.headers['x-forwarded-for'] || req.headers['forwarded'] || req.headers['cf-connecting-ip'] || req.headers['x-real-ip']) {
+  const proxyHeaders = [
+    'x-forwarded-for',
+    'x-forwarded-host',
+    'x-forwarded-proto',
+    'forwarded',
+    'cf-connecting-ip',
+    'x-real-ip',
+    'true-client-ip',
+    'via',
+  ];
+  if (proxyHeaders.some((h) => req.headers[h] !== undefined)) {
     return false;
   }
+  const rawHost = String(req.headers.host || '').trim();
+  if (!rawHost) return false;
+  let parsed;
+  try {
+    parsed = new URL(`http://${rawHost}`);
+  } catch {
+    return false;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const allowedHosts = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+  if (!allowedHosts.has(hostname)) return false;
+  const expectedPort = req.socket?.localPort;
+  const headerPort = parsed.port ? Number(parsed.port) : 80;
+  if (!expectedPort || headerPort !== expectedPort) return false;
   return true;
 }
 

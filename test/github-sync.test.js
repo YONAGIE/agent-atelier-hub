@@ -42,6 +42,8 @@ function createMockGitHub({
   let seq = 1;
   let failBlobReadAfter = Infinity;
   let blobReadCount = 0;
+  let currentPrivate = isPrivate;
+  let writeAttempts = 0;
 
   function storeBlob(buf) {
     const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
@@ -99,12 +101,17 @@ function createMockGitHub({
 
     // Repo info
     if (req.method === 'GET' && sub === '') {
-      return send(200, {
+      const repoPayload = {
         full_name: `${owner}/${repo}`,
-        private: isPrivate,
         default_branch: defaultBranch,
         permissions: { pull: true, push: writable },
-      });
+      };
+      if (currentPrivate !== undefined) repoPayload.private = currentPrivate;
+      return send(200, repoPayload);
+    }
+
+    if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
+      writeAttempts += 1;
     }
 
     // Branches list
@@ -226,6 +233,12 @@ function createMockGitHub({
 
   return {
     server,
+    setPrivate(val) {
+      currentPrivate = val;
+    },
+    getWriteAttempts() {
+      return writeAttempts;
+    },
     setFailBlobReadAfter(limit) {
       failBlobReadAfter = limit;
       blobReadCount = 0;
@@ -1022,6 +1035,41 @@ test('GitHubSync: avoids Workers Illegal invocation, retries transient failures 
   });
   await assert.rejects(() => ghPublic.inspect(), /公开仓库|Public/);
   await assert.rejects(() => ghPublic.pushFiles([{ path: 'data/accounts.json', bytes: '{}' }]), /公开仓库|Public/);
+  assert.equal(publicMock.getWriteAttempts(), 0, 'Public repo must be blocked before any write request');
+
+  // 1c. Per-batch re-verification: if the SAME repo flips Private -> Public (or ambiguous metadata) between batch 1 & batch 2,
+  // batch 2 MUST be blocked fail-closed BEFORE uploading any blobs or commits!
+  const flipMock = createMockGitHub({ repo: 'flip-visibility', isPrivate: true, mode: 'zero-commit' });
+  await new Promise((resolve) => flipMock.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => flipMock.server.close(resolve)));
+  const flipOrigin = `http://127.0.0.1:${flipMock.server.address().port}`;
+  const ghFlip = new GitHubSync({
+    GITHUB_SYNC_REPO: 'tester/flip-visibility',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: flipOrigin,
+  });
+  const firstPush = await ghFlip.pushFiles([{ path: 'data/accounts.json', bytes: '{"v":1}' }]);
+  assert.equal(firstPush.changed, 1);
+  const writesAfterBatch1 = flipMock.getWriteAttempts();
+  assert.ok(writesAfterBatch1 > 0);
+
+  // Flip repo from Private to Public on the SAME GitHubSync instance
+  flipMock.setPrivate(false);
+  await assert.rejects(
+    () => ghFlip.pushFiles([{ path: 'data/accounts.json', bytes: '{"v":2}' }]),
+    /公开仓库|Public/,
+  );
+  assert.equal(flipMock.getWriteAttempts(), writesAfterBatch1, 'Batch 2 after repo turned public must perform ZERO write requests');
+
+  // Ambiguous metadata (missing `private` boolean) must also fail-closed with ZERO write requests
+  flipMock.setPrivate(undefined);
+  await assert.rejects(() => ghFlip.inspect(), /无法确认|私有/);
+  await assert.rejects(
+    () => ghFlip.pushFiles([{ path: 'data/accounts.json', bytes: '{"v":3}' }]),
+    /无法确认|私有/,
+  );
+  assert.equal(flipMock.getWriteAttempts(), writesAfterBatch1, 'Ambiguous metadata must fail-closed with ZERO write requests');
 
   // 2. Non-retryable 401 fails fast on 1st attempt without wasting retries
   let authCalls = 0;

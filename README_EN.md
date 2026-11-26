@@ -74,11 +74,11 @@ npm start
 - **Zero third-party npm runtime dependencies**—no `npm install` required;
 - `npm start` checks Node.js ≥ 20, auto-creates an independent `.env` on first run (preserving existing config & data on restarts), checks port availability, and self-checks `/api/health`;
 - Opening `http://127.0.0.1:3899` on a fresh local blank instance launches a **first-run browser setup wizard** to create your owner username & password directly—no need to hunt through `.env`;
-- **No Git installed?** Download a versioned release ZIP (with `.sha256` checksum) from GitHub Releases, unzip, and run `node bin/agent-atelier-hub.js`.
+- **Offline distribution / no Git?** Run `npm run release:zip` from source to build a standalone versioned ZIP (with `.sha256` checksum; once public releases are tagged, it will also be attached to GitHub Releases), unzip, and run `node bin/agent-atelier-hub.js` (release ZIPs omit `test/`).
 
-### Option 3: Docker Compose / Cloudflare Workers Wizard
+### Option 3: Docker Compose / Cloudflare Workers Interactive Wizard
 
-- **Docker (VPS / NAS)**:
+- **Docker (VPS / NAS — uses named volume `hub_data` for persistent storage)**:
   ```bash
   npm run setup && docker compose up -d
   ```
@@ -86,7 +86,7 @@ npm start
   ```bash
   npm run deploy:cf:init
   ```
-  Checks Node ≥ 22.12 and Wrangler login, writes encrypted `OWNER_PASSCODE` and optional private-repo Secrets via stdin, blocks public repos, and deploys (see [Cloudflare Deploy Guide](docs/DEPLOY_CLOUDFLARE.md)).
+  Validates Node ≥ 22.12, Wrangler sign-in, existing Worker status, and private-repo permissions BEFORE writing hidden-input Secrets via stdin and deploying (see [Cloudflare Deploy Guide](docs/DEPLOY_CLOUDFLARE.md)).
 
 > `http://127.0.0.1:3899` is for same-machine local use only. To invite cross-device teammates or cloud-server agents, issue invites from your deployed remote Hub URL.
 

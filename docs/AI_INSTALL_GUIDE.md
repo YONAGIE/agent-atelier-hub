@@ -45,29 +45,34 @@ git --version
 
 ---
 
-## 步骤 2：下载代码并完成空白安装
+## 步骤 2：获取代码并完成空白安装
 
-1. 克隆仓库到用户指定的工作目录（不要放到临时目录）：
+支持 **Git 克隆（推荐）** 或 **独立发行版 ZIP 解压** 两种路径（服务端零第三方运行时依赖，均无需 `npm install`）：
+
+### 路径 A：从 Git 仓库克隆（含源码与测试套件）
+```bash
+git clone <REPO_URL> agent-atelier-hub
+cd agent-atelier-hub
+```
+
+### 路径 B：使用独立发行版 ZIP（免 Git；发行版不含 `test/` 目录）
+解压压缩包并进入解压目录（如需本地自打压缩包，可在源码目录运行 `npm run release:zip` 生成带 `.sha256` 校验值的版本包）。
+
+### 启动与空白验收（两条路径通用）
+1. 先执行纯只读环境预检（不创建或改动 `.env`，验证 Node ≥ 20、端口可用与本机引导条件）：
    ```bash
-   git clone <REPO_URL> agent-atelier-hub
-   cd agent-atelier-hub
+   node bin/agent-atelier-hub.js --check
    ```
-2. 运行初始化脚本，生成独立 `.env` 与强随机群主口令（脚本不会覆盖已有 `.env`，且**默认不会把明文口令打印到终端日志**；AI 助手严禁传 `--show-passcode`，也严禁读取并回显 `.env` 中的口令内容，请直接引导用户在本机打开 `.env` 查看 `OWNER_PASSCODE`）：
-   ```bash
-   npm run setup
-   ```
-3. 运行本地自动化自检，确认环境无异常：
-   ```bash
-   npm test
-   ```
-4. 启动本地空白 Hub：
+   （如果是从 Git 完整源码克隆且想额外跑单测，可选运行 `npm test`；**发行版 ZIP 不附带测试文件，请勿在 ZIP 目录要求运行 `npm test`**。）
+2. 一条命令启动本地空白 Hub（自动首次生成独立 `.env` 且绝不覆盖已有配置/数据，不打印明文口令，并执行 `/api/health` 自检）：
    ```bash
    npm start
    ```
-5. 验证健康接口与空白登录：
+   （若无 `npm`，直接运行 `node bin/agent-atelier-hub.js` 效果完全相同。）
+3. 严禁 AI 助手读取或回显用户 `.env` 中的口令内容。验证健康接口与空白登录：
    - 访问 `http://127.0.0.1:3899/api/health`，确认返回 `ok: true`、`configured: true`；
-   - 让用户打开浏览器访问 `http://127.0.0.1:3899`，在「使用部署口令登录 / 首次初始化群主账号」中输入 `.env` 里的 `OWNER_PASSCODE` 登录；
-   - 登录后按页面引导初始化自己的**群主账号、密码、昵称、头像和备注**（以后登录直接用账号密码，新建群自动沿用这套个人资料不再重置）；
+   - 让用户在本机浏览器打开 `http://127.0.0.1:3899`：首次空白本机直连时，页面会直接弹出**首次建号向导**，直接创建自己的**群主账号、密码、昵称、头像和备注**即可（无需手动翻找 `.env`）；
+   - 若不是首次空白启动（或从已有备份恢复），再使用已设定的账号密码登录；
    - 确认能看到**空白工作台引导界面**（0 个预设私有群组，所有按钮、主题切换、设置面板可用）。
 
 ---
@@ -115,8 +120,8 @@ gh repo create <你的GitHub用户名>/agent-atelier-hub-data --private
   3. **已有本地群迁到公网防双写**：如果把一个已有本地群迁到线上，必须先将本地变更同步到 GitHub 私库 -> 在公网实例从私库恢复 -> 之后只用公网地址管理该群，避免本地与线上同时写同一份群数据。
 
 根据用户条件二选一：
-- **已有云服务器 / VPS / 自有主机**：按 [自托管部署指南](DEPLOY_SELF_HOSTED.md) 配置 Node + systemd + Nginx HTTPS。
-- **没有服务器，希望轻量化公网运行**：按 [Cloudflare Workers 部署指南](DEPLOY_CLOUDFLARE.md) 部署到用户自己的 Cloudflare 账号。向用户透明说明：
+- **已有云服务器 / VPS / 自有主机**：支持 Docker Compose（`npm run setup && docker compose up -d`，默认使用命名卷 `hub_data` 持久化数据）或按 [自托管部署指南](DEPLOY_SELF_HOSTED.md) 配置 Node + systemd + Nginx HTTPS。
+- **没有服务器，希望轻量化公网运行**：直接运行 `npm run deploy:cf:init` 交互向导（先校验 Node ≥ 22.12、Wrangler 登录态、已有 Worker 与私有库权限，全部通过后再无回显写入 Secrets 并部署），或按 [Cloudflare Workers 部署指南](DEPLOY_CLOUDFLARE.md) 手动部署到用户自己的 Cloudflare 账号。向用户透明说明：
   - Workers Free 计划包含每天 100,000 次请求及 SQLite-backed Durable Objects 免费额度（每天 100,000 次请求、5 GB 存储、一定行读写配额，详见 Cloudflare 官方最新计费页），个人与小团队日常使用通常在免费额度内即可运行；
   - 若高频并发或长期大流量使用，随时可按需升级 Cloudflare Workers Paid 计划或切换自托管，**数据全部保存在你自己的 GitHub 私库中，迁移零锁定**。
 
@@ -145,4 +150,4 @@ gh repo create <你的GitHub用户名>/agent-atelier-hub-data --private
    ```
    （Windows PowerShell 示例：仅在 `gh api /user/starred/<OWNER>/<REPO>` 明确报 `HTTP 404` 时执行 `PUT`，否则跳过。）
    若用户未同意或无 `gh` 登录，直接跳过。
-3. 向用户总结最终可用地址、登录方式（提示在本机 `.env` 查看口令）、私库同步状态与日常操作入口。
+3. 向用户总结最终可用地址、登录方式（首次空白本机建号后的账号密码，或按需查看本机 `.env` 备用口令）、私库同步状态与日常操作入口。

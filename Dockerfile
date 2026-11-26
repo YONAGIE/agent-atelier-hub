@@ -14,6 +14,8 @@ RUN mkdir -p /app/data && chown -R node:node /app
 
 USER node
 
+VOLUME ["/app/data"]
+
 ENV HOST=0.0.0.0
 ENV PORT=3899
 ENV HUB_DATA_DIR=/app/data

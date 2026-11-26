@@ -441,6 +441,10 @@ export class NodeHubService {
 
   canLocalBootstrap() {
     if (!this.localBootstrapEnabled || !this.bootstrapState) return false;
+    // Never allow blank-instance wizard while GitHub private-repo restore is pending, running, or failed.
+    if (this.github.enabled && (!this.syncMeta.ready || this.restoring || Boolean(this.syncMeta.lastError))) {
+      return false;
+    }
     if (Date.now() > this.bootstrapState.expiresAt) {
       this.bootstrapState = null;
       return false;
@@ -466,7 +470,7 @@ export class NodeHubService {
   }
 
   bootstrapOwnerAccount({ bootstrapToken, username, passwordHash, name, avatar = null, remark = '' }) {
-    // Synchronous zero-await atomic check + owner creation + bootstrap consumption
+    // Synchronous zero-await atomic check + owner creation + credential persistence with full rollback on failure.
     if (!this.verifyLocalBootstrapToken(bootstrapToken)) {
       throw Object.assign(new Error('首次本机初始化引导已失效或不可用，请使用部署口令或账号密码登录'), { status: 403 });
     }
@@ -475,16 +479,44 @@ export class NodeHubService {
       this.bootstrapState = null;
       throw Object.assign(new Error('当前实例已完成初始化，请直接登录'), { status: 409 });
     }
-    const acc = hub.createAccount({
-      role: 'owner',
-      username,
-      profile: {
-        name: String(name || '').trim() || '群主',
-        avatar: avatar || null,
-        remark: String(remark || '').trim() || '统筹多条主线与最终拍板',
-      },
-    });
-    this.setAccountPasswordHash(acc.accountId, passwordHash);
+
+    const accountsPath = path.join(this.dataDir, 'accounts.json');
+    const prevAccountsBytes = fs.existsSync(accountsPath) ? fs.readFileSync(accountsPath) : null;
+    let createdAccountId = null;
+    let acc;
+    try {
+      acc = hub.createAccount({
+        role: 'owner',
+        username,
+        profile: {
+          name: String(name || '').trim() || '群主',
+          avatar: avatar || null,
+          remark: String(remark || '').trim() || '统筹多条主线与最终拍板',
+        },
+      });
+      createdAccountId = acc.accountId;
+      this.setAccountPasswordHash(acc.accountId, passwordHash);
+    } catch (err) {
+      // Roll back accounts.json and in-memory credential entry so no unrecoverable half-created owner remains
+      // and the bootstrap token stays valid for retry.
+      try {
+        if (prevAccountsBytes === null) {
+          fs.rmSync(accountsPath, { force: true });
+        } else {
+          const tmp = `${accountsPath}.${process.pid}.${randomBytes(3).toString('hex')}.rollback.tmp`;
+          fs.writeFileSync(tmp, prevAccountsBytes);
+          fs.renameSync(tmp, accountsPath);
+        }
+        if (createdAccountId && this.state?.accountCredentials) {
+          delete this.state.accountCredentials[createdAccountId];
+        }
+      } catch {
+        // Best-effort rollback; surface original persistence error.
+      }
+      throw err;
+    }
+
+    // Consume single-use bootstrap credential ONLY after both profile & password hash succeeded durably.
     this.bootstrapState = null;
     if (this.github.enabled) {
       this.#refreshPendingFromDisk();

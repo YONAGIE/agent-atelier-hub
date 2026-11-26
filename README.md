@@ -74,19 +74,19 @@ npm start
 - 服务端**零第三方 npm 运行时依赖**，无需 `npm install`；
 - `npm start` 会自动校验 Node.js ≥ 20、首次自动生成独立 `.env`（重跑保留原有配置与数据）、检查端口占用并执行 `/api/health` 自检；
 - 首次在本机 `http://127.0.0.1:3899` 打开空白实例时，网页会直接引导你创建群主账号密码，无需手动翻找 `.env`；
-- **不想装 Git？** 也可直接下载 GitHub Releases 中的版本压缩包（附 `.sha256` 校验值），解压后运行 `node bin/agent-atelier-hub.js` 即可启动。
+- **不想装 Git / 需要离线分发？** 可在源码目录运行 `npm run release:zip` 生成带 `.sha256` 校验值的独立压缩包（公开版发布后也可直接从 GitHub Releases 下载），解压后运行 `node bin/agent-atelier-hub.js` 即可启动（发行包不含 `test/` 目录）。
 
-### 方式 3：Docker Compose 自托管 / Cloudflare Workers 一键向导
+### 方式 3：Docker Compose 自托管 / Cloudflare Workers 交互向导
 
-- **Docker（VPS / NAS 推荐）**：
+- **Docker（VPS / NAS 推荐，默认使用命名卷 `hub_data` 持久化数据）**：
   ```bash
   npm run setup && docker compose up -d
   ```
-- **Cloudflare Workers（免费档友好，交互式封装）**：
+- **Cloudflare Workers（免费档友好，交互式向导）**：
   ```bash
   npm run deploy:cf:init
   ```
-  自动检查 Node ≥ 22.12 与 Wrangler 登录态、加密写入 `OWNER_PASSCODE` 与可选私库 Secrets 并部署上线（详见 [Cloudflare 部署指南](docs/DEPLOY_CLOUDFLARE.md)）。
+  先校验 Node ≥ 22.12、Wrangler 登录态、已有 Worker 状态与目标私库权限，全部通过后再以无回显 stdin 写入 `OWNER_PASSCODE` 与可选私库 Secrets 并部署（详见 [Cloudflare 部署指南](docs/DEPLOY_CLOUDFLARE.md)）。
 
 > `http://127.0.0.1:3899` 仅限本机同机使用；需要跨设备、拉云端服务器 Agent 或邀请异地队友时，请在远程部署后的地址上发邀请。
 
