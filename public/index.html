@@ -2206,7 +2206,7 @@ function renderGroupList() {
           <div class="gt-name">${g._remoteId ? `<span class="chip accent" style="padding:0 5px;font-size:10px;margin-right:4px" title="${esc(g._remoteOrigin)}">${esc(g._remoteLabel || '线上')}</span>` : ''}${esc(g.name)}</div>
           <div class="gt-badges">
             ${unread > 0 ? `<span class="unread-badge" title="${unread} 条未读消息">${unread > 99 ? '99+' : unread}</span>` : ''}
-            ${g.openBlockerCount > 0 ? `<span class="chip rose">${g.openBlockerCount} 卡点</span>` : ''}
+            ${g.openBlockerCount > 0 ? `<span class="chip rose">${g.openBlockerCount} ${blockerLabel}</span>` : ''}
           </div>
         </div>
         <div class="gt-preview">${esc(last)}</div>
