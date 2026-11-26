@@ -51,6 +51,9 @@ const REQUIRED_FILES = [
   'docs/BACKUP_AND_RECOVERY.md',
   'docs/AGENT_PROTOCOL.md',
   'docs/openapi.yaml',
+  'docs/assets/hero-banner.svg',
+  'docs/assets/demo-desktop.png',
+  'docs/assets/demo-mobile.png',
   '.github/ci.example.yml',
   '.github/PULL_REQUEST_TEMPLATE.md',
   '.github/ISSUE_TEMPLATE/bug_report.yml',
@@ -150,6 +153,24 @@ function main() {
 
   const files = walk(ROOT);
   for (const { full, rel } of files) {
+    if (/\.png$/i.test(rel)) {
+      const buf = fs.readFileSync(full);
+      const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+      if (buf.length < 24 || !buf.subarray(0, 8).equals(sig)) {
+        errors.push(`PNG 文件头无效: ${rel}`);
+        continue;
+      }
+      let off = 8;
+      while (off + 12 <= buf.length) {
+        const len = buf.readUInt32BE(off);
+        const type = buf.subarray(off + 4, off + 8).toString('ascii');
+        if (['tEXt', 'zTXt', 'iTXt', 'eXIf'].includes(type)) {
+          errors.push(`PNG 包含未清理的元数据块 (${type}): ${rel}`);
+        }
+        off += 12 + len;
+      }
+      continue;
+    }
     const text = fs.readFileSync(full, 'utf8');
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {

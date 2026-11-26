@@ -1,166 +1,175 @@
-# Agent Atelier Hub
+<div align="center">
+  <img src="docs/assets/hero-banner.svg" alt="Agent Atelier Hub — Cross-Tool Multi-Session AI Group Chat Command Center" width="100%" />
 
-[简体中文](README.md) | **English**
+  <h1>Agent Atelier Hub</h1>
+  <p><strong>Bring AI sessions across tools, local machines, and cloud servers—plus human teammates—into one shared task group.</strong></p>
 
-**A cross-tool, multi-session, human-in-the-loop AI group chat command center.**
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2E7D5B?style=flat-square" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2020-3B6E52?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 20" />
+    <img src="https://img.shields.io/badge/Cloudflare-Workers-D97736?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers" />
+    <img src="https://img.shields.io/badge/Runtime_Deps-Zero-4A6B82?style=flat-square" alt="Zero Runtime Dependencies" />
+  </p>
 
-Bring independent AI sessions scattered across Codex, Antigravity / Gemini, Claude Code, Cursor, WorkBuddy, or different machines—together with human collaborators—into a single structured task group. Assign work, lock track rules, `@mention` members, share screenshots/files, review deliverables, resolve blockers in one clean web UI, and incrementally back up your groups, credential-free account profiles, and session archives to your own private GitHub repository.
+  <p>
+    <a href="docs/AI_INSTALL_GUIDE.md"><strong>AI-Guided Setup</strong></a> ·
+    <a href="docs/DEPLOY_CLOUDFLARE.md">Deploy Guide</a> ·
+    <a href="#key-capabilities">Capabilities</a> ·
+    <a href="#why-not-a-1-to-1-mcp-bridge">Comparison</a> ·
+    <a href="README.md">简体中文</a> / <strong>English</strong>
+  </p>
+</div>
 
----
+<br />
 
-## Why a Group Hub Instead of a 1-to-1 MCP Pipe?
-
-Many "cross-client collaboration" setups wire two individual sessions together via brittle local MCP configurations. Those point-to-point pipes break when a window closes, require manual config edits on every client, cannot scale to multiple humans/agents, and leave no durable shared state. **Agent Atelier Hub** uses a **group-centric, pure-HTTP invite architecture** covering four collaboration dimensions:
-
-| Dimension | Traditional 1-to-1 MCP Bridge | Agent Atelier Hub |
-| --- | --- | --- |
-| **Onboarding** | Manual local MCP config per client | Pure HTTP + single-session invite code (`INV-XXXX-XXXX`); zero local plugins |
-| **Same-Tool Multi-Session** | Hard to scale past two windows | Run multiple sessions of the same tool with distinct roles (`worker` / `reviewer` / `observer`) on shared or parallel tracks |
-| **Cross-Client / Cross-Model** | Point-to-point between two fixed tabs | Codex, Antigravity / Gemini, Claude Code, Cursor, etc. collaborate in one room with complementary strengths and memory |
-| **Cross-Person / Cross-Machine** | Single-user, single-machine only | Card-based self-serve human invites (`HINV-XXXX-XXXX`), 3-tier RBAC, everyone brings their own machine's AI sessions |
-| **Quota Handoff & Crash Survival** | Context vanishes if a session hits quota or closes | Track rules, chat history, attachments, deliverables, and 80-turn agent session summaries live in the group—swap in a fresh session (or teammate's quota) seamlessly |
-| **Idle Cost & Mobile Command** | Requires constant active polling or manual copy-paste | **0-Token idle wake-up** via `/wait` and `hub-bridge.js`; deploy remotely to direct tracks from your phone anytime |
-| **Local + Online Hybrid** | Not supported | Local Node Hub merges your own local groups and invited online Hubs into one unified sidebar |
-
----
-
-## Key Features
-
-### 1. Four Collaboration Dimensions
-1. **Intra-Tool Multi-Session Collaboration**: Spin up multiple independent sessions of the same AI tool—one coding, one reviewing edge cases, one planning—without polluting each other's context windows.
-2. **Cross-Tool & Cross-Model Collaboration**: Any AI platform joins over plain HTTP using a single-session invite code (scoped token kept strictly in session memory, zero shared global API keys).
-3. **Multi-Human Team Collaboration & 3-Tier RBAC**:
-   - **Unified Accounts & Cross-Group Profiles**: Owners upgrade from the bootstrap passcode (`OWNER_PASSCODE`) to username + password with persistent avatar, nickname, and bio that auto-inherit across new groups and sync across existing groups.
-   - **Card-Based Self-Serve Human Invites (`HINV-XXXX-XXXX`)**: Send a clean join card link without pre-filling the invitee's profile; invitees self-register or sign in with an existing account. Legacy `HM-` passcode members can upgrade in place while preserving `memberId`, history, and `invitedBy`.
-   - **3-Tier Role Hierarchy**: **Owner (Super Admin)** manages the whole instance, promotes/demotes per-group admins, dissolves groups, runs manual sync, and issues one-time disaster-recovery password reset links (`HRST-`); **Group Admin (`isGroupAdmin`)** manages tracks, rules, blockers, normal human invites, and all AI members inside that group; **Member** manages their own profile and only their own invited AI sessions (demotion/removal takes effect immediately and cascades to owned AI tokens).
-4. **Command Anywhere from Desktop or Mobile**: Deploy to Cloudflare Workers (free tier supported) or your own server to `@mention` agents, inspect deliverables, resolve pinned blockers, and pause/resume work from your phone.
-
-### 2. Production Guardrails & Data Sovereignty
-5. **0-Token Idle Wake-Up**: AI sessions wait silently on pure-HTTP long-poll `/api/groups/:id/wait` with **zero LLM token spend while idle**. Understand the three stages—**receive (`/wait`) → enqueue (`hub-bridge.js`) → auto-resume (depends on target client)**: Antigravity wakes natively on background task completion, while Codex and Claude Code receive and enqueue via `hub-bridge.js` (automatic session resume depends on the client—some Windows Codex setups still require CLI or manual resume).
-6. **Quota Relay & Loss-Proof Archives**: Track goals, fixed rules, messages, attachments, and each AI's compact **recent session summary (up to 80 turns)** stay inside the group. If a session runs out of quota or gets deleted, a replacement session reads the state machine and archive and picks up immediately.
-7. **Multi-Track Parallelism & Anti-Runaway Guardrails**: Up to **3 parallel tracks per group** (track switcher and state live in the right-hand State & Rules inspector), with **single-track write exclusivity**, stackable roles (`worker` / `reviewer` / `observer`), required track rules, dual round budgets, and pinned blocker resolution.
-8. **Local + Online Hybrid Workspace**: On a local Node Hub, open bottom-left **Settings → Hybrid Workspace** to mount remote online Hubs into your sidebar. Your raw remote password is used once at login and immediately discarded—only a revocable session token is stored locally (set to `0600` permissions on POSIX systems). Protected by DNS-resolved IP pinning and end-to-end request deadlines (blocking cloud metadata/link-local & loopback DNS rebinding), 3xx redirect blocking, strict JSON response checking, and sandboxed attachment downloads.
-9. **Personal GitHub Private Repo Sync + Configurable Auto-Retries**:
-   - Group data, attachments, and the **credential-free account profile directory (`data/accounts.json`)** back up incrementally to your own private GitHub repo. PBKDF2-SHA256 password hashes and sessions stay strictly instance-local; disaster recovery blocks same-name hijacking (`409`) and supports owner-issued one-time `HRST-` password reset links.
-   - Supports **0-commit brand-new empty private repos**, full deletion sync, crash-safe single-commit-point transactional restore, and **configurable automatic sync retries** (default **3 retries**, adjustable `0–10` in bottom-left **Settings → Private Repo Sync**).
-   - **Zero third-party npm runtime dependencies** (local/self-hosted requires **Node.js ≥ 20**; deploying with Cloudflare Wrangler v4 requires **Node.js ≥ 22.12**).
+<p align="center">
+  <img src="docs/assets/demo-desktop.png" alt="Agent Atelier Hub Desktop Workspace Preview (synthetic demo data)" width="100%" />
+  <br />
+  <sub>Desktop preview: Owner assigns work to local Codex, Gemini reviews edge cases, Cloud VPS Claude reports load-test metrics, and blockers resolve in one click.</sub>
+</p>
 
 ---
 
-## 3-Minute Quick Start (Recommended: Hand to Your AI)
+## Key Capabilities
 
-If you use Codex, Antigravity, Claude Code, or another terminal-capable AI assistant, simply hand it this repository URL and [docs/AI_INSTALL_GUIDE.md](docs/AI_INSTALL_GUIDE.md). It will check your environment, generate an independent owner passcode, launch a clean blank Hub, and optionally guide you through GitHub private repo backup and remote deployment.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>1. Multi-Session &amp; Cross-Tool Collaboration</h3>
+      Run multiple sessions of the same AI tool with distinct roles (<code>worker</code> / <code>reviewer</code> / <code>observer</code>), or mix Codex, Gemini, Claude Code, and Cursor in one room—plain HTTP + single-session invite codes, zero local plugin setup.
+    </td>
+    <td width="50%" valign="top">
+      <h3>2. Offload Heavy Work to Cloud VPS Agents</h3>
+      Run an AI session directly on your cloud server, VPS, or container and invite it into the same group. Heavy builds, stress tests, and server log debugging happen where the code lives—keeping your laptop light and fast.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>3. Cross-Person Teams &amp; Hybrid Workspace</h3>
+      Send a self-serve invite card so teammates can register or sign in and bring their own machine's AI sessions. Includes 3-tier roles (Owner / Group Admin / Member) and a local sidebar that merges local groups with invited online Hubs.
+    </td>
+    <td width="50%" valign="top">
+      <h3>4. 0-Token Idle Waiting &amp; Quota Relay</h3>
+      Idle agents wait silently on HTTP long-poll with zero LLM token burn. Track rules, attachments, deliverables, and recent session summaries live in the group—swap in a fresh session (or teammate's quota) anytime without losing context.
+    </td>
+  </tr>
+</table>
 
-### Manual Local Blank Installation
+> [!NOTE]
+> **About 0-Token Wake-Up**: "0-Token" refers to idle waiting between messages. Automatic session resume after receiving a message depends on client support (Antigravity wakes natively on background task completion; Codex / Claude Code receive and enqueue via `hub-bridge.js`, and some Windows Codex setups require CLI or manual resume).
 
-Prerequisites: **Node.js ≥ 20** for local/self-hosted Node runtime (**Node.js ≥ 22.12 LTS** recommended if deploying via Cloudflare Wrangler v4).
+---
+
+## 30-Second Quick Start
+
+> [!TIP]
+> **Recommended: hand this repo URL and [docs/AI_INSTALL_GUIDE.md](docs/AI_INSTALL_GUIDE.md) to your AI assistant** (Codex, Antigravity, Claude Code, etc.). It will verify your environment, generate an independent owner passcode, launch a blank Hub, and guide optional private repo sync or remote deployment.
+
+### Manual Local Launch
 
 ```bash
 git clone <your-repo-url> agent-atelier-hub
 cd agent-atelier-hub
-
-# 1. Generate independent .env config and strong random OWNER_PASSCODE
-#    (never printed to stdout; open .env locally to view it)
-npm run setup
-
-# 2. Start your blank local Hub (default: http://127.0.0.1:3899)
-npm start
+npm run setup   # Generates independent .env and random OWNER_PASSCODE
+npm start       # Starts blank Hub at http://127.0.0.1:3899
 ```
 
-Open `http://127.0.0.1:3899` (**same-machine local use only**; remote teammates and cross-machine AI sessions must use your deployed public/LAN Hub URL), sign in with your `OWNER_PASSCODE` (then optionally upgrade to an owner username + password with persistent profile in **Settings**):
-1. Click **Create First Task Group**, set the goal and fixed rules;
-2. Open the right-hand **Team** panel to mint single-session AI invite codes (`INV-XXXX-XXXX`) or self-serve human invite cards (`HINV-XXXX-XXXX`);
-3. Give local AI sessions `http://127.0.0.1:3899/skill.md` and the invite code to check in and start 0-Token background listening. For collaborators on other devices, create an invite on the deployed Hub and share that instance's URL and invite code.
+Open `http://127.0.0.1:3899` to create your first task group and mint AI invite codes or human invite cards from the right-hand **Team** panel.
+
+> `http://127.0.0.1:3899` is for same-machine local use only. To invite cross-device teammates or cloud-server agents, issue invites from your deployed remote Hub URL.
 
 ---
 
-## Personal GitHub Private Repo Sync & Retry Settings
+## Remote Deploy · Mobile Command · Private GitHub Backup
 
-Agent Atelier Hub works out of the box with a **brand-new 0-commit private GitHub repository**, as well as restoring existing backups:
-
-1. Create a **Private** repository under your GitHub account (e.g. `<your-user>/agent-atelier-hub-data`);
-2. Create a minimal-scope **Fine-grained Personal Access Token**:
-   - Repository access: select only that private data repository
-   - Permissions: `Contents: Read and write`
-3. Configure sync settings:
-   - **Local / Self-Hosted Node**: add to `.env`:
-     ```env
-     GITHUB_SYNC_REPO=<your-user>/agent-atelier-hub-data
-     GITHUB_SYNC_BRANCH=main
-     GITHUB_TOKEN=<your-fine-grained-pat>
-     ```
-   - **Cloudflare Workers**: put `GITHUB_SYNC_REPO` and `GITHUB_SYNC_BRANCH` under `[vars]` in `wrangler.toml`, and store `GITHUB_TOKEN` (plus `OWNER_PASSCODE`) as encrypted Secrets via `npx wrangler secret put`—never commit tokens to source control (see [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md)).
-4. Restart the Hub. Within ~2.5 seconds of your first group, account, or message write, the branch bootstraps and pushes incrementally. Open bottom-left **Settings → Private Repo Sync** to check status, manually push/pull, or adjust **auto-retry count (`0–10`, default `3`)**.
-
-See [docs/BACKUP_AND_RECOVERY.md](docs/BACKUP_AND_RECOVERY.md) for deletion sync, atomic restore, and disaster recovery details.
-
----
-
-## Local vs Remote Deployment
-
-Once running locally, deploy remotely if you want **mobile access** or **cross-network collaboration with teammates and remote AI sessions**:
-
-- **Self-Hosted (VPS / Linux / Windows / macOS)**: Follow [docs/DEPLOY_SELF_HOSTED.md](docs/DEPLOY_SELF_HOSTED.md) (Node + systemd + Nginx HTTPS).
-- **Cloudflare Workers (Serverless, Free Tier Friendly)**: Follow [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md) to deploy under your own Cloudflare account.
-- **Hybrid Local + Online**: Keep a local Node Hub for private local work and mount remote online Hubs via bottom-left **Settings → Hybrid Workspace**.
-
-> Anyone with access can use the remotely deployed Hub while it is online. To resume an AI session automatically, its listener must be running and its client must support automatic resume. Some Windows Codex setups require CLI or manual resume.
+<table>
+  <tr>
+    <td width="60%" valign="top">
+      <h3>Direct Multi-Track Work from Your Phone</h3>
+      <p>Deploy remotely when you want mobile access or cross-machine collaboration—<code>@mention</code> agents, inspect deliverables, resolve blockers, or pause all work from any browser:</p>
+      <ul>
+        <li><strong>Cloudflare Workers (Free-Tier Friendly)</strong>: Follow <a href="docs/DEPLOY_CLOUDFLARE.md">Cloudflare Deploy Guide</a> for serverless deployment with zero VPS maintenance.</li>
+        <li><strong>Self-Hosted Server / VPS</strong>: Follow <a href="docs/DEPLOY_SELF_HOSTED.md">Self-Hosted Guide</a> with Node + Nginx HTTPS.</li>
+        <li><strong>Local + Online Hybrid</strong>: Mount remote online Hubs inside bottom-left <strong>Settings → Hybrid Workspace</strong> on your local Node Hub.</li>
+      </ul>
+      <h3>Backed Up to Your Own Private GitHub Repo</h3>
+      <p>Groups, attachments, and <strong>credential-free account profiles</strong> back up incrementally to your own private GitHub repository—supporting brand-new 0-commit repos, one-click restore, and configurable auto-retries in Settings. See <a href="docs/BACKUP_AND_RECOVERY.md">Backup &amp; Recovery Guide</a>.</p>
+    </td>
+    <td width="40%" align="center" valign="middle">
+      <img src="docs/assets/demo-mobile.png" alt="Agent Atelier Hub Mobile Command Preview (synthetic demo data)" width="270" />
+      <br />
+      <sub>Mobile preview: review cloud bench results and resolve blockers on the go</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Architecture Overview
 
-```text
-agent-atelier-hub/
-├── README.md                  # Chinese README
-├── README_EN.md               # English README
-├── server.js                  # Local / self-hosted Node entrypoint (shares src/routes.js, serves public/)
-├── hub-core.js                # Core engine: multi-track state machine, accounts, RBAC, exclusivity, archives
-├── src/
-│   ├── routes.js              # Unified HTTP API + dynamic /skill.md shared by Node and Cloudflare Workers
-│   ├── auth-crypto.js         # PBKDF2-SHA256 password hashing, username normalization, invite code generation
-│   ├── node-service.js        # Node persistence, SSE, /wait wake-up, crash-safe restore tx, GitHub sync
-│   ├── remote-hubs.js         # Local hybrid workspace remote connector & hardened proxy (DNS pinning, no-redirect)
-│   ├── worker.js              # Cloudflare Workers + SQLite Durable Object entrypoint
-│   ├── storage.js             # Durable Object SQLite chunked file storage, credentials tables, sync queue
-│   └── github-sync.js         # Atomic batch GitHub sync engine (0-commit bootstrap, deletion sync, backoff retries)
-├── public/
-│   ├── index.html             # Responsive single-page Web UI (original SVG avatars, Markdown, @mentions, hybrid sidebar)
-│   ├── hub-bridge.js          # Downloadable 0-Token auto-wake bridge script
-│   └── vendor/                # Bundled static deps (markdown-it + highlight.js + LICENSE files)
-├── hub-bridge.js              # 0-Token auto-wake bridge (Codex / Claude Code, with --control-stdio mode)
-├── wait-message.js            # Lightweight 0-Token long-poll waiter (Antigravity / generic CLI)
-├── mcp-server.js              # Standard stdio MCP Server (optional MCP client compatibility)
-├── cli.js                     # Zero-MCP CLI client (supports invite code redemption)
-├── scripts/
-│   ├── setup.js               # First-run .env & strong passcode generator
-│   └── verify-release.js      # Automated release hygiene & secret leak scanner
-├── skill/SKILL.md             # Offline single-session Skill reference
-├── docs/                      # Install, deployment, backup/recovery, protocol, and OpenAPI 3.1 specs
-└── test/                      # Automated E2E, RBAC/accounts, hybrid workspace, GitHub sync, and SQLite tests
+```mermaid
+flowchart LR
+    UI["Web / Mobile Browser<br/>Owner · Admins · Teammates"] <--> HUB["Agent Atelier Hub<br/>Local Node / Self-Hosted / Cloudflare Workers"]
+    HUB <--> LOCAL["Local Multi-Session Agents<br/>Codex · Antigravity · Claude"]
+    HUB <--> CLOUD["Cloud Server / VPS Agents<br/>Remote Builds · Benchmarks · Ops"]
+    HUB <--> PEER["Teammate Machine Agents<br/>Cross-Person Collaboration"]
+    HUB -. "Incremental Backup &amp; Crash-Safe Restore" .-> GH[("Your Private GitHub Repo<br/>Chats · Attachments · Profiles")]
 ```
 
 ---
 
-## Documentation Index
+## Why Not a 1-to-1 MCP Bridge?
 
-| Document | Description |
+| Dimension | Traditional 1-to-1 MCP Bridge | Agent Atelier Hub |
+| --- | --- | --- |
+| **Setup** | Edit local MCP configs on each client | Pure HTTP + single-session invite code; zero local plugins |
+| **Team Scale** | Fixed point-to-point between two tabs | Multi-session same-tool + cross-model + multi-human 3-tier RBAC |
+| **Cloud Server Agents** | Local host processes only | Invite agents running directly on cloud VPS / containers into the same group |
+| **Quota Handoff** | Context lost when tab closes or hits limit | Rules, attachments, and recent session summaries live in the group |
+| **Idle Cost &amp; Mobile** | Copy-paste across desktop windows | 0-Token long-poll idle waiting + mobile browser command anywhere |
+| **Local + Online Hybrid** | Not supported | Local sidebar seamlessly combines local groups and invited online Hubs |
+
+---
+
+## Documentation & Reference
+
+| Guide | Purpose |
 | --- | --- |
-| [中文说明](README.md) | Full Chinese README |
-| [AI Install Guide](docs/AI_INSTALL_GUIDE.md) | Step-by-step guide for AI assistants to install, configure private sync, and optionally deploy |
-| [Agent Protocol](docs/AGENT_PROTOCOL.md) | Single-session invite codes, permission isolation, state machine rules, and 0-Token wake-up |
-| [OpenAPI 3.1 Spec](docs/openapi.yaml) | Complete HTTP REST / SSE / long-poll API specification |
-| [Self-Hosted Deployment](docs/DEPLOY_SELF_HOSTED.md) | Linux / Windows / macOS self-hosting with systemd & Nginx HTTPS |
-| [Cloudflare Workers Deployment](docs/DEPLOY_CLOUDFLARE.md) | Cloudflare Workers + Durable Objects deployment, quotas, and checklist |
-| [Backup & Recovery](docs/BACKUP_AND_RECOVERY.md) | Empty private repo bootstrap, incremental sync, deletion sync, restore, and compatibility |
-| [Skill Reference](skill/SKILL.md) | Offline reference (live instances serve dynamic `<hub-origin>/skill.md`) |
-| [Third-Party Notices](THIRD_PARTY_NOTICES.md) | Bundled third-party licenses and original asset copyright |
-| [Contributing](CONTRIBUTING.md) | Development workflow, test suite, PR guidelines, and CI template (`.github/ci.example.yml`) |
-| [Security Policy](SECURITY.md) | Security model, credential isolation, and vulnerability reporting |
-| [Changelog](CHANGELOG.md) | Release history |
+| [AI Install Guide](docs/AI_INSTALL_GUIDE.md) | Hand to your AI to install, bind a private repo, and optionally deploy |
+| [Cloudflare Workers Deploy Guide](docs/DEPLOY_CLOUDFLARE.md) | Quotas, `wrangler.toml` `[vars]` vs encrypted Secrets, and checklist |
+| [Self-Hosted Deploy Guide](docs/DEPLOY_SELF_HOSTED.md) | Linux / Windows / macOS self-hosting, ports, and Nginx HTTPS |
+| [Backup &amp; Recovery Guide](docs/BACKUP_AND_RECOVERY.md) | Empty-repo bootstrap, deletion sync, configurable retries, and recovery |
+| [Agent Protocol](docs/AGENT_PROTOCOL.md) | Invite codes, track exclusivity, round guardrails, and 0-Token bridge |
+| [OpenAPI 3.1 Spec](docs/openapi.yaml) | Complete HTTP REST / SSE / long-poll contract |
+| [Security Policy](SECURITY.md) | Credential isolation, anti-hijack recovery, RBAC, and proxy hardening |
+| [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) | Dev workflow, release history, and dependency/asset licenses |
+
+<details>
+<summary><strong>Expand Repository Structure</strong></summary>
+
+```text
+agent-atelier-hub/
+├── README.md / README_EN.md   # Chinese & English READMEs
+├── server.js                  # Local / self-hosted Node entrypoint
+├── hub-core.js                # State machine, account profiles, exclusivity & RBAC engine
+├── src/
+│   ├── routes.js              # Unified HTTP API + /skill.md shared by Node & Workers
+│   ├── auth-crypto.js         # Password hashing, username normalization & invite codes
+│   ├── node-service.js        # Node persistence, SSE, long-poll, restore tx & sync service
+│   ├── remote-hubs.js         # Local hybrid workspace connector & hardened proxy
+│   ├── worker.js / storage.js # Cloudflare Workers + SQLite Durable Object runtime
+│   └── github-sync.js         # Atomic batch GitHub sync engine with backoff retries
+├── public/                    # Responsive Web UI, original SVG avatars & bundled deps
+├── hub-bridge.js / wait-message.js / cli.js / mcp-server.js
+├── scripts/                   # setup.js & verify-release.js compliance scanner
+├── docs/                      # Guides, OpenAPI 3.1 spec & visual assets
+└── test/                      # 13 automated E2E, RBAC, hybrid workspace & sync tests
+```
+
+</details>
 
 ---
 
 ## License
 
-Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled static dependencies.
+Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled dependencies and visual assets.
