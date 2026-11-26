@@ -149,3 +149,24 @@ git pull
 npm test
 sudo systemctl restart agent-atelier-hub
 ```
+
+---
+
+## 7. 可选：Docker Compose 容器部署（仅限已有 Docker 的服务器 / NAS）
+
+> **普通 Windows / macOS 个人用户不需要安装 Docker**，直接在电脑上装 Node.js 并运行 `node bin/agent-atelier-hub.js` 或 `npm start` 即可。本节仅面向已经在 Linux 服务器或 NAS 上使用 Docker 管理服务的用户。
+
+1. 先生成独立 `.env` 配置（包含随机群主口令与可选私库配置）：
+   ```bash
+   npm run setup
+   ```
+2. 启动容器（默认绑定宿主机 `127.0.0.1:3899` 供 Nginx / Caddy 反向代理，并使用命名卷 `hub_data:/app/data` 持久化数据，自动保留镜像内 UID 1000 `node` 用户写权限）：
+   ```bash
+   docker compose up -d
+   ```
+3. 查看健康状态与日志：
+   ```bash
+   docker compose ps
+   docker compose logs -f
+   ```
+4. 如需改为宿主机目录挂载（例如 `./data:/app/data`），请在 Linux 宿主机上先执行 `chown -R 1000:1000 ./data` 以确保容器内非 root 用户可写入。

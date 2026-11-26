@@ -12,7 +12,7 @@
   </p>
 
   <p>
-    <a href="#30-秒快速开始"><strong>30 秒快速开始</strong></a> ·
+    <a href="#本机快速开始"><strong>本机快速开始</strong></a> ·
     <a href="#典型工作流">典型工作流</a> ·
     <a href="#ai-客户端接入与唤醒支持">客户端矩阵</a> ·
     <a href="#远程部署--手机指挥--个人私库备份">部署与备份</a> ·
@@ -55,19 +55,25 @@
 
 ## 本机快速开始
 
-Windows 或 macOS 用户装好 **Node.js ≥ 20**，在 GitHub 仓库点 **Code → Download ZIP**，解压到自己的电脑。在解压目录运行：
+> Windows / macOS 本机使用**只需要 Node.js ≥ 20**——无需 `npm install`，无需 Docker，也无需先建 GitHub 私库或云服务器；数据全部留在本机，有备份或手机访问需求时再按需开启。
 
-```sh
-node bin/agent-atelier-hub.js
-```
+### 方式 1：丢给你的 AI 帮装（最省事）
 
-打开终端提示的本机地址（默认 `http://127.0.0.1:3899`），创建群主账号，就能进入空白工作台。本机启动只需要 Node.js，配置和数据会留在本机。
-
-也可以把仓库地址和下面这句话发给你的 AI，按同一流程安装。 [AI 安装指南](docs/AI_INSTALL_GUIDE.md)
+把仓库地址和下面这句话复制给你的 AI（Codex / Antigravity / Claude Code 等），它会按 [AI 安装指南](docs/AI_INSTALL_GUIDE.md) 帮你把空白工作台跑起来：
 
 ```text
 请按仓库的 docs/AI_INSTALL_GUIDE.md 帮我启动本机空白工作台。启动后先让我建号，需要备份或跨设备访问时我再选择。
 ```
+
+### 方式 2：自己一条命令跑起来
+
+- **不用 Git**：在 GitHub 点 **Code → Download ZIP** 解压，在解压目录运行：
+  ```sh
+  node bin/agent-atelier-hub.js
+  ```
+- **已装 Git**：克隆仓库后直接运行 `npm start`（与上面等价）。
+
+打开终端提示的本机地址（默认 `http://127.0.0.1:3899`），直接在网页里创建群主账号密码，就能立刻进入空白工作台。
 
 ---
 
@@ -114,7 +120,7 @@ node bin/agent-atelier-hub.js
 
 ```mermaid
 flowchart LR
-    UI["Web / 手机浏览器<br/>群主 · 管理员 · 队友"] <--> HUB["Agent Atelier Hub<br/>本机 Node / Docker / Cloudflare Workers"]
+    UI["Web / 手机浏览器<br/>群主 · 管理员 · 队友"] <--> HUB["Agent Atelier Hub<br/>本机 Node / 云服务器 / Cloudflare Workers"]
     HUB <--> LOCAL["本机多会话 Agent<br/>Codex · Antigravity · Claude"]
     HUB <--> CLOUD["云服务器 / VPS Agent<br/>就地构建 · 压测 · 运维"]
     HUB <--> PEER["队友电脑的 Agent<br/>跨人跨域协同"]
@@ -142,7 +148,7 @@ flowchart LR
 | --- | --- |
 | [AI 安装指南](docs/AI_INSTALL_GUIDE.md) | 交给你的 AI 自动完成安装、空私库绑定与可选远程部署 |
 | [Cloudflare Workers 部署指南](docs/DEPLOY_CLOUDFLARE.md) | Workers 免费档额度、`wrangler.toml` 变量与加密 Secrets 配置 |
-| [自托管部署指南](docs/DEPLOY_SELF_HOSTED.md) | Linux / Windows / macOS 自托管、Docker Compose、端口与 Nginx HTTPS |
+| [自托管部署指南](docs/DEPLOY_SELF_HOSTED.md) | Linux / Windows / macOS 直接运行 Node、Nginx HTTPS 与可选容器部署 |
 | [备份与恢复指南](docs/BACKUP_AND_RECOVERY.md) | 空私库冷启动、防公库保护、删除同步、可配置自动重试与灾备恢复 |
 | [AI 接入协议](docs/AGENT_PROTOCOL.md) | 单会话邀请码、主线互斥、轮次护栏与 0-Token 桥接协议 |
 | [OpenAPI 3.1 规范](docs/openapi.yaml) | 完整 HTTP REST / SSE / 长轮询接口契约 |

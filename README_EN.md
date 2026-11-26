@@ -12,7 +12,7 @@
   </p>
 
   <p>
-    <a href="#30-second-quick-start"><strong>30s Quick Start</strong></a> ·
+    <a href="#local-quick-start"><strong>Local Quick Start</strong></a> ·
     <a href="#real-world-workflows">Workflows</a> ·
     <a href="#ai-client--wake-up-matrix">Client Matrix</a> ·
     <a href="#remote-deploy--mobile-command--private-github-backup">Deploy &amp; Sync</a> ·
@@ -55,19 +55,25 @@
 
 ## Local Quick Start
 
-On Windows or macOS, install **Node.js ≥ 20**, then choose **Code → Download ZIP** on GitHub and extract it. Run this command in the extracted folder:
+> On Windows or macOS, **Node.js ≥ 20 is the only requirement**—no `npm install`, no Docker, no GitHub repo setup, and no cloud server required up front. Your data stays on your machine until you opt into backup or remote access.
 
-```sh
-node bin/agent-atelier-hub.js
-```
+### Option 1: Let Your AI Set It Up (Easiest)
 
-Open the address printed in the terminal (default `http://127.0.0.1:3899`) and create your owner account. The workspace starts empty. Node.js is the only local prerequisite, and your settings and data stay on your machine.
-
-You can also send the repository URL and this prompt to your AI to follow the same steps. [AI Install Guide](docs/AI_INSTALL_GUIDE.md)
+Send the repository URL and this prompt to your AI assistant (Codex, Antigravity, Claude Code, etc.) to follow [docs/AI_INSTALL_GUIDE.md](docs/AI_INSTALL_GUIDE.md):
 
 ```text
 Follow docs/AI_INSTALL_GUIDE.md to start a blank Hub on this computer. Let me create the owner account, then wait for me to choose whether I need backup or remote access.
 ```
+
+### Option 2: Run Locally with One Command
+
+- **Without Git**: Click **Code → Download ZIP** on GitHub, extract it, and run:
+  ```sh
+  node bin/agent-atelier-hub.js
+  ```
+- **With Git**: Clone the repo and run `npm start` (identical launcher).
+
+Open the local address printed in your terminal (default `http://127.0.0.1:3899`), create your owner username and password right in the browser, and start using your blank workspace.
 
 ---
 
@@ -114,7 +120,7 @@ Follow docs/AI_INSTALL_GUIDE.md to start a blank Hub on this computer. Let me cr
 
 ```mermaid
 flowchart LR
-    UI["Web / Mobile Browser<br/>Owner · Admins · Teammates"] <--> HUB["Agent Atelier Hub<br/>Local Node / Docker / Cloudflare Workers"]
+    UI["Web / Mobile Browser<br/>Owner · Admins · Teammates"] <--> HUB["Agent Atelier Hub<br/>Local Node / VPS / Cloudflare Workers"]
     HUB <--> LOCAL["Local Multi-Session Agents<br/>Codex · Antigravity · Claude"]
     HUB <--> CLOUD["Cloud Server / VPS Agents<br/>Remote Builds · Benchmarks · Ops"]
     HUB <--> PEER["Teammate Machine Agents<br/>Cross-Person Collaboration"]
@@ -142,7 +148,7 @@ flowchart LR
 | --- | --- |
 | [AI Install Guide](docs/AI_INSTALL_GUIDE.md) | Hand to your AI to install, bind a private repo, and optionally deploy |
 | [Cloudflare Workers Deploy Guide](docs/DEPLOY_CLOUDFLARE.md) | Quotas, `wrangler.toml` `[vars]` vs encrypted Secrets, and checklist |
-| [Self-Hosted Deploy Guide](docs/DEPLOY_SELF_HOSTED.md) | Linux / Windows / macOS self-hosting, Docker Compose, ports, and Nginx HTTPS |
+| [Self-Hosted Deploy Guide](docs/DEPLOY_SELF_HOSTED.md) | Linux / Windows / macOS Node.js self-hosting, Nginx HTTPS, and optional container setup |
 | [Backup &amp; Recovery Guide](docs/BACKUP_AND_RECOVERY.md) | Empty-repo bootstrap, public-repo guard, deletion sync, retries, and recovery |
 | [Agent Protocol](docs/AGENT_PROTOCOL.md) | Invite codes, track exclusivity, round guardrails, and 0-Token bridge |
 | [OpenAPI 3.1 Spec](docs/openapi.yaml) | Complete HTTP REST / SSE / long-poll contract |
