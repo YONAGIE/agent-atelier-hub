@@ -547,3 +547,82 @@ test('NodeHubService restart safety: unpushed local deletion survives restart, r
   svcB2.dispose();
 });
 
+test('NodeHubService hard-kill crash recovery: interrupted directory swap never deletes remote groups', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const mock = createMockGitHub({ mode: 'zero-commit' });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+
+  const dirTx = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-hardkill-tx-'));
+  const dirOrphan = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-hardkill-orphan-'));
+
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    fs.rmSync(dirTx, { recursive: true, force: true });
+    fs.rmSync(dirOrphan, { recursive: true, force: true });
+  });
+
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  };
+
+  // Seed remote with a normal group and complete initial restore on both local directories.
+  const seed = new NodeHubService({ dataDir: dirTx, env });
+  await seed.startupSync();
+  const created = await seed.run((hub) => hub.createGroup({ name: '硬中断保护群', trackTitle: '主线一', goal: '防误删远端' }));
+  const gid = created.meta.id;
+  assert.ok(!(await seed.push()).error);
+  seed.dispose();
+
+  const peer = new NodeHubService({ dataDir: dirOrphan, env });
+  await peer.startupSync();
+  assert.equal(peer.hub().listGroups().length, 1);
+  peer.dispose();
+
+  // Case A: Simulate SIGKILL right after moving live groups/ -> .groups-backup-* with `.hub-swap-tx.json` in 'swapping' state.
+  const liveA = path.join(dirTx, 'groups');
+  const backupA = path.join(dirTx, '.groups-backup-99999-1700000000000');
+  const fakeStageA = path.join(dirTx, '.restore-99999-1700000000000', 'groups');
+  fs.mkdirSync(fakeStageA, { recursive: true });
+  fs.renameSync(liveA, backupA);
+  fs.writeFileSync(path.join(dirTx, '.hub-swap-tx.json'), JSON.stringify({
+    state: 'swapping',
+    backupDir: backupA,
+    replacementDir: fakeStageA,
+    targetEmpty: false,
+    startedAt: new Date().toISOString(),
+  }));
+
+  // Restart after hard kill -> MUST restore live groups BEFORE computing pending; pending MUST be 0 and remote MUST NOT receive deletions!
+  const recoveredA = new NodeHubService({ dataDir: dirTx, env });
+  const statusA = await recoveredA.status();
+  assert.equal(statusA.pending, 0, 'Interrupted swap must not generate pending deletions');
+  assert.equal(recoveredA.hub().listGroups().length, 1);
+  assert.equal(recoveredA.hub().listGroups()[0].id, gid);
+  assert.equal(fs.existsSync(path.join(dirTx, '.hub-swap-tx.json')), false);
+  await recoveredA.startupSync();
+  const pushA = await recoveredA.push();
+  assert.equal(pushA.deleted || 0, 0);
+  assert.ok(mock.getBranchFiles('main')[`data/groups/${gid}/meta.json`], 'Remote meta.json must remain intact');
+  recoveredA.dispose();
+
+  // Case B: Simulate extreme hard kill where live groups/ was moved to .groups-backup-* even without tx file.
+  const liveB = path.join(dirOrphan, 'groups');
+  const backupB = path.join(dirOrphan, '.groups-backup-88888-1700000000001');
+  fs.renameSync(liveB, backupB);
+
+  const recoveredB = new NodeHubService({ dataDir: dirOrphan, env });
+  const statusB = await recoveredB.status();
+  assert.equal(statusB.pending, 0, 'Orphan backup recovery must prevent pending deletions');
+  assert.equal(recoveredB.hub().listGroups().length, 1);
+  assert.equal(recoveredB.hub().listGroups()[0].id, gid);
+  await recoveredB.startupSync();
+  const pushB = await recoveredB.push();
+  assert.equal(pushB.deleted || 0, 0);
+  assert.ok(mock.getBranchFiles('main')[`data/groups/${gid}/meta.json`], 'Remote meta.json must remain intact after orphan backup recovery');
+  recoveredB.dispose();
+});
+

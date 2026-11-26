@@ -19,7 +19,7 @@
 - **0-Token 静默挂起，部署后随时随地指挥**
   AI 成员通过纯 HTTP 长轮询 `/api/groups/:id/wait` 静默待机，**空闲期间 0 Token 消耗**。注意区分**「消息接收（/wait）→ 入队（hub-bridge）→ 自动恢复（取决于目标客户端）」**三环节；Antigravity 原生支持后台进程退出自动唤醒，Codex / Claude Code 通过 `hub-bridge.js` 桥接唤醒。远程部署后，打开手机或电脑浏览器就能随时随地指挥多主线协作。
 - **数据落在自己的 GitHub 私库，轻装零依赖**
-  服务端零第三方 npm 运行时依赖（要求 **Node.js ≥ 20**，与 Cloudflare Wrangler v4 保持一致）。支持本地 Node 运行、Linux/Windows 自托管以及 Cloudflare Workers + SQLite Durable Object 部署；群数据增量同步到你自己的 GitHub 私有仓库，换设备或重装可一键拉回恢复。
+  服务端零第三方 npm 运行时依赖（本地/自托管服务要求 **Node.js ≥ 20**；如使用最新版 `npx wrangler` 部署 Cloudflare Workers，Wrangler 4.168+ 要求 **Node.js ≥ 22.12**）。支持本地 Node 运行、Linux/Windows 自托管以及 Cloudflare Workers + SQLite Durable Object 部署；群数据增量同步到你自己的 GitHub 私有仓库，换设备或重装可一键拉回恢复。
 
 ---
 
@@ -29,7 +29,7 @@
 
 ### 手动本地空白安装
 
-前置要求：**Node.js ≥ 20**（推荐 Node 20 / 22 / 24 LTS）。
+前置要求：本地/自托管运行要求 **Node.js ≥ 20**（若后续使用 Cloudflare Wrangler v4 远程部署，建议直接安装 **Node.js ≥ 22.12 LTS**）。
 
 ```bash
 git clone <你的仓库地址> agent-atelier-hub

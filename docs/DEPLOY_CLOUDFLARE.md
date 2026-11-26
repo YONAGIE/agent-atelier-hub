@@ -24,7 +24,7 @@ Agent Atelier Hub 的 Cloudflare 架构使用：
 ## 2. 准备工作
 
 1. 注册并登录你自己的 [Cloudflare 账号](https://dash.cloudflare.com/)；
-2. 本机安装 **Node.js ≥ 20**（Wrangler v4 与本地测试均要求 Node.js ≥ 20）；
+2. 本机安装 **Node.js ≥ 22.12.0**（未固定版本的 `npx wrangler` 目前默认安装 4.168+，包要求 Node ≥ 22.12；本地单独运行 `server.js` 仅需 Node ≥ 20）；
 3. 登录 Wrangler CLI（用你自己的账号授权）：
    ```bash
    npx wrangler login

@@ -47,31 +47,142 @@ function collectDataFiles(dataDir) {
   return map;
 }
 
+const SWAP_TX_FILENAME = '.hub-swap-tx.json';
+const BACKUP_DIR_PREFIX = '.groups-backup-';
+
+function isInsideDataDir(dataDir, targetPath) {
+  if (!targetPath) return false;
+  const resolved = path.resolve(targetPath);
+  const rel = path.relative(path.resolve(dataDir), resolved);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function moveOrCopyDir(src, dest) {
+  try {
+    fs.renameSync(src, dest);
+  } catch (err) {
+    if (err && err.code === 'EXDEV') {
+      fs.cpSync(src, dest, { recursive: true });
+      fs.rmSync(src, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
+}
+
 /**
- * Safely swaps liveGroupsDir with replacementDir (or clears it when replacementDir is null),
- * rolling back to the previous live directory if any filesystem error interrupts the swap.
+ * Recovers from a hard crash (e.g. SIGKILL / power loss) that interrupted swapGroupsDirSafely.
+ * MUST run before #refreshPendingFromDisk() so missing live groups/ during an aborted swap
+ * is NEVER misinterpreted as user-initiated deletion of all groups.
+ */
+export function recoverInterruptedSwap(dataDir) {
+  const root = path.resolve(dataDir);
+  if (!fs.existsSync(root)) return { recovered: false };
+  const liveGroupsDir = path.join(root, 'groups');
+  const txPath = path.join(root, SWAP_TX_FILENAME);
+
+  if (fs.existsSync(txPath)) {
+    let tx = null;
+    try {
+      tx = JSON.parse(fs.readFileSync(txPath, 'utf8'));
+    } catch {
+      tx = null;
+    }
+    const backupDir = tx && isInsideDataDir(root, tx.backupDir) ? path.resolve(tx.backupDir) : null;
+    const replacementDir = tx && isInsideDataDir(root, tx.replacementDir) ? path.resolve(tx.replacementDir) : null;
+
+    if (tx?.state === 'committed') {
+      if (backupDir && fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
+      fs.rmSync(txPath, { force: true });
+      return { recovered: true, action: 'cleaned_committed_backup' };
+    }
+
+    // State is 'swapping' (or corrupt tx): roll back to backupDir if it still exists.
+    if (backupDir && fs.existsSync(backupDir)) {
+      if (fs.existsSync(liveGroupsDir)) {
+        fs.rmSync(liveGroupsDir, { recursive: true, force: true });
+      }
+      moveOrCopyDir(backupDir, liveGroupsDir);
+      if (replacementDir && fs.existsSync(replacementDir)) {
+        fs.rmSync(replacementDir, { recursive: true, force: true });
+      }
+      fs.rmSync(txPath, { force: true });
+      return { recovered: true, action: 'rolled_back_from_tx' };
+    }
+
+    // Backup no longer exists: if live is missing and replacement is intact, finish applying replacement.
+    if (!fs.existsSync(liveGroupsDir) && replacementDir && fs.existsSync(replacementDir)) {
+      moveOrCopyDir(replacementDir, liveGroupsDir);
+      fs.rmSync(txPath, { force: true });
+      return { recovered: true, action: 'completed_from_replacement' };
+    }
+
+    fs.rmSync(txPath, { force: true });
+  }
+
+  // Fallback guard even if tx file was missing: if live groups/ is absent while a .groups-backup-* exists, restore it.
+  if (!fs.existsSync(liveGroupsDir)) {
+    const backups = fs.readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name.startsWith(BACKUP_DIR_PREFIX))
+      .map((e) => e.name)
+      .sort()
+      .reverse();
+    if (backups.length > 0) {
+      const latestBackup = path.join(root, backups[0]);
+      moveOrCopyDir(latestBackup, liveGroupsDir);
+      for (const stale of backups.slice(1)) {
+        fs.rmSync(path.join(root, stale), { recursive: true, force: true });
+      }
+      return { recovered: true, action: 'restored_orphan_backup' };
+    }
+  }
+
+  return { recovered: false };
+}
+
+/**
+ * Crash-safe transactional directory swap for live groups/ using a persisted `.hub-swap-tx.json` journal.
+ * If the process is force-killed at any point during the swap, recoverInterruptedSwap() on next boot
+ * deterministically restores the intact directory before any pending deletion diff is computed.
  */
 function swapGroupsDirSafely(dataDir, replacementDir) {
-  const liveGroupsDir = path.join(dataDir, 'groups');
-  const backupDir = path.join(dataDir, `.groups-backup-${process.pid}-${Date.now()}`);
+  const root = path.resolve(dataDir);
+  const liveGroupsDir = path.join(root, 'groups');
+  const txPath = path.join(root, SWAP_TX_FILENAME);
+  const backupDir = path.join(root, `${BACKUP_DIR_PREFIX}${process.pid}-${Date.now()}`);
   const hadLive = fs.existsSync(liveGroupsDir);
 
+  writeJsonAtomic(txPath, {
+    state: 'swapping',
+    backupDir: hadLive ? backupDir : null,
+    replacementDir: replacementDir ? path.resolve(replacementDir) : null,
+    targetEmpty: !replacementDir,
+    startedAt: new Date().toISOString(),
+  });
+
   if (hadLive) {
-    fs.renameSync(liveGroupsDir, backupDir);
+    moveOrCopyDir(liveGroupsDir, backupDir);
   }
   try {
     if (replacementDir && fs.existsSync(replacementDir)) {
-      fs.cpSync(replacementDir, liveGroupsDir, { recursive: true });
+      moveOrCopyDir(replacementDir, liveGroupsDir);
     }
-    if (hadLive) {
+    writeJsonAtomic(txPath, {
+      state: 'committed',
+      backupDir: hadLive ? backupDir : null,
+      committedAt: new Date().toISOString(),
+    });
+    if (hadLive && fs.existsSync(backupDir)) {
       fs.rmSync(backupDir, { recursive: true, force: true });
     }
+    fs.rmSync(txPath, { force: true });
   } catch (err) {
-    // Roll back so local data remains usable if replacement fails mid-swap.
+    // Synchronous rollback if an error is thrown before process exit.
     fs.rmSync(liveGroupsDir, { recursive: true, force: true });
     if (hadLive && fs.existsSync(backupDir)) {
-      fs.renameSync(backupDir, liveGroupsDir);
+      moveOrCopyDir(backupDir, liveGroupsDir);
     }
+    fs.rmSync(txPath, { force: true });
     throw err;
   }
 }
@@ -92,6 +203,8 @@ export class NodeHubService {
     this.restoring = null;
 
     fs.mkdirSync(this.dataDir, { recursive: true });
+    // MUST recover any interrupted directory swap BEFORE reading groups or computing pending diffs.
+    recoverInterruptedSwap(this.dataDir);
     this.state = this.#loadRuntimeState();
     this.hubInstance = core.createHub({ dataDir: this.dataDir });
 
