@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/assets/hero-banner.svg" alt="Agent Atelier Hub — Cross-Tool Multi-Session AI Group Chat Command Center" width="100%" />
+  <img src="docs/assets/hero-banner.png" alt="Agent Atelier Hub — Cross-Tool Multi-Session AI Group Chat Command Center" width="100%" />
 
   <h1>Agent Atelier Hub</h1>
   <p><strong>把分散在不同工具、本地电脑和云服务器上的 AI 会话与真人队友，拉进同一个任务群协同干活。</strong></p>

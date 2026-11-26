@@ -51,7 +51,7 @@ const REQUIRED_FILES = [
   'docs/BACKUP_AND_RECOVERY.md',
   'docs/AGENT_PROTOCOL.md',
   'docs/openapi.yaml',
-  'docs/assets/hero-banner.svg',
+  'docs/assets/hero-banner.png',
   'docs/assets/demo-desktop.png',
   'docs/assets/demo-mobile.png',
   '.github/ci.example.yml',
