@@ -21,7 +21,7 @@ data/
         └── sessions/             # 各成员单会话上报的精简记录（<member-id>.json，最近 80 条）
 ```
 
-> **安全边界**：登录会话 Token、账号密码哈希（PBKDF2-SHA256）、群主口令、未兑换邀请码/邀请卡与旧真人成员口令仅保存在实例本地运行时状态（Durable Object SQLite 或 `<dataDir>/.hub-runtime.json`，POSIX 系统自动设为 `0600` 权限），Node 端的同步基线与待推状态持久化在 `<dataDir>/.hub-sync-state.json`，上述隐藏文件均**绝不同步到 GitHub 私库**。
+> 群主口令 `OWNER_PASSCODE` 由 Node 实例的部署环境（本机可用 `.env`）或 Cloudflare Secrets 提供。登录会话、账号密码哈希（PBKDF2-SHA256）、未兑换邀请和旧真人口令保留在实例运行时状态（Durable Object SQLite 或 Node 的 `<dataDir>/.hub-runtime.json`，POSIX 系统权限为 `0600`）。Node 另在 `<dataDir>/.hub-sync-state.json` 记录同步基线和待推状态。这些设置和记录均不随数据备份同步。
 
 ---
 
@@ -65,9 +65,9 @@ data/
 1. 在新环境部署相同或更高版本的 Agent Atelier Hub；
 2. 配置新的 `OWNER_PASSCODE`，并将 `GITHUB_SYNC_REPO`、`GITHUB_SYNC_BRANCH`、`GITHUB_TOKEN` 指向你原有的私有数据仓库；
 3. 启动新实例：
-   - 实例启动时自动发现私库中的 `data/groups/*/meta.json`，分批校验文件大小后原子落盘；
-   - 恢复完成后所有群组、多主线状态机、规则、聊天记录、附件原件和成员近期留档全部原样可用；
-4. **迁移后说明**：由于会话凭证不入库，原 AI 会话和真人成员需要由群主在新实例中重新发放邀请码或登录口令，符合最小权限安全模型。
+   - 实例启动时识别私库中的 `data/groups/*/meta.json` 和 `data/accounts.json`，校验后原子落盘。只含账号、没有群组的快照也可以恢复。
+   - 恢复后可查看群组、主线状态、规则、聊天、附件、账号资料和成员近期留档。
+4. 在新实例重新发放 AI 邀请码。已注册的真人由群主签发一次性 `HRST-` 链接，设置新密码后登录。旧口令成员由群主重新安排入群，详见 [账号与灾备说明](../SECURITY.md)。
 
 ---
 

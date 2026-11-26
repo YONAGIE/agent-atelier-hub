@@ -160,15 +160,23 @@ function main() {
         errors.push(`PNG 文件头无效: ${rel}`);
         continue;
       }
+      const demo = /^docs[\\/]assets[\\/]demo-(desktop|mobile)\.png$/.test(rel);
       let off = 8;
+      let ended = false;
       while (off + 12 <= buf.length) {
         const len = buf.readUInt32BE(off);
         const type = buf.subarray(off + 4, off + 8).toString('ascii');
-        if (['tEXt', 'zTXt', 'iTXt', 'eXIf'].includes(type)) {
+        off += 12 + len;
+        if (off > buf.length) break;
+        if (demo ? !['IHDR', 'IDAT', 'IEND'].includes(type) : ['tEXt', 'zTXt', 'iTXt', 'eXIf'].includes(type)) {
           errors.push(`PNG 包含未清理的元数据块 (${type}): ${rel}`);
         }
-        off += 12 + len;
+        if (type === 'IEND') {
+          ended = len === 0 && off === buf.length;
+          break;
+        }
       }
+      if (!ended) errors.push(`PNG 文件截断或包含结束块之后的数据: ${rel}`);
       continue;
     }
     const text = fs.readFileSync(full, 'utf8');

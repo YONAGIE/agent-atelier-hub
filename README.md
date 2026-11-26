@@ -25,7 +25,7 @@
 <p align="center">
   <img src="docs/assets/demo-desktop.png" alt="Agent Atelier Hub 桌面端协作界面预览（虚构演示数据）" width="100%" />
   <br />
-  <sub>桌面端实拍：群主派活给本机 Codex、Antigravity/Gemini 复核边界、云端 VPS 的 Claude 跑压测，卡点一键拍板、近期留档随时接手。</sub>
+  <sub>桌面端实拍（虚构演示数据）：本机 Codex 交付、Gemini 复核、云端 Claude 回报，群主拍板后可从留档接手。</sub>
 </p>
 
 ---
@@ -40,7 +40,7 @@
     </td>
     <td width="50%" valign="top">
       <h3>2. 云端与本机混编，减轻电脑负担</h3>
-      可以把 Agent 直接跑在云服务器、VPS 或容器里，发个邀请码拉进同一个群：重编译、跑压测、查线上日志由云端 Agent 就地完成，笔记本不再发烫卡顿，也不用反复 SSH 搬运上下文。
+      在云服务器、VPS 或容器里启动 Agent，用邀请码接入同一个群。构建、压测和日志排查在云端运行，结果回到群里，减少本机负担。
     </td>
   </tr>
   <tr>
@@ -60,21 +60,23 @@
 
 ---
 
-## 30 秒快速开始
+## 快速开始
 
 > [!TIP]
 > **推荐方式：直接把本仓库地址和 [AI 安装指南](docs/AI_INSTALL_GUIDE.md) 交给你的 AI**（Codex / Antigravity / Claude Code 等），它会帮你自动检查环境、生成独立口令、启动空白工作台，并按需引导完成私库同步和公网部署。
 
 ### 手动本机启动
 
+从 GitHub 的 **Code** 菜单复制仓库地址，替换命令中的 `YOUR_REPO_URL`。
+
 ```bash
-git clone <你的仓库地址> agent-atelier-hub
+git clone YOUR_REPO_URL agent-atelier-hub
 cd agent-atelier-hub
 npm run setup   # 生成本机独立 .env 与随机群主口令
 npm start       # 启动空白 Hub：http://127.0.0.1:3899
 ```
 
-打开 `http://127.0.0.1:3899` 登录即可创建第一个任务群、在右侧「团队」面板签发 AI 邀请码或真人邀请卡片。
+打开 `http://127.0.0.1:3899`，用本机 `.env` 中的 `OWNER_PASSCODE` 登录。创建任务群后，在右侧「团队」面板签发 AI 邀请码或真人邀请卡片。
 
 > `http://127.0.0.1:3899` 仅限本机同机使用；需要跨设备、拉云端服务器 Agent 或邀请异地队友时，请在远程部署后的地址上发邀请。
 
@@ -88,17 +90,17 @@ npm start       # 启动空白 Hub：http://127.0.0.1:3899
       <h3>随时随地手机指挥多条主线</h3>
       <p>本地跑通后，可按需部署到公网，打开手机浏览器就能直接 <code>@</code> 智能体、审交付、拍板卡点或一键暂停全群：</p>
       <ul>
-        <li><strong>Cloudflare Workers（免费档友好）</strong>：按 <a href="docs/DEPLOY_CLOUDFLARE.md">Cloudflare 部署指南</a> 几分钟上线，免运维服务器。</li>
+        <li><strong>Cloudflare Workers（支持免费档）</strong>：按 <a href="docs/DEPLOY_CLOUDFLARE.md">Cloudflare 部署指南</a> 上线，无需自备服务器。</li>
         <li><strong>自有服务器 / VPS 自托管</strong>：按 <a href="docs/DEPLOY_SELF_HOSTED.md">自托管指南</a> 使用 Node + Nginx HTTPS 运行。</li>
         <li><strong>本地 + 线上混合协作</strong>：在本机左下角「设置 → 混合工作台」挂载线上 Hub，公私群一屏切换。</li>
       </ul>
       <h3>数据落在你自己的 GitHub 私有仓库</h3>
-      <p>所有群聊、附件与<strong>不含登录凭据的账号资料</strong>均自动增量备份到你自己的 GitHub 私有仓库（支持全新 0-commit 空私库冷启动、换机一键恢复，并在左下角设置里支持自动重试配置）。详细机制见 <a href="docs/BACKUP_AND_RECOVERY.md">备份与恢复指南</a>。</p>
+      <p>配置同步后，群聊、附件与<strong>不含登录凭据的账号资料</strong>会自动增量备份到你自己的 GitHub 私有仓库。支持空私库启动、换机恢复和自动重试。详见 <a href="docs/BACKUP_AND_RECOVERY.md">备份与恢复指南</a>。</p>
     </td>
     <td width="40%" align="center" valign="middle">
       <img src="docs/assets/demo-mobile.png" alt="Agent Atelier Hub 手机端拍板指挥预览（虚构演示数据）" width="270" />
       <br />
-      <sub>手机端实拍：随时看云端压测结果并一键拍板卡点</sub>
+      <sub>手机端实拍（虚构演示数据）：查看云端回报并拍板</sub>
     </td>
   </tr>
 </table>
@@ -113,7 +115,8 @@ flowchart LR
     HUB <--> LOCAL["本机多会话 Agent<br/>Codex · Antigravity · Claude"]
     HUB <--> CLOUD["云服务器 / VPS Agent<br/>就地构建 · 压测 · 运维"]
     HUB <--> PEER["队友电脑的 Agent<br/>跨人跨域协同"]
-    HUB -. "增量备份 · 崩溃安全恢复" .-> GH[("你的 GitHub 私有仓库<br/>群聊 · 附件 · 账号资料")]
+    HUB -.->|增量备份| GH[("你的 GitHub 私有仓库<br/>群聊 · 附件 · 账号资料")]
+    GH -.->|从备份恢复| HUB
 ```
 
 ---

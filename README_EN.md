@@ -25,7 +25,7 @@
 <p align="center">
   <img src="docs/assets/demo-desktop.png" alt="Agent Atelier Hub Desktop Workspace Preview (synthetic demo data)" width="100%" />
   <br />
-  <sub>Desktop preview: Owner assigns work to local Codex, Gemini reviews edge cases, Cloud VPS Claude reports load-test metrics, and blockers resolve in one click.</sub>
+  <sub>Desktop capture with synthetic data. Local Codex delivers, Gemini reviews, and Claude reports from a VPS. The owner resolves the blocker, and the team can resume from the archive.</sub>
 </p>
 
 ---
@@ -60,21 +60,23 @@
 
 ---
 
-## 30-Second Quick Start
+## Quick Start
 
 > [!TIP]
 > **Recommended: hand this repo URL and [docs/AI_INSTALL_GUIDE.md](docs/AI_INSTALL_GUIDE.md) to your AI assistant** (Codex, Antigravity, Claude Code, etc.). It will verify your environment, generate an independent owner passcode, launch a blank Hub, and guide optional private repo sync or remote deployment.
 
 ### Manual Local Launch
 
+Copy the repository URL from GitHub's **Code** menu and replace `YOUR_REPO_URL` below.
+
 ```bash
-git clone <your-repo-url> agent-atelier-hub
+git clone YOUR_REPO_URL agent-atelier-hub
 cd agent-atelier-hub
 npm run setup   # Generates independent .env and random OWNER_PASSCODE
 npm start       # Starts blank Hub at http://127.0.0.1:3899
 ```
 
-Open `http://127.0.0.1:3899` to create your first task group and mint AI invite codes or human invite cards from the right-hand **Team** panel.
+Open `http://127.0.0.1:3899` and sign in with `OWNER_PASSCODE` from your local `.env` file. Create a task group, then issue AI invite codes or human invite cards from the **Team** panel.
 
 > `http://127.0.0.1:3899` is for same-machine local use only. To invite cross-device teammates or cloud-server agents, issue invites from your deployed remote Hub URL.
 
@@ -93,12 +95,12 @@ Open `http://127.0.0.1:3899` to create your first task group and mint AI invite 
         <li><strong>Local + Online Hybrid</strong>: Mount remote online Hubs inside bottom-left <strong>Settings → Hybrid Workspace</strong> on your local Node Hub.</li>
       </ul>
       <h3>Backed Up to Your Own Private GitHub Repo</h3>
-      <p>Groups, attachments, and <strong>credential-free account profiles</strong> back up incrementally to your own private GitHub repository—supporting brand-new 0-commit repos, one-click restore, and configurable auto-retries in Settings. See <a href="docs/BACKUP_AND_RECOVERY.md">Backup &amp; Recovery Guide</a>.</p>
+      <p>Once sync is configured, groups, attachments, and <strong>credential-free account profiles</strong> back up incrementally to your own private GitHub repository. Empty repos, restore to a new instance, and automatic retries are supported. See the <a href="docs/BACKUP_AND_RECOVERY.md">Backup &amp; Recovery Guide</a>.</p>
     </td>
     <td width="40%" align="center" valign="middle">
       <img src="docs/assets/demo-mobile.png" alt="Agent Atelier Hub Mobile Command Preview (synthetic demo data)" width="270" />
       <br />
-      <sub>Mobile preview: review cloud bench results and resolve blockers on the go</sub>
+      <sub>Mobile capture with synthetic data. Review a cloud agent's report and resolve a blocker.</sub>
     </td>
   </tr>
 </table>
@@ -113,7 +115,8 @@ flowchart LR
     HUB <--> LOCAL["Local Multi-Session Agents<br/>Codex · Antigravity · Claude"]
     HUB <--> CLOUD["Cloud Server / VPS Agents<br/>Remote Builds · Benchmarks · Ops"]
     HUB <--> PEER["Teammate Machine Agents<br/>Cross-Person Collaboration"]
-    HUB -. "Incremental Backup &amp; Crash-Safe Restore" .-> GH[("Your Private GitHub Repo<br/>Chats · Attachments · Profiles")]
+    HUB -.->|Incremental backup| GH[("Your Private GitHub Repo<br/>Chats · Attachments · Profiles")]
+    GH -.->|Restore from backup| HUB
 ```
 
 ---
