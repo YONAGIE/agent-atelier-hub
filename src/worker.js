@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { posix } from 'node:path';
 import core from '../hub-core.js';
-import { GitHubSync } from './github-sync.js';
+import { GitHubSync, normalizeSyncRetries } from './github-sync.js';
 import { createSchema, first, SqlFiles } from './storage.js';
 import { routeRequest, buildSkillMarkdown } from './routes.js';
 
@@ -24,6 +24,10 @@ export class HubRoomDO extends DurableObject {
     this.github = new GitHubSync(env);
     this.local = env.HUB_LOCAL_TEST === '1';
     createSchema(this.sql);
+    const savedRetries = this.meta('syncMaxRetries');
+    if (savedRetries !== null && savedRetries !== undefined) {
+      this.github.setMaxRetries(savedRetries);
+    }
     if ((this.local || !this.github.enabled) && !this.meta('ready')) {
       this.ctx.storage.transactionSync(() => {
         this.sql.exec('DELETE FROM pending');
@@ -79,10 +83,22 @@ export class HubRoomDO extends DurableObject {
       ready: this.meta('ready') === true && !this.meta('restoring'),
       emptyRemote: this.meta('emptyRemote') === true,
       pending: first(this.sql, 'SELECT COUNT(*) AS count FROM pending').count,
+      maxRetries: this.github.maxRetries,
       lastError: this.meta('lastError'),
       lastPullAt: this.meta('lastPullAt'),
       lastSyncAt: this.meta('lastSyncAt'),
     };
+  }
+
+  getSyncConfig() {
+    return { maxRetries: this.github.maxRetries };
+  }
+
+  setSyncConfig({ maxRetries } = {}) {
+    const clean = normalizeSyncRetries(maxRetries, this.github.maxRetries);
+    this.github.setMaxRetries(clean);
+    this.setMeta('syncMaxRetries', clean);
+    return { maxRetries: clean };
   }
 
   async restore({ manual = false } = {}) {

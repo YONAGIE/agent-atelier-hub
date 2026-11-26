@@ -2190,12 +2190,15 @@ function updateAppSyncStatus() {
   const status = $('appSyncStatus');
   const button = $('appSyncNow');
   const pullBtn = $('appSyncPull');
+  const retryInput = $('appSyncRetries');
+  const retrySaveBtn = $('appSyncRetrySave');
   if (!status || !button) return;
   const sync = state.syncHealth;
   const lastSync = sync?.lastSyncAt || sync?.lastSyncedAt;
+  const retries = Number.isInteger(sync?.maxRetries) ? sync.maxRetries : 3;
   if (!sync) status.textContent = '暂未获取同步状态';
   else if (!sync.enabled) status.textContent = '本地存储（未绑定 GitHub 私库）';
-  else if (sync.lastError) status.textContent = `同步异常：${sync.lastError}`;
+  else if (sync.lastError) status.textContent = `同步异常：${sync.lastError}${sync.pending ? ` · 待同步 ${sync.pending}` : ''}`;
   else if (lastSync) status.textContent = `${sync.repo} (${sync.branch}) · 已同步 ${formatShortTime(lastSync)}${sync.pending ? ` · 待同步 ${sync.pending}` : ''}`;
   else if (sync.emptyRemote) status.textContent = `${sync.repo} (${sync.branch}) · 空私库已就绪，建群后自动首次同步`;
   else status.textContent = `${sync.repo} (${sync.branch}) · 等待首次同步`;
@@ -2203,6 +2206,13 @@ function updateAppSyncStatus() {
   button.textContent = manualSyncPending ? '同步中…' : '立即同步';
   if (pullBtn) {
     pullBtn.disabled = manualSyncPending || sync?.enabled === false;
+  }
+  if (retryInput && document.activeElement !== retryInput) {
+    retryInput.value = String(retries);
+    retryInput.disabled = sync?.enabled === false;
+  }
+  if (retrySaveBtn) {
+    retrySaveBtn.disabled = sync?.enabled === false;
   }
 }
 
@@ -2383,6 +2393,13 @@ $('appSettingsBtn').onclick = () => {
           <button type="button" class="btn sm secondary" id="appSyncPull" onclick="triggerManualPull()">从私库恢复</button>
         </div>
       </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+        <label for="appSyncRetries" style="margin:0;font-size:12px;color:var(--text-2)">失败自动重试次数（0~10，默认 3）</label>
+        <div style="display:flex;align-items:center;gap:6px">
+          <input id="appSyncRetries" class="input" type="number" min="0" max="10" step="1" value="${Number.isInteger(state.syncHealth?.maxRetries) ? state.syncHealth.maxRetries : 3}" style="width:72px;padding:5px 8px;text-align:center" />
+          <button type="button" class="btn sm secondary" id="appSyncRetrySave" onclick="saveSyncConfig()">保存</button>
+        </div>
+      </div>
     </div>` : `<div class="card more-section">
       <div class="card-title">搭建自己的协作台</div>
       <div style="font-size:12px;color:var(--muted);line-height:1.5">想用自己的 GitHub 私库建新群或部署公网？一键复制引导指令交给你的 AI。</div>
@@ -2393,6 +2410,35 @@ $('appSettingsBtn').onclick = () => {
       <button type="button" class="btn secondary" onclick="requestLogout()">${ICONS.logout} 退出登录</button>
     </div>`);
   updateAppSyncStatus();
+  if (state.localIsOwner) {
+    fetch('/api/health').then((r) => r.json()).then((h) => {
+      if (h?.sync) { state.syncHealth = h.sync; updateAppSyncStatus(); }
+    }).catch(() => {});
+  }
+};
+
+window.saveSyncConfig = async () => {
+  if (!state.localIsOwner) return;
+  const raw = Number($('appSyncRetries')?.value);
+  if (!Number.isInteger(raw) || raw < 0 || raw > 10) {
+    showToast('重试次数需为 0 到 10 之间的整数', true);
+    return;
+  }
+  const btn = $('appSyncRetrySave');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/sync/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ maxRetries: raw }),
+    });
+    if (res?.status) state.syncHealth = res.status;
+    updateAppSyncStatus();
+    showToast(raw === 0 ? '已保存：关闭同步失败自动重试' : `已保存：同步失败自动重试 ${raw} 次`);
+  } catch (error) {
+    showToast(error.message || '保存重试设置失败', true);
+  } finally {
+    if (btn) btn.disabled = state.syncHealth?.enabled === false;
+  }
 };
 
 window.triggerManualSync = async () => {

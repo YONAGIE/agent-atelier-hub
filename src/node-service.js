@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { GitHubSync, isDataFile } from './github-sync.js';
+import { GitHubSync, isDataFile, normalizeSyncRetries } from './github-sync.js';
 import { RemoteHubManager } from './remote-hubs.js';
 
 const require = createRequire(import.meta.url);
@@ -399,6 +399,9 @@ export class NodeHubService {
     // MUST recover any interrupted directory swap / baseline write BEFORE reading groups or computing pending diffs.
     recoverInterruptedSwap(this.dataDir);
     this.state = this.#loadRuntimeState();
+    if (this.state.syncMaxRetries !== undefined && this.state.syncMaxRetries !== null) {
+      this.github.setMaxRetries(this.state.syncMaxRetries);
+    }
     this.remotes = new RemoteHubManager(this.dataDir, remoteOptions);
     this.hubInstance = core.createHub({ dataDir: this.dataDir });
 
@@ -568,10 +571,23 @@ export class NodeHubService {
       ready: this.syncMeta.ready && !this.restoring,
       emptyRemote: this.syncMeta.emptyRemote,
       pending: this.pendingPaths.size,
+      maxRetries: this.github.maxRetries,
       lastError: this.syncMeta.lastError,
       lastPullAt: this.syncMeta.lastPullAt,
       lastSyncAt: this.syncMeta.lastSyncAt,
     };
+  }
+
+  getSyncConfig() {
+    return { maxRetries: this.github.maxRetries };
+  }
+
+  setSyncConfig({ maxRetries } = {}) {
+    const clean = normalizeSyncRetries(maxRetries, this.github.maxRetries);
+    this.github.setMaxRetries(clean);
+    this.state.syncMaxRetries = clean;
+    this.#saveRuntimeState();
+    return { maxRetries: clean };
   }
 
   async restore({ manual = false } = {}) {

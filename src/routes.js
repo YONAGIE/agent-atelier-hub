@@ -1008,6 +1008,16 @@ async function handleRequest(request, env, service) {
     const result = pathname === '/api/sync' ? await service.push() : await service.pull();
     return json(200, { result, status: await service.status() });
   }
+  if (method === 'PATCH' && pathname === '/api/sync/config') {
+    requireOwner(owner, '修改同步重试设置');
+    const body = await readJson(request, 16 * 1024);
+    const raw = Number(body.maxRetries);
+    if (!Number.isInteger(raw) || raw < 0 || raw > 10) {
+      throw new RouteError(400, '重试次数必须是 0 到 10 之间的整数');
+    }
+    const config = service.setSyncConfig({ maxRetries: raw });
+    return json(200, { ok: true, config, status: await service.status() });
+  }
 
   // Local Node Hybrid Workspace: connect & proxy configured remote Hubs (disabled on Workers)
   if (service.runtime === 'node' && service.remotes) {

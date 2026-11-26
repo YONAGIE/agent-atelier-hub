@@ -84,19 +84,46 @@ function encodeContentPath(filePath) {
   return filePath.split('/').map(encodeURIComponent).join('/');
 }
 
+const defaultMaxRetries = 3;
+const maxAllowedRetries = 10;
+const defaultRetryDelayMs = 600;
+const maxRetryDelayMs = 5000;
+const retryableStatuses = new Set([429, 500, 502, 503, 504, 520, 522, 524]);
+
+export function normalizeSyncRetries(value, fallback = defaultMaxRetries) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(maxAllowedRetries, Math.trunc(num)));
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
 export class GitHubSync {
   #token;
   #repoPath;
   #reference;
   #origin;
   #fetch;
+  #retryDelayMs;
 
   constructor(env = {}, options = {}) {
     this.repo = (env.GITHUB_SYNC_REPO ?? '').trim();
     this.branch = (env.GITHUB_SYNC_BRANCH ?? 'main').trim() || 'main';
     this.#token = (env.GITHUB_TOKEN ?? '').trim();
     this.#origin = (options.origin || env.GITHUB_API_ORIGIN || defaultGitHubOrigin).replace(/\/+$/, '');
-    this.#fetch = options.fetch || fetch;
+    // IMPORTANT: Never call globalThis.fetch as a method on `this` (`this.#fetch(...)`),
+    // because Cloudflare Workers (`workerd`) rejects non-global `this` with `TypeError: Illegal invocation`.
+    this.#fetch = typeof options.fetch === 'function'
+      ? options.fetch
+      : ((input, init) => globalThis.fetch(input, init));
+    this.maxRetries = normalizeSyncRetries(options.maxRetries ?? env.GITHUB_SYNC_RETRIES, defaultMaxRetries);
+    this.#retryDelayMs = Math.max(0, Math.min(maxRetryDelayMs, Number(options.retryDelayMs ?? defaultRetryDelayMs) || 0));
     this.enabled = Boolean(this.repo && this.branch && this.#token);
 
     if (this.repo && !/^[\w.-]+\/[\w.-]+$/u.test(this.repo)) {
@@ -110,46 +137,73 @@ export class GitHubSync {
     this.#reference = 'heads/' + branchParts.map(encodeURIComponent).join('/');
   }
 
+  setMaxRetries(value) {
+    this.maxRetries = normalizeSyncRetries(value, defaultMaxRetries);
+    return this.maxRetries;
+  }
+
   async #request(path, operation, options = {}) {
     if (!this.enabled) throw new Error('GitHub 同步缺少仓库或令牌配置。');
     const { method = 'GET', body, accept = 'application/vnd.github+json' } = options;
-    let request;
-    try {
-      request = new Request(this.#origin + this.#repoPath + path, {
-        method,
-        headers: {
-          Authorization: 'Bearer ' + this.#token,
-          Accept: accept,
-          'User-Agent': 'agent-atelier-hub',
-          'X-GitHub-Api-Version': apiVersion,
-          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        redirect: 'manual',
-        signal: AbortSignal.timeout(20_000),
-      });
-    } catch (error) {
-      const message = String(error?.message || '');
-      const detail = /timeout|AbortSignal/i.test(message) ? '无法建立请求超时控制' :
-        /redirect/i.test(message) ? '重定向设置无效' :
-        /header/i.test(message) ? '请求头无效' : '无法创建请求';
-      throw new GitHubError(operation, undefined, detail);
+    const totalAttempts = 1 + this.maxRetries;
+    const doFetch = this.#fetch;
+
+    for (let attempt = 0; attempt < totalAttempts; attempt++) {
+      let request;
+      try {
+        request = new Request(this.#origin + this.#repoPath + path, {
+          method,
+          headers: {
+            Authorization: 'Bearer ' + this.#token,
+            Accept: accept,
+            'User-Agent': 'agent-atelier-hub',
+            'X-GitHub-Api-Version': apiVersion,
+            ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          redirect: 'manual',
+          signal: AbortSignal.timeout(20_000),
+        });
+      } catch (error) {
+        const message = String(error?.message || '');
+        const detail = /timeout|AbortSignal/i.test(message) ? '无法建立请求超时控制' :
+          /redirect/i.test(message) ? '重定向设置无效' :
+          /header/i.test(message) ? '请求头无效' : '无法创建请求';
+        throw new GitHubError(operation, undefined, detail);
+      }
+
+      let response;
+      try {
+        response = await doFetch(request);
+      } catch (error) {
+        const message = String(error?.message || '');
+        const detail = request.signal.aborted ? '连接超时' :
+          /illegal invocation/i.test(message) ? '运行环境 fetch 调用异常' :
+          /request context|different request|different io/i.test(message) ? '请求上下文已结束' :
+          /subrequest/i.test(message) ? '子请求数量超限' : '上游连接失败';
+        const isLast = attempt >= totalAttempts - 1;
+        if (!isLast && !/subrequest|request context|different request|different io/i.test(message)) {
+          const delay = Math.min(maxRetryDelayMs, this.#retryDelayMs * (2 ** attempt));
+          if (delay > 0) await sleepMs(delay);
+          continue;
+        }
+        const retryNote = attempt > 0 ? `，已自动重试 ${attempt} 次` : '';
+        throw new GitHubError(operation, undefined, `${detail}${retryNote}`);
+      }
+
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        const isLast = attempt >= totalAttempts - 1;
+        if (!isLast && retryableStatuses.has(response.status)) {
+          const delay = Math.min(maxRetryDelayMs, this.#retryDelayMs * (2 ** attempt));
+          if (delay > 0) await sleepMs(delay);
+          continue;
+        }
+        const retryNote = attempt > 0 ? `已自动重试 ${attempt} 次` : '';
+        throw new GitHubError(operation, response.status, retryNote);
+      }
+      return response;
     }
-    let response;
-    try {
-      response = await this.#fetch(request);
-    } catch (error) {
-      const message = String(error?.message || '');
-      const detail = request.signal.aborted ? '连接超时' :
-        /request context|different request|different io/i.test(message) ? '请求上下文已结束' :
-        /subrequest/i.test(message) ? '子请求数量超限' : '上游连接失败';
-      throw new GitHubError(operation, undefined, detail);
-    }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw new GitHubError(operation, response.status);
-    }
-    return response;
   }
 
   async #json(path, operation, options) {

@@ -979,3 +979,77 @@ test('NodeHubService accounts-only backup restore: restores data/accounts.json w
     fs.rmSync(dirNoPriorAcc, { recursive: true, force: true });
   }
 });
+
+test('GitHubSync: avoids Workers Illegal invocation, retries transient failures (default 3), and persists configurable maxRetries', async (t) => {
+  const { GitHubSync } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'github-sync.js')).href);
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+
+  // 1. Strict workerd-like fetch receiver check + transient retry (3 failures then success on 4th attempt)
+  let calls = 0;
+  function strictWorkerdFetch(request) {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError('Illegal invocation: function called with incorrect this reference');
+    }
+    calls += 1;
+    if (calls <= 2) return Promise.reject(new Error('ECONNRESET'));
+    if (calls === 3) return Promise.resolve(new Response('bad gateway', { status: 503 }));
+    if (request.url.endsWith('/git/ref/heads/main')) {
+      return Promise.resolve(new Response(JSON.stringify({ message: 'Git Repository is empty.' }), { status: 409 }));
+    }
+    return Promise.resolve(new Response(JSON.stringify({ default_branch: 'main', permissions: { push: true } }), { status: 200 }));
+  }
+
+  const gh = new GitHubSync(
+    { GITHUB_SYNC_REPO: 'tester/retry-repo', GITHUB_SYNC_BRANCH: 'main', GITHUB_TOKEN: 'tok_retry' },
+    { fetch: strictWorkerdFetch, retryDelayMs: 5 },
+  );
+  assert.equal(gh.maxRetries, 3);
+  const inspected = await gh.inspect();
+  assert.equal(inspected.emptyRepo, true);
+  assert.equal(calls, 5, 'First call takes 4 attempts (3 retries) + 1 repo permission check');
+
+  // 2. Non-retryable 401 fails fast on 1st attempt without wasting retries
+  let authCalls = 0;
+  const ghAuthFail = new GitHubSync(
+    { GITHUB_SYNC_REPO: 'tester/retry-repo', GITHUB_SYNC_BRANCH: 'main', GITHUB_TOKEN: 'bad_tok' },
+    {
+      retryDelayMs: 5,
+      fetch() {
+        authCalls += 1;
+        return Promise.resolve(new Response('Unauthorized', { status: 401 }));
+      },
+    },
+  );
+  await assert.rejects(() => ghAuthFail.inspect(), /HTTP 401/);
+  assert.equal(authCalls, 1, '401 must not be retried');
+
+  // 3. Exhausting retries reports retry count accurately
+  let exhaustCalls = 0;
+  const ghExhaust = new GitHubSync(
+    { GITHUB_SYNC_REPO: 'tester/retry-repo', GITHUB_SYNC_BRANCH: 'main', GITHUB_TOKEN: 'tok_retry' },
+    {
+      maxRetries: 2,
+      retryDelayMs: 5,
+      fetch() {
+        exhaustCalls += 1;
+        return Promise.reject(new Error('network down'));
+      },
+    },
+  );
+  await assert.rejects(() => ghExhaust.inspect(), /已自动重试 2 次/);
+  assert.equal(exhaustCalls, 3, '1 initial attempt + 2 retries = 3 total attempts');
+
+  // 4. NodeHubService persists maxRetries via setSyncConfig across restarts
+  const dirCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-retry-cfg-'));
+  t.after(() => fs.rmSync(dirCfg, { recursive: true, force: true }));
+  const svc1 = new NodeHubService({ dataDir: dirCfg, env: {} });
+  assert.equal((await svc1.status()).maxRetries, 3);
+  const updated = svc1.setSyncConfig({ maxRetries: 5 });
+  assert.equal(updated.maxRetries, 5);
+  assert.equal((await svc1.status()).maxRetries, 5);
+  svc1.dispose();
+
+  const svc2 = new NodeHubService({ dataDir: dirCfg, env: {} });
+  assert.equal((await svc2.status()).maxRetries, 5, 'Saved maxRetries must persist across restarts');
+  svc2.dispose();
+});
