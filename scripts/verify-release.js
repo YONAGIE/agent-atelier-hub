@@ -19,6 +19,7 @@ const REQUIRED_FILES = [
   'LICENSE',
   'THIRD_PARTY_NOTICES.md',
   'README.md',
+  'README_EN.md',
   'CONTRIBUTING.md',
   'CODE_OF_CONDUCT.md',
   'SECURITY.md',

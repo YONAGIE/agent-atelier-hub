@@ -54,6 +54,7 @@ components:
         ready: { type: boolean }
         emptyRemote: { type: boolean }
         pending: { type: integer }
+        maxRetries: { type: integer, minimum: 0, maximum: 10, default: 3 }
         lastError: { type: [string, "null"] }
         lastPullAt: { type: [string, "null"], format: date-time }
         lastSyncAt: { type: [string, "null"], format: date-time }
@@ -61,11 +62,13 @@ components:
       type: object
       properties:
         memberId: { type: string }
+        accountId: { type: [string, "null"] }
         name: { type: string }
         remark: { type: string }
         trackId: { type: [string, "null"] }
         clientType: { type: string }
         isHuman: { type: boolean }
+        isGroupAdmin: { type: boolean }
         roles:
           type: array
           items: { type: string, enum: [owner, worker, reviewer, observer] }
@@ -151,24 +154,80 @@ paths:
           description: Auth & preset metadata
   /api/auth/login:
     post:
-      summary: Sign in with Owner passcode or Human member passcode (HM-XXXX-XXXX)
+      summary: Sign in with username + password, Owner deployment passcode, or legacy Human passcode (HM-XXXX-XXXX)
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [passcode]
               properties:
+                username: { type: string }
+                password: { type: string }
                 passcode: { type: string }
       responses:
-        "200": { description: Login succeeded and session cookie issued }
-        "401": { description: Invalid passcode }
+        "200": { description: Login succeeded and session cookie/token issued }
+        "401": { description: Invalid credentials or passcode }
+        "403": { description: Recovered account has no local password yet; requires reset link or deployment passcode }
         "429": { description: Too many login attempts }
         "503": { description: OWNER_PASSCODE not configured }
+  /api/auth/setup-owner:
+    post:
+      summary: Upgrade Owner deployment passcode session to persistent username + password + profile
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Owner account configured and session rotated }
+  /api/auth/upgrade-legacy-member:
+    post:
+      summary: Upgrade legacy HM-XXXX-XXXX human session to a formal account (revokes old passcode and legacy sessions immediately)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Legacy member bound to new account }
+  /api/auth/profile:
+    patch:
+      summary: Update own cross-group account profile and/or password
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Profile updated and synced across joined groups }
+  /api/auth/accounts/{accountId}/reset-code:
+    post:
+      summary: Issue a one-time HRST- password reset link for a member account (Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201": { description: One-time reset code and URL issued }
+  /api/auth/reset-password:
+    post:
+      summary: Redeem a one-time HRST- code to set a new password and revoke old sessions
+      responses:
+        "200": { description: Password reset succeeded }
+        "410": { description: Reset code invalid or expired }
+  /api/human-invites/{code}:
+    get:
+      summary: Public minimal lookup of a self-serve human invite card (HINV-XXXX-XXXX)
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Card group name, admin flag, and avatar presets }
+        "404": { description: Card invalid, expired, or exhausted }
+  /api/human-invites/redeem:
+    post:
+      summary: Redeem a human invite card by self-registering a new account or signing in with an existing account
+      responses:
+        "200": { description: Existing account joined group }
+        "201": { description: New account registered and joined group }
+        "409": { description: Username already exists (prevents same-name takeover) }
+        "410": { description: Card invalid, expired, or exhausted }
   /api/auth/logout:
     post:
-      summary: Revoke current browser/bearer session
+      summary: Revoke current browser/bearer session and close active SSE streams
       responses:
         "200": { description: Logged out }
   /api/invites/redeem:
@@ -215,6 +274,64 @@ paths:
       responses:
         "200": { description: Restore result and updated sync status }
         "409": { description: Local pending changes must be synced before pulling }
+  /api/sync/config:
+    patch:
+      summary: Configure automatic GitHub sync retry count (0-10, default 3, Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [maxRetries]
+              properties:
+                maxRetries: { type: integer, minimum: 0, maximum: 10 }
+      responses:
+        "200": { description: Updated retry config and sync status }
+        "400": { description: Invalid retry count }
+  /api/remotes:
+    get:
+      summary: List connected remote online Hubs (Local Node Hybrid Workspace, Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Connected remote Hub summaries (never includes session tokens) }
+  /api/remotes/connect:
+    post:
+      summary: Sign in to a remote online Hub and save only its revocable session token locally (Local Node only, Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "201": { description: Remote Hub connected }
+        "403": { description: Target domain resolved to blocked loopback/link-local/metadata IP }
+  /api/remotes/{remoteId}:
+    delete:
+      summary: Disconnect a remote Hub and best-effort revoke its remote session (Local Node only, Owner only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      parameters:
+        - name: remoteId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Remote Hub disconnected }
+  /api/remotes/{remoteId}/api/{proxyPath}:
+    get:
+      summary: Hardened allowlisted proxy to a connected remote Hub (JSON API or sandboxed attachment download; Local Node only)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      parameters:
+        - name: remoteId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: proxyPath
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Proxied JSON response or sandboxed attachment }
+        "403": { description: Path outside allowlist or blocked target IP }
+        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
+        "504": { description: Upstream request deadline exceeded }
   /api/groups:
     get:
       summary: List accessible task groups (empty array on blank Hub)
@@ -343,6 +460,37 @@ paths:
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
       responses:
         "200": { description: Invite revoked }
+  /api/groups/{groupId}/human-invite-cards:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: List active self-serve human invite cards (Owner or Group Admin)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Active human invite cards with join URLs }
+    post:
+      summary: Create a self-serve human invite card (HINV-XXXX-XXXX; admin cards restricted to Owner)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "201": { description: Human invite card created }
+  /api/groups/{groupId}/human-invite-cards/{code}:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: code
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      summary: Revoke a human invite card (Owner or creator Group Admin)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "200": { description: Human invite card revoked }
   /api/groups/{groupId}/human-invites:
     parameters:
       - name: groupId
@@ -350,7 +498,7 @@ paths:
         required: true
         schema: { type: string }
     post:
-      summary: Invite a human collaborator and issue a scoped HM-XXXX-XXXX passcode (Owner only)
+      summary: Legacy human collaborator invite issuing a scoped HM-XXXX-XXXX passcode (Owner or Group Admin)
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
       responses:
         "201": { description: Human member created with passcode }
