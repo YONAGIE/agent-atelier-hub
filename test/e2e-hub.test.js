@@ -686,4 +686,14 @@ test('Work turns stop new launches and keep an already authorised round usable',
   assert.equal(overCap.data.agentContext.track.maxTopicRounds, 5);
   assert.equal(overCap.data.agentContext.reason, 'topic_limit');
   assert.equal((await first.call('/messages', 'POST', { content: '历史数据已到限' })).status, 423);
+
+  // When unpaused and without open blockers, manager speaking in the track resets topic round to 0
+  // and immediately allows waking on the manager's new message without replaying stale pre-reset messages.
+  const ownerResetMsg = await command('群主发话开启新议题');
+  const afterOwnerSpoke = await first.call('/state');
+  assert.equal(afterOwnerSpoke.data.agentContext.track.currentTopicRound, 0);
+  assert.equal(afterOwnerSpoke.data.agentContext.canStart, true);
+  const wakeAfterOwner = await first.call(`/wait?sinceId=${trigger}&timeout=1`);
+  assert.equal(wakeAfterOwner.data.hasNew, true);
+  assert.deepEqual(wakeAfterOwner.data.messages.map((m) => m.id), [ownerResetMsg]);
 });

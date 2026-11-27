@@ -1722,7 +1722,13 @@ function createHub({
     let warning = null;
     let autoCheckpointBlocker = null;
 
-    if (countsLegacyRound) {
+    if (isGroupMgr && !meta.paused && targetTrack.status !== 'done' && priorBlockers.length === 0) {
+      if (Number(targetTrack.currentTopicRound || 0) >= Number(targetTrack.maxTopicRounds || 3)) {
+        // Skip any stale pre-reset messages while still allowing this new manager message to wake agents.
+        targetTrack.wakeAfterMessageId = latestMessageId(g);
+      }
+      targetTrack.currentTopicRound = 0;
+    } else if (countsLegacyRound) {
       countRound(g, targetTrack);
       if (targetTrack.currentTopicRound >= targetTrack.maxTopicRounds) {
         warning = `主线「${targetTrack.title}」单议题已达 ${targetTrack.currentTopicRound}/${targetTrack.maxTopicRounds} 轮上限！请立刻停火，整理 A/B 选项发送 type="blocker" 叫 @群主 拍板。`;
