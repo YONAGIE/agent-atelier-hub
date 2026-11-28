@@ -562,6 +562,9 @@ export class NodeHubService {
       )
     );
     this.syncPausedByUser = Boolean(sameRemote && persisted.pausedByUser === true);
+    this.conflictOrigin = sameRemote && typeof persisted.conflictOrigin === 'string'
+      ? persisted.conflictOrigin
+      : null;
     this.strictExpectedHead = sameRemote && persisted.strictExpectedHead !== undefined
       ? persisted.strictExpectedHead
       : undefined;
@@ -746,6 +749,7 @@ export class NodeHubService {
       branch: this.github.branch,
       baselineVerified: this.baselineVerified,
       pausedByUser: this.syncPausedByUser,
+      ...(this.conflictOrigin ? { conflictOrigin: this.conflictOrigin } : {}),
       ...(this.strictExpectedHead !== undefined ? { strictExpectedHead: this.strictExpectedHead } : {}),
       syncedCommit: this.syncedCommit,
       syncedDigests: Object.fromEntries(this.syncedDigests.entries()),
@@ -828,13 +832,14 @@ export class NodeHubService {
     this.syncTimer.unref?.();
   }
 
-  async #stageAndCommitRestore(inspection, { expectedLocalToken = null } = {}) {
+  async #stageAndCommitRestore(inspection, { expectedLocalToken = null, allowEmptyRemote = false } = {}) {
     const stageDir = path.join(this.dataDir, `.restore-${process.pid}-${Date.now()}-${randomBytes(2).toString('hex')}`);
     fs.mkdirSync(stageDir, { recursive: true });
     const nextDigests = new Map();
     const now = new Date().toISOString();
     const prevBlocking = this.blockingWritesForRestore;
     this.blockingWritesForRestore = true;
+    let emptyTarget = false;
     try {
       for (const file of inspection.files) {
         const bytes = await this.github.readFile(file.sha);
@@ -846,8 +851,12 @@ export class NodeHubService {
         nextDigests.set(file.path, sha256Hex(bytes));
       }
       const stageHub = core.createHub({ dataDir: stageDir });
-      if (!stageHub.listGroups().length && !stageHub.listAccounts().length) {
-        throw new Error('恢复的备份文件无法读取');
+      const stageHasData = stageHub.listGroups().length > 0 || stageHub.listAccounts().length > 0;
+      if (!stageHasData) {
+        if (!allowEmptyRemote || inspection.hasData) {
+          throw new Error('恢复的备份文件无法读取');
+        }
+        emptyTarget = true;
       }
 
       if (expectedLocalToken !== null) {
@@ -855,7 +864,7 @@ export class NodeHubService {
         const currentLocalToken = computeConflictSnapshotToken(currentLocalFiles, inspection.head, inspection.files);
         if (currentLocalToken !== expectedLocalToken) {
           const diff = compareLocalAndRemoteFiles(currentLocalFiles, inspection.files);
-          if (!inspection.hasData || currentLocalFiles.size === 0 || diff.identical) {
+          if (!this.syncPausedByUser && this.conflictOrigin !== 'resume_conflict' && (!inspection.hasData || currentLocalFiles.size === 0 || diff.identical)) {
             this.syncConflict = null;
           } else {
             this.syncConflict = await this.#buildConflictSummary(currentLocalFiles, inspection);
@@ -881,13 +890,13 @@ export class NodeHubService {
         syncedCommit: inspection.head,
         syncedDigests: Object.fromEntries(nextDigests.entries()),
         pendingPaths: {},
-        emptyRemote: false,
+        emptyRemote: emptyTarget,
         lastPullAt: now,
         lastSyncAt: this.syncMeta.lastSyncAt,
       };
       commitRestoreTransaction(this.dataDir, {
-        replacementDir: fs.existsSync(stageGroupsDir) ? stageGroupsDir : null,
-        replacementAccountsFile: fs.existsSync(stageAccountsFile) ? stageAccountsFile : null,
+        replacementDir: !emptyTarget && fs.existsSync(stageGroupsDir) ? stageGroupsDir : null,
+        replacementAccountsFile: !emptyTarget && fs.existsSync(stageAccountsFile) ? stageAccountsFile : null,
         swapDirectory: true,
         nextSyncState,
         hooks: this.txHooks,
@@ -900,17 +909,18 @@ export class NodeHubService {
 
     this.baselineVerified = true;
     this.syncPausedByUser = false;
+    this.conflictOrigin = null;
     this.strictExpectedHead = undefined;
     this.syncConflict = null;
     this.syncedCommit = inspection.head;
     this.syncedDigests = nextDigests;
     this.pendingPaths.clear();
     this.syncMeta.ready = true;
-    this.syncMeta.emptyRemote = false;
+    this.syncMeta.emptyRemote = emptyTarget;
     this.syncMeta.lastPullAt = now;
     this.syncMeta.lastError = null;
     this.broadcast({ groupId: '*', kind: 'github_pulled' });
-    return { restored: true, emptyRemote: false, pulled: inspection.files.length };
+    return { restored: true, emptyRemote: emptyTarget, pulled: inspection.files.length };
   }
 
   async #buildConflictSummary(localFiles, inspection) {
@@ -959,10 +969,29 @@ export class NodeHubService {
       const localHasData = this.hub().listGroups().length > 0 || this.hub().listAccounts().length > 0 || localFiles.size > 0;
       const now = new Date().toISOString();
 
+      // Never auto-push, auto-restore, or clear user pause when the user explicitly paused sync
+      // OR when this instance entered a conflict from an interrupted overwrite (e.g., peer emptied remote).
+      if (this.syncPausedByUser || this.conflictOrigin === 'resume_conflict') {
+        this.syncConflict = await this.#buildConflictSummary(localFiles, inspection);
+        this.baselineVerified = false;
+        this.syncMeta.ready = true;
+        this.syncMeta.emptyRemote = !inspection.hasData;
+        this.syncMeta.lastPullAt = now;
+        this.syncMeta.lastError = null;
+        return {
+          restored: false,
+          conflict: true,
+          pausedByUser: this.syncPausedByUser,
+          summary: this.getPublicSyncConflict(),
+          scenario: 'conflict_paused',
+        };
+      }
+
       // Scenario 1: Both local and remote are empty -> initialize baseline
       if (!localHasData && !inspection.hasData) {
         this.baselineVerified = true;
         this.syncPausedByUser = false;
+        this.conflictOrigin = null;
         this.syncConflict = null;
         this.syncedCommit = inspection.head || null;
         this.syncedDigests.clear();
@@ -979,6 +1008,7 @@ export class NodeHubService {
       if (localHasData && !inspection.hasData) {
         this.baselineVerified = true;
         this.syncPausedByUser = false;
+        this.conflictOrigin = null;
         this.syncConflict = null;
         this.syncedCommit = inspection.head || null;
         this.syncedDigests.clear();
@@ -1013,6 +1043,7 @@ export class NodeHubService {
       if (diff.identical) {
         this.baselineVerified = true;
         this.syncPausedByUser = false;
+        this.conflictOrigin = null;
         this.syncConflict = null;
         this.syncedCommit = inspection.head || null;
         this.syncedDigests = new Map([...localFiles.entries()].map(([p, info]) => [p, info.digest]));
@@ -1028,6 +1059,7 @@ export class NodeHubService {
       // Scenario 5: Both sides have differing data -> pause sync server-side, keep local chat usable!
       this.syncConflict = await this.#buildConflictSummary(localFiles, inspection);
       this.baselineVerified = false;
+      this.conflictOrigin = this.conflictOrigin || 'first_bind';
       this.syncMeta.ready = true;
       this.syncMeta.emptyRemote = false;
       this.syncMeta.lastPullAt = now;
@@ -1091,6 +1123,7 @@ export class NodeHubService {
       if (diff.identical) {
         this.baselineVerified = true;
         this.syncPausedByUser = false;
+        this.conflictOrigin = null;
         this.strictExpectedHead = undefined;
         this.syncConflict = null;
         this.syncedCommit = latestInspection.head || null;
@@ -1108,6 +1141,7 @@ export class NodeHubService {
       // into a persisted conflict_paused state so the owner can inspect & re-confirm without deadlock.
       this.baselineVerified = false;
       this.syncPausedByUser = false;
+      this.conflictOrigin = 'resume_conflict';
       this.strictExpectedHead = undefined;
       this.syncedCommit = null;
       this.syncedDigests.clear();
@@ -1122,6 +1156,7 @@ export class NodeHubService {
     } catch {
       this.baselineVerified = false;
       this.syncPausedByUser = false;
+      this.conflictOrigin = 'resume_conflict';
       this.strictExpectedHead = undefined;
       this.syncedCommit = null;
       this.syncedDigests.clear();
@@ -1133,15 +1168,34 @@ export class NodeHubService {
     }
   }
 
+  async #inspectConflictReadOnly() {
+    // Strictly read-only summary refresh: NEVER pushes to remote, NEVER restores/modifies local data,
+    // NEVER clears user pause (syncPausedByUser), and NEVER flips baselineVerified to true.
+    try {
+      const inspection = await this.github.inspect();
+      const localFiles = collectDataFiles(this.dataDir);
+      const localHasData = this.hub().listGroups().length > 0 || this.hub().listAccounts().length > 0 || localFiles.size > 0;
+      const diff = compareLocalAndRemoteFiles(localFiles, inspection.files);
+      const mustHoldForConfirmation = this.syncPausedByUser
+        || this.conflictOrigin === 'resume_conflict'
+        || (localHasData && inspection.hasData && !diff.identical);
+      this.syncConflict = mustHoldForConfirmation
+        ? await this.#buildConflictSummary(localFiles, inspection)
+        : null;
+      if (localHasData) this.syncMeta.ready = true;
+      this.syncMeta.emptyRemote = !inspection.hasData;
+      this.syncMeta.lastError = null;
+    } catch (error) {
+      this.syncMeta.lastError = error.message;
+    }
+  }
+
   async inspectSyncConflict() {
     if (!this.github.enabled) {
       return { conflict: false, summary: null, status: await this.status() };
     }
     if (!this.baselineVerified) {
-      if (!this.restoring) {
-        this.restoring = this.#preflightFirstBind().finally(() => { this.restoring = null; });
-      }
-      await this.restoring;
+      await this.#inspectConflictReadOnly();
     } else if (this.strictExpectedHead !== undefined && this.pendingPaths.size > 0 && !this.pushing) {
       try {
         const liveInspection = await this.github.inspect();
@@ -1188,11 +1242,12 @@ export class NodeHubService {
       const liveToken = computeConflictSnapshotToken(liveLocalFiles, liveInspection.head, liveInspection.files);
       if (liveToken !== snapshotToken) {
         const diff = compareLocalAndRemoteFiles(liveLocalFiles, liveInspection.files);
-        if (!liveInspection.hasData || liveLocalFiles.size === 0 || diff.identical) {
-          this.syncConflict = null;
-        } else {
-          this.syncConflict = await this.#buildConflictSummary(liveLocalFiles, liveInspection);
-        }
+        const keepSummary = this.syncPausedByUser
+          || this.conflictOrigin === 'resume_conflict'
+          || (liveInspection.hasData && liveLocalFiles.size > 0 && !diff.identical);
+        this.syncConflict = keepSummary
+          ? await this.#buildConflictSummary(liveLocalFiles, liveInspection)
+          : null;
         throw Object.assign(
           new Error('确认前本地或远端数据已发生变化，已刷新最新对比摘要，请核对后重新确认'),
           { status: 409, code: 'snapshot_stale', conflict: this.getPublicSyncConflict() },
@@ -1202,7 +1257,10 @@ export class NodeHubService {
       if (action === 'overwrite_local') {
         let startRestore;
         const gate = new Promise((resolve) => { startRestore = resolve; });
-        const restoreWork = gate.then(() => this.#stageAndCommitRestore(liveInspection, { expectedLocalToken: liveToken }));
+        const restoreWork = gate.then(() => this.#stageAndCommitRestore(liveInspection, {
+          expectedLocalToken: liveToken,
+          allowEmptyRemote: true,
+        }));
         this.restoring = restoreWork.finally(() => { this.restoring = null; });
         startRestore();
         const restored = await this.restoring;
@@ -1217,6 +1275,7 @@ export class NodeHubService {
         pendingPaths: new Map(this.pendingPaths),
         baselineVerified: this.baselineVerified,
         syncPausedByUser: this.syncPausedByUser,
+        conflictOrigin: this.conflictOrigin,
         syncConflict: this.syncConflict,
         strictExpectedHead: this.strictExpectedHead,
       };
@@ -1237,6 +1296,7 @@ export class NodeHubService {
       this.pendingPaths.clear();
       this.baselineVerified = true;
       this.syncPausedByUser = false;
+      this.conflictOrigin = null;
       this.syncConflict = null;
       this.syncMeta.ready = true;
       this.syncMeta.lastError = null;
@@ -1469,6 +1529,11 @@ export class NodeHubService {
   async #flushAll() {
     this.#refreshPendingFromDisk();
     if (this.pendingPaths.size === 0) {
+      if (this.strictExpectedHead !== undefined || this.conflictOrigin !== null) {
+        this.strictExpectedHead = undefined;
+        this.conflictOrigin = null;
+        this.#saveSyncState();
+      }
       return { changed: 0, uploaded: 0, deleted: 0 };
     }
 

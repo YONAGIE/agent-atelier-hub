@@ -1565,4 +1565,125 @@ test('Sync conflict races: overwrite_local blocks concurrent writes & re-verifie
     assert.ok(reboot2.hub().getGroup(gid).messages.some((m) => m.content === 'peer-commit-mid-resume'));
     reboot2.dispose();
   }
+
+  // Case 5: Read-only inspectSyncConflict() MUST preserve user pause & perform ZERO writes/restores across ALL 3 edge states:
+  //         (a) remote became empty (deleted last group), (b) local became empty, (c) both sides became identical!
+  {
+    // 5a. Multi-batch overwrite interrupted -> peer deletes last group -> resume enters conflict -> user pauses -> refresh summary MUST NOT unpause or resurrect remote group!
+    const dirA = mkDir('pause-refresh-remote-empty');
+    fs.cpSync(path.join(dirSeed, 'groups'), path.join(dirA, 'groups'), { recursive: true });
+    const prepA = new NodeHubService({ dataDir: dirA, env: {} });
+    await prepA.run((h) => h.sendMessage(gid, { memberId: 'owner', type: 'chat', content: 'local-before-empty' }));
+    for (let i = 0; i < 16; i++) {
+      fs.writeFileSync(path.join(dirA, 'groups', gid, `pad-${String(i).padStart(2, '0')}.txt`), `p-${i}`);
+    }
+    prepA.dispose();
+
+    const svcA = new NodeHubService({ dataDir: dirA, env });
+    const snapA = await svcA.startupSync();
+    assert.equal(snapA.conflict, true);
+    let cA = 0;
+    const origPushA = svcA.github.pushFiles.bind(svcA.github);
+    svcA.github.pushFiles = async (files, opts) => {
+      if (++cA === 2) throw new Error('drop before batch 2');
+      return origPushA(files, opts);
+    };
+    assert.equal((await svcA.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: snapA.summary.snapshotToken })).ok, false);
+    svcA.dispose();
+
+    // Peer deletes the last group on remote -> remote is now a valid committed empty snapshot!
+    const peerDel = new NodeHubService({ dataDir: mkDir('peer-del-last'), env });
+    await peerDel.startupSync();
+    await peerDel.run((h) => h.deleteGroup(gid));
+    assert.ok(!(await peerDel.push({ manual: true })).error);
+    peerDel.dispose();
+
+    const rebootA = new NodeHubService({ dataDir: dirA, env });
+    await rebootA.startupSync();
+    const resA = await rebootA.push({ manual: true });
+    assert.equal(resA.code, 'remote_head_changed');
+    assert.equal((await rebootA.resolveSyncConflict({ action: 'keep_local_paused' })).status.pausedByUser, true);
+
+    const writesBeforeA = mock.getWriteAttempts();
+    const refreshA = await rebootA.inspectSyncConflict();
+    await new Promise((r) => setTimeout(r, 700));
+    assert.equal(refreshA.status.pausedByUser, true, 'Refresh must keep pausedByUser=true when remote is empty');
+    assert.equal(refreshA.status.mode, 'conflict_paused');
+    assert.equal(refreshA.status.baselineVerified, false);
+    assert.equal(refreshA.status.pending, 0);
+    assert.equal(refreshA.conflict, true);
+    assert.equal(mock.getWriteAttempts(), writesBeforeA, 'Refresh must perform ZERO remote writes');
+    assert.equal(Boolean(mock.getBranchFiles('main')[`data/groups/${gid}/meta.json`]), false, 'Deleted remote group must NOT be resurrected');
+
+    // Restart while paused + remote empty -> STILL paused with zero writes; explicit overwrite_local accepts empty remote cleanly!
+    rebootA.dispose();
+    const rebootA2 = new NodeHubService({ dataDir: dirA, env });
+    assert.equal((await rebootA2.startupSync()).pausedByUser, true);
+    const refreshA2 = await rebootA2.inspectSyncConflict();
+    assert.equal(refreshA2.status.pausedByUser, true);
+    assert.equal(mock.getWriteAttempts(), writesBeforeA);
+    const acceptEmpty = await rebootA2.resolveSyncConflict({ action: 'overwrite_local', snapshotToken: refreshA2.summary.snapshotToken });
+    assert.equal(acceptEmpty.ok, true);
+    assert.equal(acceptEmpty.emptyRemote, true);
+    assert.equal(rebootA2.hub().listGroups().length, 0);
+    rebootA2.dispose();
+
+    // Re-seed remote with a group for 5b & 5c
+    const reseed = new NodeHubService({ dataDir: mkDir('reseed-5bc'), env });
+    await reseed.startupSync();
+    const g2 = await reseed.run((h) => h.createGroup({ name: '暂停刷新验证群', trackTitle: '主线一', goal: '验证本地空与双端一致' }));
+    const g2Id = g2.meta.id;
+    assert.ok(!(await reseed.push({ manual: true })).error);
+    const reseedDir = reseed.dataDir;
+    reseed.dispose();
+
+    // 5b. Local becomes empty while user is paused -> refresh MUST NOT auto-restore remote data or unpause!
+    const dirB = mkDir('pause-refresh-local-empty');
+    const seedB = new NodeHubService({ dataDir: dirB, env: {} });
+    await seedB.run((h) => h.createGroup({ name: '将被删除的本地群', trackTitle: '主线一', goal: '制造初始冲突' }));
+    seedB.dispose();
+    const svcB = new NodeHubService({ dataDir: dirB, env });
+    assert.equal((await svcB.startupSync()).conflict, true);
+    assert.equal((await svcB.resolveSyncConflict({ action: 'keep_local_paused' })).status.pausedByUser, true);
+    // Delete all local groups while paused
+    for (const lg of svcB.hub().listGroups()) await svcB.run((h) => h.deleteGroup(lg.id));
+    assert.equal(svcB.hub().listGroups().length, 0);
+    const writesBeforeB = mock.getWriteAttempts();
+    const refreshB = await svcB.inspectSyncConflict();
+    assert.equal(refreshB.status.pausedByUser, true, 'Refresh must keep pausedByUser=true when local is empty');
+    assert.equal(refreshB.status.mode, 'conflict_paused');
+    assert.equal(refreshB.status.baselineVerified, false);
+    assert.equal(refreshB.conflict, true);
+    assert.equal(svcB.hub().listGroups().length, 0, 'Refresh must NOT silently restore remote data into empty local dir');
+    assert.equal(mock.getWriteAttempts(), writesBeforeB);
+    svcB.dispose();
+
+    // 5c. Both sides become identical while user is paused -> refresh MUST keep pausedByUser=true with zero writes!
+    const dirC = mkDir('pause-refresh-identical');
+    const seedC = new NodeHubService({ dataDir: dirC, env: {} });
+    await seedC.run((h) => h.createGroup({ name: '临时差异群', trackTitle: '主线一', goal: '制造初始冲突' }));
+    seedC.dispose();
+    const svcC = new NodeHubService({ dataDir: dirC, env });
+    assert.equal((await svcC.startupSync()).conflict, true);
+    assert.equal((await svcC.resolveSyncConflict({ action: 'keep_local_paused' })).status.pausedByUser, true);
+    // Replace local groups/ with exact remote contents so both sides are now byte-for-byte identical while paused
+    fs.rmSync(path.join(dirC, 'groups'), { recursive: true, force: true });
+    fs.cpSync(path.join(reseedDir, 'groups'), path.join(dirC, 'groups'), { recursive: true });
+    const writesBeforeC = mock.getWriteAttempts();
+    const refreshC = await svcC.inspectSyncConflict();
+    assert.equal(refreshC.status.pausedByUser, true, 'Refresh must keep pausedByUser=true even when both sides match');
+    assert.equal(refreshC.status.mode, 'conflict_paused');
+    assert.equal(refreshC.status.baselineVerified, false);
+    assert.equal(refreshC.conflict, true);
+    assert.equal(refreshC.summary.diff.identical, true);
+    assert.equal(mock.getWriteAttempts(), writesBeforeC, 'Refresh must perform ZERO remote writes when identical');
+    // Explicit user confirmation later resumes cleanly with 0 extra commits!
+    const resumeC = await svcC.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: refreshC.summary.snapshotToken });
+    assert.equal(resumeC.ok, true);
+    assert.equal(resumeC.status.mode, 'github_backup');
+    assert.equal(resumeC.status.pausedByUser, false);
+    assert.equal(mock.getWriteAttempts(), writesBeforeC, 'Confirming already-identical snapshot needs 0 remote writes');
+    assert.equal(svcC.hub().listGroups()[0].id, g2Id);
+    svcC.dispose();
+  }
 });
