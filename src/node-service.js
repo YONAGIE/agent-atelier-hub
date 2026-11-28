@@ -20,6 +20,11 @@ function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+function gitBlobShaHex(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  return createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+}
+
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
@@ -32,7 +37,7 @@ function collectDataFiles(dataDir) {
   const accountsFile = path.join(dataDir, 'accounts.json');
   if (fs.existsSync(accountsFile) && fs.statSync(accountsFile).isFile()) {
     const bytes = fs.readFileSync(accountsFile);
-    map.set('data/accounts.json', { full: accountsFile, bytes, digest: sha256Hex(bytes) });
+    map.set('data/accounts.json', { full: accountsFile, bytes, digest: sha256Hex(bytes), gitSha: gitBlobShaHex(bytes) });
   }
   const groupsRoot = path.join(dataDir, 'groups');
   if (!fs.existsSync(groupsRoot)) return map;
@@ -45,12 +50,101 @@ function collectDataFiles(dataDir) {
         const rel = 'data/' + path.relative(dataDir, full).replace(/\\/g, '/');
         if (!isDataFile(rel)) continue;
         const bytes = fs.readFileSync(full);
-        map.set(rel, { full, bytes, digest: sha256Hex(bytes) });
+        map.set(rel, { full, bytes, digest: sha256Hex(bytes), gitSha: gitBlobShaHex(bytes) });
       }
     }
   };
   walk(groupsRoot);
   return map;
+}
+
+function summarizeDataDir(dataDir, filesMap = null) {
+  const hub = core.createHub({ dataDir });
+  const groups = hub.listGroups();
+  const accounts = hub.listAccounts();
+  let messages = 0;
+  let attachments = 0;
+  let latestMs = 0;
+  let latestUpdatedAt = null;
+  const considerTs = (ts) => {
+    if (!ts) return;
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms) && ms > latestMs) {
+      latestMs = ms;
+      latestUpdatedAt = new Date(ms).toISOString();
+    }
+  };
+  for (const acc of accounts) {
+    considerTs(acc.updatedAt || acc.createdAt);
+  }
+  for (const gMeta of groups) {
+    considerTs(gMeta.updatedAt || gMeta.createdAt);
+    const g = hub.getGroup(gMeta.id);
+    if (!g) continue;
+    const msgs = Array.isArray(g.messages) ? g.messages : [];
+    messages += msgs.length;
+    const atts = Array.isArray(g.state?.attachments) ? g.state.attachments.filter((a) => !a.isAvatar) : [];
+    attachments += atts.length;
+    considerTs(g.state?.updatedAt);
+    if (msgs.length > 0) considerTs(msgs[msgs.length - 1].createdAt);
+  }
+  const fileCount = filesMap ? filesMap.size : collectDataFiles(dataDir).size;
+  return {
+    groups: groups.length,
+    messages,
+    attachments,
+    accounts: accounts.length,
+    latestUpdatedAt,
+    fileCount,
+    groupNames: groups.map((g) => g.name || g.id).slice(0, 12),
+  };
+}
+
+function compareLocalAndRemoteFiles(localFiles, remoteFiles) {
+  const remoteMap = new Map((remoteFiles || []).map((f) => [f.path, f]));
+  let differentSamePathCount = 0;
+  let localOnlyCount = 0;
+  let remoteOnlyCount = 0;
+  let identicalCount = 0;
+  let accountsDiffer = false;
+
+  for (const [repoPath, info] of localFiles) {
+    const rem = remoteMap.get(repoPath);
+    if (!rem) {
+      localOnlyCount += 1;
+      if (repoPath === 'data/accounts.json') accountsDiffer = true;
+    } else if (rem.sha !== info.gitSha) {
+      differentSamePathCount += 1;
+      if (repoPath === 'data/accounts.json') accountsDiffer = true;
+    } else {
+      identicalCount += 1;
+    }
+  }
+  for (const [repoPath] of remoteMap) {
+    if (!localFiles.has(repoPath)) {
+      remoteOnlyCount += 1;
+      if (repoPath === 'data/accounts.json') accountsDiffer = true;
+    }
+  }
+  const identical = differentSamePathCount === 0 && localOnlyCount === 0 && remoteOnlyCount === 0;
+  return {
+    identical,
+    differentSamePathCount,
+    localOnlyCount,
+    remoteOnlyCount,
+    identicalCount,
+    accountsDiffer,
+  };
+}
+
+function computeConflictSnapshotToken(localFiles, remoteHead, remoteFiles) {
+  const localEntries = [...localFiles.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([p, info]) => `L:${p}:${info.gitSha}`);
+  const remoteEntries = [...(remoteFiles || [])]
+    .sort((a, b) => a.path.localeCompare(b.path))
+    .map((f) => `R:${f.path}:${f.sha}`);
+  return sha256Hex(Buffer.from(JSON.stringify({ head: remoteHead || null, localEntries, remoteEntries }), 'utf8'));
 }
 
 const SWAP_TX_FILENAME = '.hub-swap-tx.json';
@@ -456,6 +550,17 @@ export class NodeHubService {
     this.syncedCommit = sameRemote ? (persisted.syncedCommit || null) : null;
     this.syncedDigests = new Map(sameRemote ? Object.entries(persisted.syncedDigests || {}) : []);
     this.pendingPaths = new Map(sameRemote ? Object.entries(persisted.pendingPaths || {}) : []);
+    this.baselineVerified = Boolean(
+      sameRemote && (
+        persisted.baselineVerified === true
+        || persisted.syncedCommit !== null
+        || Object.keys(persisted.syncedDigests || {}).length > 0
+        || (persisted.emptyRemote === true && Boolean(persisted.lastPullAt))
+      )
+    );
+    this.syncPausedByUser = Boolean(sameRemote && persisted.pausedByUser === true);
+    this.syncConflict = null;
+    this.resolvingConflict = null;
     this.syncMeta = {
       ready: !this.github.enabled,
       emptyRemote: sameRemote ? Boolean(persisted.emptyRemote) : false,
@@ -464,7 +569,7 @@ export class NodeHubService {
       lastSyncAt: sameRemote ? (persisted.lastSyncAt || null) : null,
     };
 
-    if (this.github.enabled && sameRemote) {
+    if (this.github.enabled && sameRemote && this.baselineVerified && !this.syncPausedByUser) {
       // Detect any unpushed local edits or deletions that occurred right before a restart.
       this.#refreshPendingFromDisk();
     }
@@ -481,8 +586,8 @@ export class NodeHubService {
 
   canLocalBootstrap() {
     if (!this.localBootstrapEnabled || !this.bootstrapState) return false;
-    // Never allow blank-instance wizard while GitHub private-repo restore is pending, running, or failed.
-    if (this.github.enabled && (!this.syncMeta.ready || this.restoring || Boolean(this.syncMeta.lastError))) {
+    // Never allow blank-instance wizard while GitHub private-repo restore is pending, running, conflicted, or failed.
+    if (this.github.enabled && (!this.syncMeta.ready || this.restoring || Boolean(this.syncMeta.lastError) || Boolean(this.syncConflict))) {
       return false;
     }
     if (Date.now() > this.bootstrapState.expiresAt) {
@@ -629,6 +734,8 @@ export class NodeHubService {
       stateSeq: this.stateSeq,
       repo: this.github.repo,
       branch: this.github.branch,
+      baselineVerified: this.baselineVerified,
+      pausedByUser: this.syncPausedByUser,
       syncedCommit: this.syncedCommit,
       syncedDigests: Object.fromEntries(this.syncedDigests.entries()),
       pendingPaths: Object.fromEntries(this.pendingPaths.entries()),
@@ -636,6 +743,25 @@ export class NodeHubService {
       lastPullAt: this.syncMeta.lastPullAt,
       lastSyncAt: this.syncMeta.lastSyncAt,
     });
+  }
+
+  #canAutoSync() {
+    return Boolean(this.github.enabled && this.baselineVerified && !this.syncConflict && !this.syncPausedByUser);
+  }
+
+  getPublicSyncConflict() {
+    if (!this.syncConflict) return null;
+    return {
+      repo: this.syncConflict.repo,
+      branch: this.syncConflict.branch,
+      detectedAt: this.syncConflict.detectedAt,
+      snapshotToken: this.syncConflict.snapshotToken,
+      pausedByUser: this.syncPausedByUser,
+      local: this.syncConflict.local,
+      remote: this.syncConflict.remote,
+      diff: this.syncConflict.diff,
+      impact: this.syncConflict.impact,
+    };
   }
 
   hub() {
@@ -652,7 +778,7 @@ export class NodeHubService {
   }
 
   #refreshPendingFromDisk() {
-    if (!this.github.enabled) return false;
+    if (!this.#canAutoSync()) return false;
     const current = collectDataFiles(this.dataDir);
     let mutated = false;
 
@@ -682,7 +808,7 @@ export class NodeHubService {
   }
 
   #schedulePush(delayMs = 2500) {
-    if (!this.github.enabled) return;
+    if (!this.#canAutoSync()) return;
     if (this.syncTimer) clearTimeout(this.syncTimer);
     this.syncTimer = setTimeout(() => {
       this.syncTimer = null;
@@ -691,14 +817,223 @@ export class NodeHubService {
     this.syncTimer.unref?.();
   }
 
+  async #stageAndCommitRestore(inspection) {
+    const stageDir = path.join(this.dataDir, `.restore-${process.pid}-${Date.now()}-${randomBytes(2).toString('hex')}`);
+    fs.mkdirSync(stageDir, { recursive: true });
+    const nextDigests = new Map();
+    const now = new Date().toISOString();
+    try {
+      for (const file of inspection.files) {
+        const bytes = await this.github.readFile(file.sha);
+        if (bytes.byteLength !== file.size) throw new Error('GitHub 文件大小不符');
+        const rel = file.path.slice('data/'.length);
+        const target = path.join(stageDir, ...rel.split('/'));
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, bytes);
+        nextDigests.set(file.path, sha256Hex(bytes));
+      }
+      const stageHub = core.createHub({ dataDir: stageDir });
+      if (!stageHub.listGroups().length && !stageHub.listAccounts().length) {
+        throw new Error('恢复的备份文件无法读取');
+      }
+
+      const stageGroupsDir = path.join(stageDir, 'groups');
+      const stageAccountsFile = path.join(stageDir, 'accounts.json');
+      const nextSeq = this.stateSeq + 1;
+      const restoreTxId = `tx_${Date.now()}_${randomBytes(4).toString('hex')}`;
+      const nextSyncState = {
+        stateSeq: nextSeq,
+        restoreTxId,
+        repo: this.github.repo,
+        branch: this.github.branch,
+        baselineVerified: true,
+        pausedByUser: false,
+        syncedCommit: inspection.head,
+        syncedDigests: Object.fromEntries(nextDigests.entries()),
+        pendingPaths: {},
+        emptyRemote: false,
+        lastPullAt: now,
+        lastSyncAt: this.syncMeta.lastSyncAt,
+      };
+      commitRestoreTransaction(this.dataDir, {
+        replacementDir: fs.existsSync(stageGroupsDir) ? stageGroupsDir : null,
+        replacementAccountsFile: fs.existsSync(stageAccountsFile) ? stageAccountsFile : null,
+        swapDirectory: true,
+        nextSyncState,
+        hooks: this.txHooks,
+      });
+      this.stateSeq = nextSeq;
+    } finally {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+
+    this.baselineVerified = true;
+    this.syncPausedByUser = false;
+    this.syncConflict = null;
+    this.syncedCommit = inspection.head;
+    this.syncedDigests = nextDigests;
+    this.pendingPaths.clear();
+    this.syncMeta.ready = true;
+    this.syncMeta.emptyRemote = false;
+    this.syncMeta.lastPullAt = now;
+    this.syncMeta.lastError = null;
+    this.broadcast({ groupId: '*', kind: 'github_pulled' });
+    return { restored: true, emptyRemote: false, pulled: inspection.files.length };
+  }
+
+  async #buildConflictSummary(localFiles, inspection) {
+    const diff = compareLocalAndRemoteFiles(localFiles, inspection.files);
+    const localSummary = summarizeDataDir(this.dataDir, localFiles);
+    const stageDir = path.join(this.dataDir, `.inspect-${process.pid}-${Date.now()}-${randomBytes(2).toString('hex')}`);
+    fs.mkdirSync(stageDir, { recursive: true });
+    let remoteSummary;
+    try {
+      for (const file of inspection.files) {
+        const bytes = await this.github.readFile(file.sha);
+        if (bytes.byteLength !== file.size) throw new Error('GitHub 文件大小不符');
+        const rel = file.path.slice('data/'.length);
+        const target = path.join(stageDir, ...rel.split('/'));
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, bytes);
+      }
+      remoteSummary = {
+        ...summarizeDataDir(stageDir, new Map(inspection.files.map((f) => [f.path, f]))),
+        head: inspection.head || null,
+      };
+    } finally {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+    const snapshotToken = computeConflictSnapshotToken(localFiles, inspection.head, inspection.files);
+    const impact = {
+      overwriteRemote: `将以本地快照（${localSummary.groups} 个群、${localSummary.messages} 条消息、${localSummary.attachments} 个附件、${localSummary.accounts} 个账号）完整替换远端私库（替换 ${diff.differentSamePathCount} 个同名不同内容文件，新增 ${diff.localOnlyCount} 个本地独有文件，删除 ${diff.remoteOnlyCount} 个远端独有文件）。`,
+      overwriteLocal: `将以远端私库快照（${remoteSummary.groups} 个群、${remoteSummary.messages} 条消息、${remoteSummary.attachments} 个附件、${remoteSummary.accounts} 个账号）完整替换本地数据（覆盖本地 ${localSummary.groups} 个群、${localSummary.accounts} 个账号、${localSummary.attachments} 个附件）。`,
+    };
+    return {
+      repo: this.github.repo,
+      branch: this.github.branch,
+      detectedAt: new Date().toISOString(),
+      snapshotToken,
+      local: localSummary,
+      remote: remoteSummary,
+      diff,
+      impact,
+    };
+  }
+
+  async #preflightFirstBind() {
+    try {
+      const inspection = await this.github.inspect();
+      const localFiles = collectDataFiles(this.dataDir);
+      const localHasData = this.hub().listGroups().length > 0 || this.hub().listAccounts().length > 0 || localFiles.size > 0;
+      const now = new Date().toISOString();
+
+      // Scenario 1: Both local and remote are empty -> initialize baseline
+      if (!localHasData && !inspection.hasData) {
+        this.baselineVerified = true;
+        this.syncPausedByUser = false;
+        this.syncConflict = null;
+        this.syncedCommit = inspection.head || null;
+        this.syncedDigests.clear();
+        this.pendingPaths.clear();
+        this.syncMeta.ready = true;
+        this.syncMeta.emptyRemote = true;
+        this.syncMeta.lastPullAt = now;
+        this.syncMeta.lastError = null;
+        this.#saveSyncState();
+        return { restored: true, emptyRemote: true, emptyRepo: inspection.emptyRepo, pulled: 0, scenario: 'both_empty' };
+      }
+
+      // Scenario 2: Local has data and remote is empty -> establish baseline & queue initial upload
+      if (localHasData && !inspection.hasData) {
+        this.baselineVerified = true;
+        this.syncPausedByUser = false;
+        this.syncConflict = null;
+        this.syncedCommit = inspection.head || null;
+        this.syncedDigests.clear();
+        this.pendingPaths.clear();
+        this.syncMeta.ready = true;
+        this.syncMeta.emptyRemote = true;
+        this.syncMeta.lastPullAt = now;
+        this.syncMeta.lastError = null;
+        this.#refreshPendingFromDisk();
+        this.#saveSyncState();
+        if (this.pendingPaths.size > 0) this.#schedulePush(500);
+        return {
+          restored: true,
+          emptyRemote: true,
+          emptyRepo: inspection.emptyRepo,
+          initializedFromLocal: true,
+          pending: this.pendingPaths.size,
+          pulled: 0,
+          scenario: 'local_only_init',
+        };
+      }
+
+      // Scenario 3: Local is empty and remote has data -> restore from remote and establish baseline
+      if (!localHasData && inspection.hasData) {
+        const res = await this.#stageAndCommitRestore(inspection);
+        return { ...res, scenario: 'remote_only_restore' };
+      }
+
+      // Both local and remote have data -> compare actual file contents byte-for-byte via Git blob SHA1
+      const diff = compareLocalAndRemoteFiles(localFiles, inspection.files);
+      // Scenario 4: Both sides have identical file contents -> register baseline with zero transfer
+      if (diff.identical) {
+        this.baselineVerified = true;
+        this.syncPausedByUser = false;
+        this.syncConflict = null;
+        this.syncedCommit = inspection.head || null;
+        this.syncedDigests = new Map([...localFiles.entries()].map(([p, info]) => [p, info.digest]));
+        this.pendingPaths.clear();
+        this.syncMeta.ready = true;
+        this.syncMeta.emptyRemote = false;
+        this.syncMeta.lastPullAt = now;
+        this.syncMeta.lastError = null;
+        this.#saveSyncState();
+        return { restored: false, identical: true, emptyRemote: false, pulled: 0, scenario: 'identical_baseline' };
+      }
+
+      // Scenario 5: Both sides have differing data -> pause sync server-side, keep local chat usable!
+      this.syncConflict = await this.#buildConflictSummary(localFiles, inspection);
+      this.baselineVerified = false;
+      this.syncMeta.ready = true;
+      this.syncMeta.emptyRemote = false;
+      this.syncMeta.lastPullAt = now;
+      this.syncMeta.lastError = null;
+      return {
+        restored: false,
+        conflict: true,
+        summary: this.getPublicSyncConflict(),
+        scenario: 'conflict_paused',
+      };
+    } catch (error) {
+      this.syncMeta.lastError = error.message;
+      // Scenario 6 / network error: if local already has data, keep local chat usable while sync stays blocked.
+      if (this.hub().listGroups().length > 0 || this.hub().listAccounts().length > 0) {
+        this.syncMeta.ready = true;
+      }
+      return { restored: false, error: error.message };
+    }
+  }
+
   async startupSync() {
     if (!this.github.enabled) {
       this.syncMeta.ready = true;
-      return { skipped: true, reason: '本地存储模式（未配置 GitHub 同步）' };
+      return { skipped: true, mode: 'local', reason: '本地版模式（未绑定 GitHub 私库）' };
+    }
+    if (this.syncPausedByUser && !this.baselineVerified) {
+      this.syncMeta.ready = true;
+      return { restored: false, pausedByUser: true, conflict: Boolean(this.syncConflict), scenario: 'paused_by_user' };
+    }
+    if (!this.baselineVerified) {
+      if (!this.restoring) {
+        this.restoring = this.#preflightFirstBind().finally(() => { this.restoring = null; });
+      }
+      return this.restoring;
     }
     this.#refreshPendingFromDisk();
     if (this.pendingPaths.size > 0) {
-      // Local has persisted unpushed edits or deletions from before restart:
+      // Local has persisted unpushed edits or deletions from before restart on a verified baseline:
       // NEVER overwrite local state with stale remote data; mark ready and flush pending queue.
       this.syncMeta.ready = true;
       this.syncMeta.lastError = null;
@@ -712,13 +1047,123 @@ export class NodeHubService {
     return this.restore({ manual: false });
   }
 
+  async inspectSyncConflict() {
+    if (!this.github.enabled) {
+      return { conflict: false, summary: null, status: await this.status() };
+    }
+    if (!this.baselineVerified) {
+      if (!this.restoring) {
+        this.restoring = this.#preflightFirstBind().finally(() => { this.restoring = null; });
+      }
+      await this.restoring;
+    }
+    return {
+      conflict: Boolean(this.syncConflict),
+      summary: this.getPublicSyncConflict(),
+      status: await this.status(),
+    };
+  }
+
+  async resolveSyncConflict({ action, snapshotToken = '' } = {}) {
+    if (!this.github.enabled) throw unavailable('当前为本地版，未绑定 GitHub 私库', 400);
+    if (!['overwrite_remote', 'overwrite_local', 'keep_local_paused'].includes(action)) {
+      throw unavailable('无效的冲突处理操作，支持 overwrite_remote / overwrite_local / keep_local_paused', 400);
+    }
+    if (this.resolvingConflict) {
+      throw unavailable('同步冲突处理正在执行，请勿重复提交', 409);
+    }
+    if (this.baselineVerified && !this.syncConflict) {
+      throw unavailable('当前没有待处理的首次绑定冲突', 409);
+    }
+
+    const work = (async () => {
+      if (action === 'keep_local_paused') {
+        this.syncPausedByUser = true;
+        this.syncMeta.ready = true;
+        this.#saveSyncState();
+        return { ok: true, action, status: await this.status() };
+      }
+
+      if (!snapshotToken || typeof snapshotToken !== 'string') {
+        throw unavailable('缺少确认所需的快照指纹 snapshotToken，请先刷新冲突摘要', 400);
+      }
+
+      const liveInspection = await this.github.inspect();
+      const liveLocalFiles = collectDataFiles(this.dataDir);
+      const liveToken = computeConflictSnapshotToken(liveLocalFiles, liveInspection.head, liveInspection.files);
+      if (liveToken !== snapshotToken) {
+        const diff = compareLocalAndRemoteFiles(liveLocalFiles, liveInspection.files);
+        if (!liveInspection.hasData || liveLocalFiles.size === 0 || diff.identical) {
+          this.syncConflict = null;
+        } else {
+          this.syncConflict = await this.#buildConflictSummary(liveLocalFiles, liveInspection);
+        }
+        throw Object.assign(
+          new Error('确认前本地或远端数据已发生变化，已刷新最新对比摘要，请核对后重新确认'),
+          { status: 409, code: 'snapshot_stale', conflict: this.getPublicSyncConflict() },
+        );
+      }
+
+      if (action === 'overwrite_local') {
+        const restored = await this.#stageAndCommitRestore(liveInspection);
+        return { ok: true, action, ...restored, status: await this.status() };
+      }
+
+      // action === 'overwrite_remote': full snapshot overwrite including remote-only file deletions & crash recovery!
+      const nextDigests = new Map();
+      for (const file of liveInspection.files) {
+        const onDisk = liveLocalFiles.get(file.path);
+        if (onDisk && onDisk.gitSha === file.sha) {
+          nextDigests.set(file.path, onDisk.digest);
+        } else {
+          // Sentinel digest guarantees #refreshPendingFromDisk queues modified files for upload
+          // AND remote-only files for deletion (bytes: null), surviving mid-push crashes!
+          nextDigests.set(file.path, `__remote__:${file.sha}`);
+        }
+      }
+      this.syncedDigests = nextDigests;
+      this.syncedCommit = liveInspection.head || null;
+      this.pendingPaths.clear();
+      this.baselineVerified = true;
+      this.syncPausedByUser = false;
+      this.syncConflict = null;
+      this.syncMeta.ready = true;
+      this.syncMeta.lastError = null;
+      this.#refreshPendingFromDisk();
+      this.#saveSyncState();
+
+      const pushResult = await this.push({ manual: false });
+      if (pushResult?.error) {
+        return {
+          ok: false,
+          action,
+          error: pushResult.error,
+          pending: this.pendingPaths.size,
+          status: await this.status(),
+        };
+      }
+      return { ok: true, action, pushResult, status: await this.status() };
+    })();
+
+    this.resolvingConflict = work.finally(() => { this.resolvingConflict = null; });
+    return this.resolvingConflict;
+  }
+
   async status() {
     this.#refreshPendingFromDisk();
+    const mode = !this.github.enabled
+      ? 'local'
+      : ((this.syncConflict || this.syncPausedByUser || !this.baselineVerified) ? 'conflict_paused' : 'github_backup');
     return {
+      mode,
+      dataDir: this.dataDir,
       enabled: this.github.enabled,
       repo: this.github.repo || null,
       branch: this.github.branch,
       ready: this.syncMeta.ready && !this.restoring,
+      baselineVerified: this.baselineVerified,
+      pausedByUser: this.syncPausedByUser,
+      conflict: this.getPublicSyncConflict(),
       emptyRemote: this.syncMeta.emptyRemote,
       pending: this.pendingPaths.size,
       maxRetries: this.github.maxRetries,
@@ -742,6 +1187,15 @@ export class NodeHubService {
 
   async restore({ manual = false } = {}) {
     if (!this.github.enabled) return { skipped: true, reason: '未配置 GitHub 同步' };
+    if (!this.baselineVerified || this.syncConflict || this.syncPausedByUser) {
+      if (manual) {
+        throw Object.assign(
+          new Error('首次绑定检测到双端数据冲突或同步已暂停，请先在设置页核对两端摘要并确认处理方式'),
+          { status: 409, code: 'sync_conflict', conflict: this.getPublicSyncConflict() },
+        );
+      }
+      return this.startupSync();
+    }
     if (!this.restoring) {
       this.restoring = this.#doRestore({ manual }).finally(() => { this.restoring = null; });
     }
@@ -780,6 +1234,8 @@ export class NodeHubService {
             restoreTxId,
             repo: this.github.repo,
             branch: this.github.branch,
+            baselineVerified: true,
+            pausedByUser: false,
             syncedCommit: inspection.head,
             syncedDigests: {},
             pendingPaths: {},
@@ -795,6 +1251,7 @@ export class NodeHubService {
             hooks: this.txHooks,
           });
           this.stateSeq = nextSeq;
+          this.baselineVerified = true;
           this.syncedCommit = inspection.head;
           this.syncedDigests.clear();
           this.pendingPaths.clear();
@@ -824,6 +1281,7 @@ export class NodeHubService {
             reason: '远端私库尚无提交，已保留本地数据（如需首次初始化上传请点击“立即同步”）',
           };
         }
+        this.baselineVerified = true;
         this.syncedCommit = null;
         this.syncedDigests.clear();
         this.pendingPaths.clear();
@@ -839,62 +1297,7 @@ export class NodeHubService {
       }
 
       // Case 3: Remote has group and/or account data -> stage, validate, then atomically commit groups/ + accounts.json + sync baseline.
-      const stageDir = path.join(this.dataDir, `.restore-${process.pid}-${Date.now()}`);
-      fs.mkdirSync(stageDir, { recursive: true });
-      const nextDigests = new Map();
-      const now = new Date().toISOString();
-      try {
-        for (const file of inspection.files) {
-          const bytes = await this.github.readFile(file.sha);
-          if (bytes.byteLength !== file.size) throw new Error('GitHub 文件大小不符');
-          const rel = file.path.slice('data/'.length);
-          const target = path.join(stageDir, ...rel.split('/'));
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          fs.writeFileSync(target, bytes);
-          nextDigests.set(file.path, sha256Hex(bytes));
-        }
-        const stageHub = core.createHub({ dataDir: stageDir });
-        if (!stageHub.listGroups().length && !stageHub.listAccounts().length) {
-          throw new Error('恢复的备份文件无法读取');
-        }
-
-        const stageGroupsDir = path.join(stageDir, 'groups');
-        const stageAccountsFile = path.join(stageDir, 'accounts.json');
-        const nextSeq = this.stateSeq + 1;
-        const restoreTxId = `tx_${Date.now()}_${randomBytes(4).toString('hex')}`;
-        const nextSyncState = {
-          stateSeq: nextSeq,
-          restoreTxId,
-          repo: this.github.repo,
-          branch: this.github.branch,
-          syncedCommit: inspection.head,
-          syncedDigests: Object.fromEntries(nextDigests.entries()),
-          pendingPaths: {},
-          emptyRemote: false,
-          lastPullAt: now,
-          lastSyncAt: this.syncMeta.lastSyncAt,
-        };
-        commitRestoreTransaction(this.dataDir, {
-          replacementDir: fs.existsSync(stageGroupsDir) ? stageGroupsDir : null,
-          replacementAccountsFile: fs.existsSync(stageAccountsFile) ? stageAccountsFile : null,
-          swapDirectory: true,
-          nextSyncState,
-          hooks: this.txHooks,
-        });
-        this.stateSeq = nextSeq;
-      } finally {
-        fs.rmSync(stageDir, { recursive: true, force: true });
-      }
-
-      this.syncedCommit = inspection.head;
-      this.syncedDigests = nextDigests;
-      this.pendingPaths.clear();
-      this.syncMeta.ready = true;
-      this.syncMeta.emptyRemote = false;
-      this.syncMeta.lastPullAt = now;
-      this.syncMeta.lastError = null;
-      this.broadcast({ groupId: '*', kind: 'github_pulled' });
-      return { restored: true, emptyRemote: false, pulled: inspection.files.length };
+      return await this.#stageAndCommitRestore(inspection);
     } catch (error) {
       this.syncMeta.lastError = error.message;
       // If local data already exists (or was previously synced), keep local workspace usable on restore interruption.
@@ -906,7 +1309,13 @@ export class NodeHubService {
   }
 
   async pull() {
-    if (!this.github.enabled) throw unavailable('GitHub 同步还未配置');
+    if (!this.github.enabled) throw unavailable('GitHub 同步还未配置', 400);
+    if (!this.baselineVerified || this.syncConflict || this.syncPausedByUser) {
+      throw Object.assign(
+        new Error('首次绑定检测到双端数据冲突或同步已暂停，请先在设置页核对两端摘要并确认处理方式'),
+        { status: 409, code: 'sync_conflict', conflict: this.getPublicSyncConflict() },
+      );
+    }
     this.#refreshPendingFromDisk();
     if (this.pushing || this.pendingPaths.size > 0) {
       throw unavailable('本地变更正在同步，请稍后再拉取', 409);
@@ -914,8 +1323,17 @@ export class NodeHubService {
     return this.restore({ manual: true });
   }
 
-  async push() {
+  async push({ manual = false } = {}) {
     if (!this.github.enabled) return { skipped: true, reason: '未配置 GitHub 同步' };
+    if (!this.baselineVerified || this.syncConflict || this.syncPausedByUser) {
+      if (manual) {
+        throw Object.assign(
+          new Error('首次绑定检测到双端数据冲突或同步已暂停，请先在设置页核对两端摘要并确认处理方式'),
+          { status: 409, code: 'sync_conflict', conflict: this.getPublicSyncConflict() },
+        );
+      }
+      return { skipped: true, conflict: true, reason: '首次绑定存在冲突或已暂停同步' };
+    }
     if (!this.syncMeta.ready || this.restoring) return { skipped: true, reason: 'restoring' };
     if (this.syncTimer) {
       clearTimeout(this.syncTimer);

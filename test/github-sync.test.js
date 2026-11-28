@@ -1169,3 +1169,181 @@ test('GitHubSync: avoids Workers Illegal invocation, retries transient failures 
   assert.equal((await svc2.status()).maxRetries, 5, 'Saved maxRetries must persist across restarts');
   svc2.dispose();
 });
+
+test('Phase 2 first-bind 6-case preflight: local mode, identical baseline, dual conflict blocking, stale 409, idempotency, full overwrite_remote with crash recovery, and overwrite_local', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const mock = createMockGitHub({ mode: 'zero-commit' });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+
+  const dirs = [];
+  const mkDir = (tag) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), `aah-p2-${tag}-`));
+    dirs.push(d);
+    return d;
+  };
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  };
+
+  // 1. Local Edition (no GitHub config) -> mode='local', exposes dataDir, creates group cleanly
+  const dirLocal = mkDir('local');
+  const localOnly = new NodeHubService({ dataDir: dirLocal, env: {} });
+  const localStart = await localOnly.startupSync();
+  assert.equal(localStart.mode, 'local');
+  const localStatus = await localOnly.status();
+  assert.equal(localStatus.mode, 'local');
+  assert.equal(localStatus.enabled, false);
+  assert.equal(localStatus.dataDir, path.resolve(dirLocal));
+  const localGroup = await localOnly.run((hub) => hub.createGroup({ name: '本地首发群', trackTitle: '主线一', goal: '本地运行' }));
+  const localGid = localGroup.meta.id;
+  await localOnly.run((hub) => hub.sendMessage(localGid, { memberId: 'owner', type: 'command', content: '本地消息 1' }));
+  localOnly.dispose();
+
+  // 2. First-bind Scenario 2: Local has data + Remote is empty -> initializes remote from local cleanly!
+  const upgradeToEmpty = new NodeHubService({ dataDir: dirLocal, env });
+  const upRes = await upgradeToEmpty.startupSync();
+  assert.equal(upRes.scenario, 'local_only_init');
+  assert.equal(upRes.initializedFromLocal, true);
+  assert.ok(!(await upgradeToEmpty.push({ manual: true })).error);
+  upgradeToEmpty.dispose();
+
+  // 3. First-bind Scenario 4: Copy exact local data to a fresh folder with NO sync state -> identical contents register baseline with 0 writes!
+  const dirIdentical = mkDir('identical');
+  fs.cpSync(path.join(dirLocal, 'groups'), path.join(dirIdentical, 'groups'), { recursive: true });
+  const writesBeforeIdentical = mock.getWriteAttempts();
+  const svcIdentical = new NodeHubService({ dataDir: dirIdentical, env });
+  const idRes = await svcIdentical.startupSync();
+  assert.equal(idRes.scenario, 'identical_baseline');
+  assert.equal(idRes.identical, true);
+  assert.equal(mock.getWriteAttempts(), writesBeforeIdentical, 'identical baseline must perform zero writes');
+  assert.equal((await svcIdentical.status()).baselineVerified, true);
+  svcIdentical.dispose();
+
+  // 4. First-bind Scenario 5 (CONFLICT): Fresh local dir with its own distinct group & account binds to non-empty remote!
+  const dirConflict = mkDir('conflict');
+  const seedConflict = new NodeHubService({ dataDir: dirConflict, env: {} });
+  const cGrp = await seedConflict.run((hub) => hub.createGroup({ name: '本地冲突群', trackTitle: '主线一', goal: '验证首绑冲突拦截' }));
+  const cGid = cGrp.meta.id;
+  await seedConflict.run((hub) => hub.sendMessage(cGid, { memberId: 'owner', type: 'command', content: '本地独有消息' }));
+  seedConflict.dispose();
+
+  const writesBeforeConflict = mock.getWriteAttempts();
+  const svcConflict = new NodeHubService({ dataDir: dirConflict, env });
+  const cStart = await svcConflict.startupSync();
+  assert.equal(cStart.scenario, 'conflict_paused');
+  assert.equal(cStart.conflict, true);
+  assert.equal(mock.getWriteAttempts(), writesBeforeConflict, 'conflict must NEVER write to remote');
+
+  // Verify summary contains accurate counts & impact
+  assert.equal(cStart.summary.local.groups, 1);
+  assert.equal(cStart.summary.remote.groups, 1);
+  assert.ok(cStart.summary.diff.localOnlyCount > 0);
+  assert.ok(cStart.summary.diff.remoteOnlyCount > 0);
+  assert.ok(cStart.summary.snapshotToken);
+
+  // Local chat MUST remain usable during conflict while auto/manual sync & pull are ALL blocked with 409!
+  await svcConflict.run((hub) => hub.sendMessage(cGid, { memberId: 'owner', type: 'chat', content: '冲突期间本地继续聊' }));
+  assert.equal(mock.getWriteAttempts(), writesBeforeConflict, 'local edits during conflict must NOT push');
+  await assert.rejects(() => svcConflict.push({ manual: true }), (err) => err.status === 409 && err.code === 'sync_conflict');
+  await assert.rejects(() => svcConflict.pull(), (err) => err.status === 409 && err.code === 'sync_conflict');
+
+  // Stale snapshotToken MUST fail with 409 snapshot_stale and return refreshed conflict summary!
+  await assert.rejects(
+    () => svcConflict.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: cStart.summary.snapshotToken }),
+    (err) => err.status === 409 && err.code === 'snapshot_stale' && Boolean(err.conflict?.snapshotToken),
+  );
+
+  // Choose keep_local_paused -> persists across restart without touching remote or local
+  const pausedRes = await svcConflict.resolveSyncConflict({ action: 'keep_local_paused' });
+  assert.equal(pausedRes.ok, true);
+  assert.equal(pausedRes.status.pausedByUser, true);
+  svcConflict.dispose();
+
+  const svcConflictRestarted = new NodeHubService({ dataDir: dirConflict, env });
+  const restartPaused = await svcConflictRestarted.startupSync();
+  assert.equal(restartPaused.pausedByUser, true);
+  assert.equal(mock.getWriteAttempts(), writesBeforeConflict);
+  const inspected = await svcConflictRestarted.inspectSyncConflict();
+  assert.equal(inspected.conflict, true);
+  const freshToken = inspected.summary.snapshotToken;
+
+  // Concurrent double-click on resolveSyncConflict executes ONLY ONCE (second throws 409)
+  const [r1, r2] = await Promise.allSettled([
+    svcConflictRestarted.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: freshToken }),
+    svcConflictRestarted.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: freshToken }),
+  ]);
+  assert.equal([r1, r2].filter((x) => x.status === 'fulfilled').length, 1);
+  assert.equal([r1, r2].filter((x) => x.status === 'rejected' && x.reason?.status === 409).length, 1);
+
+  // Verify TRUE full-snapshot overwrite_remote: local group uploaded AND old remote-only group DELETED!
+  const remoteAfterOverwrite = mock.getBranchFiles('main');
+  assert.ok(remoteAfterOverwrite[`data/groups/${cGid}/meta.json`], 'local group must be pushed to remote');
+  assert.equal(
+    Object.keys(remoteAfterOverwrite).filter((k) => k.startsWith(`data/groups/${localGid}/`)).length,
+    0,
+    'remote-only old group files MUST be deleted on overwrite_remote',
+  );
+  assert.equal((await svcConflictRestarted.status()).pending, 0);
+  svcConflictRestarted.dispose();
+
+  // 5. Interrupted overwrite_remote recovery: simulate push failure during overwrite_remote, then recover cleanly on restart!
+  const dirInterrupt = mkDir('interrupt-overwrite');
+  const seedInt = new NodeHubService({ dataDir: dirInterrupt, env: {} });
+  const intGrp = await seedInt.run((hub) => hub.createGroup({ name: '中断覆盖恢复群', trackTitle: '主线一', goal: '中断续传删除远端旧文件' }));
+  const intGid = intGrp.meta.id;
+  seedInt.dispose();
+
+  const svcInt1 = new NodeHubService({ dataDir: dirInterrupt, env });
+  const intStart = await svcInt1.startupSync();
+  assert.equal(intStart.conflict, true);
+  // Make repo temporarily non-writable so push fails right after durable overwrite plan is committed
+  const origPushFiles = svcInt1.github.pushFiles.bind(svcInt1.github);
+  svcInt1.github.pushFiles = async () => { throw new Error('Simulated mid-overwrite network drop'); };
+  const intAttempt = await svcInt1.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: intStart.summary.snapshotToken });
+  assert.equal(intAttempt.ok, false);
+  assert.ok(intAttempt.pending > 0);
+  svcInt1.github.pushFiles = origPushFiles;
+  svcInt1.dispose();
+
+  // Restart -> MUST NOT re-enter conflict; resumes flushing BOTH local uploads AND remote-only deletions!
+  const svcInt2 = new NodeHubService({ dataDir: dirInterrupt, env });
+  const intRestart = await svcInt2.startupSync();
+  assert.equal(intRestart.preservedPending, true);
+  const intFinish = await svcInt2.push({ manual: true });
+  assert.ok(!intFinish.error);
+  const remoteAfterIntRecover = mock.getBranchFiles('main');
+  assert.ok(remoteAfterIntRecover[`data/groups/${intGid}/meta.json`]);
+  assert.equal(
+    Object.keys(remoteAfterIntRecover).filter((k) => k.startsWith(`data/groups/${cGid}/`)).length,
+    0,
+    'interrupted overwrite_remote must still delete all remote-only files on restart',
+  );
+  svcInt2.dispose();
+
+  // 6. overwrite_local replaces local data atomically with remote snapshot and clears conflict
+  const dirOverLocal = mkDir('overwrite-local');
+  const seedOL = new NodeHubService({ dataDir: dirOverLocal, env: {} });
+  await seedOL.run((hub) => hub.createGroup({ name: '将被远端覆盖的本地群', trackTitle: '主线一', goal: '验证以远端覆盖本地' }));
+  seedOL.dispose();
+
+  const svcOL = new NodeHubService({ dataDir: dirOverLocal, env });
+  const olStart = await svcOL.startupSync();
+  assert.equal(olStart.conflict, true);
+  const olRes = await svcOL.resolveSyncConflict({ action: 'overwrite_local', snapshotToken: olStart.summary.snapshotToken });
+  assert.equal(olRes.ok, true);
+  assert.equal(olRes.status.mode, 'github_backup');
+  assert.equal(olRes.status.conflict, null);
+  const localGroupsAfterOL = svcOL.hub().listGroups();
+  assert.equal(localGroupsAfterOL.length, 1);
+  assert.equal(localGroupsAfterOL[0].id, intGid);
+  svcOL.dispose();
+});

@@ -4,6 +4,16 @@ All notable changes to **Agent Atelier Hub** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-11-28
+
+### Added
+- **Progressive 3-Tier Deployment & Storage Model**: Explicitly supports **Local Edition** (zero GitHub / zero server, local data folder with `--data-dir` / `HUB_DATA_DIR` and directory display in Settings) → **GitHub Backup Edition** (private GitHub repo sync) → **Public Collaboration Edition** (self-hosted Node/VPS or Cloudflare Workers Free Tier with SQLite-backed Durable Objects).
+- **6-Case First-Bind Sync Preflight & Dual-Side Conflict Guard**: Distinguishes true first-time `(repo, branch)` binding via `baselineVerified` (never letting unpushed local files silently overwrite an existing remote repo). Automatically handles both-empty, local-only init, remote-only restore, and byte-identical zero-write baseline registration via Git Blob SHA1. When both sides have differing data, local chat remains usable while server-side auto-sync, `POST /api/sync`, and `POST /api/sync/pull` return HTTP `409`; Settings presents side-by-side summaries (`GET /api/sync/conflict`) and requires explicit snapshot-bound confirmation (`POST /api/sync/resolve-conflict`) with stale-snapshot `409` protection, single-flight idempotency, and crash-recoverable full-snapshot overwrite (deleting remote-only files).
+- **Wake Failure Reporting, Round Refund, Explicit Redispatch & Generic `--wake-cmd`**:
+  - Extended `POST /turns/finish` with optional `outcome` (`completed` / `launch_failed` / `exec_failed`), `errorCode`, and `errorDetail`, automatically refunding wasted topic/total rounds (and unlocking phantom auto-checkpoints) on empty launch failures and showing readable failure strips directly under the corresponding message.
+  - Added `POST /api/groups/:id/messages/:id/redispatch` and unified right-click / long-press message actions (**复制接手口令** & **重新派发 / 改派**) so failed or manual-handoff tasks recover cleanly without breaking monotonic turn cursors.
+  - Added generic `--wake-cmd` / `--wake-arg` support and stderr error classification (including `desktop_writer_lock` for Codex Desktop `already has an active writer`) plus Windows `Get-AppxPackage` newest `OpenAI.Codex` CLI auto-discovery in `hub-bridge.js`.
+
 ## [1.0.0] - 2026-11-26
 
 ### Added

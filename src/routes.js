@@ -1035,9 +1035,28 @@ async function handleRequest(request, env, service) {
       sessionTokenHash,
     });
   }
+  if (method === 'GET' && pathname === '/api/sync/conflict') {
+    requireOwner(owner, '查看同步冲突摘要');
+    if (typeof service.inspectSyncConflict === 'function') {
+      return json(200, await service.inspectSyncConflict());
+    }
+    return json(200, { conflict: false, summary: null, status: await service.status() });
+  }
+  if (method === 'POST' && pathname === '/api/sync/resolve-conflict') {
+    requireOwner(owner, '处理首次绑定同步冲突');
+    if (typeof service.resolveSyncConflict !== 'function') {
+      throw new RouteError(400, '当前运行环境不支持本地首绑冲突处理');
+    }
+    const body = await readJson(request, 16 * 1024);
+    const result = await service.resolveSyncConflict({
+      action: body.action,
+      snapshotToken: body.snapshotToken,
+    });
+    return json(200, result);
+  }
   if (method === 'POST' && ['/api/sync', '/api/sync/pull'].includes(pathname)) {
     requireOwner(owner, '手动同步私库');
-    const result = pathname === '/api/sync' ? await service.push() : await service.pull();
+    const result = pathname === '/api/sync' ? await service.push({ manual: true }) : await service.pull();
     return json(200, { result, status: await service.status() });
   }
   if (method === 'PATCH' && pathname === '/api/sync/config') {
@@ -1624,6 +1643,8 @@ export async function routeRequest(request, env, service) {
       return json(error.status, {
         error: message || '请求失败',
         ...(error.reason && { reason: error.reason, agentContext: error.agentContext }),
+        ...(error.code && { code: error.code }),
+        ...(error.conflict && { conflict: error.conflict }),
       });
     }
     if (/权限拒绝|主线互斥/.test(message)) return json(403, { error: message });

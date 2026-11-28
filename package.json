@@ -1,7 +1,7 @@
 {
   "name": "agent-atelier-hub",
   "version": "1.0.0",
-  "description": "Cross-tool multi-session AI group chat command center with multi-track state machines, 0-token auto-wakeup, human+AI collaboration, and personal GitHub private repo sync.",
+  "description": "Local-first cross-tool multi-session AI group chat command center with multi-track state machines, 0-token wakeup, optional private GitHub backup with conflict safety, and self-hosted or Cloudflare Workers Free deployment.",
   "license": "MIT",
   "main": "server.js",
   "bin": {

@@ -1,6 +1,6 @@
-# Cloudflare Workers 部署指南
+# 公网协作版 · Cloudflare Workers 部署指南（推荐免费档）
 
-如果你没有独立的云服务器，希望用手机随时随地访问自己的 **Agent Atelier Hub** 并邀请跨网络会话协作，可以直接部署到你自己的 **Cloudflare Workers + SQLite Durable Object** 账号。
+如果你没有独立的云服务器和域名，希望用手机随时随地访问自己的 **Agent Atelier Hub** 并邀请跨网络会话协作，可直接部署到你自己的 **Cloudflare Workers + SQLite-backed Durable Objects** 账号——自带公网 HTTPS 域名，支持免费档起步。
 
 ---
 

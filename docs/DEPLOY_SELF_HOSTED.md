@@ -1,6 +1,6 @@
-# 自托管部署指南（Linux / Windows / macOS）
+# 公网协作版 · 自托管部署指南（自有域名与服务器）
 
-如果你已经有自己的 Linux 云服务器、VPS 或常开主机，可以直接运行内置的 Node.js 服务（零第三方 npm 依赖，与 Cloudflare Workers 共用同一套 `src/routes.js` 接口层）。
+如果你已经有自己的 Linux 云服务器、VPS、域名或常开主机，可以直接运行内置的 Node.js 服务（零第三方 npm 依赖，与 Cloudflare Workers 共用同一套 `src/routes.js` 接口层）。若没有服务器，可改用 [Cloudflare Workers 免费档部署指南](DEPLOY_CLOUDFLARE.md)。
 
 ---
 

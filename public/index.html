@@ -2427,9 +2427,73 @@ $('mobileBackBtn').onclick = () => {
 };
 
 let manualSyncPending = false;
+let conflictResolvePending = false;
+
+function formatSyncTimestamp(iso) {
+  if (!iso) return '无记录';
+  try {
+    return new Date(iso).toLocaleString('zh-CN', { hour12: false });
+  } catch {
+    return String(iso);
+  }
+}
+
+function renderSyncConflictBox() {
+  const box = $('appSyncConflictBox');
+  if (!box) return;
+  const sync = state.syncHealth;
+  const conflict = sync?.conflict;
+  if (!sync?.enabled || !conflict) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  const l = conflict.local || {};
+  const r = conflict.remote || {};
+  const d = conflict.diff || {};
+  const imp = conflict.impact || {};
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div style="margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--amber-border, #f59e0b);background:color-mix(in srgb, #f59e0b 8%, var(--bg-card));font-size:12px;line-height:1.55">
+      <div style="font-weight:700;color:var(--amber, #b45309);margin-bottom:6px">
+        首次绑定检测到双端数据不一致 · 同步已由服务端暂停${sync.pausedByUser ? '（已选择暂不绑定）' : ''}
+      </div>
+      <div style="color:var(--text-2);margin-bottom:8px">
+        本地群聊仍可正常使用；自动同步、手动同步与恢复已被服务端拦截，确认前不会发生静默覆盖。数据差异按文件内容核对，时间仅辅助判断。
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
+        <div style="padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--bg-sidebar)">
+          <div style="font-weight:700;margin-bottom:4px">本地数据</div>
+          <div>群数：<b>${Number(l.groups || 0)}</b> · 消息：<b>${Number(l.messages || 0)}</b></div>
+          <div>附件：<b>${Number(l.attachments || 0)}</b> · 账号：<b>${Number(l.accounts || 0)}</b></div>
+          <div style="color:var(--muted);font-size:11px;margin-top:2px">最近更新：${esc(formatSyncTimestamp(l.latestUpdatedAt))}</div>
+        </div>
+        <div style="padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--bg-sidebar)">
+          <div style="font-weight:700;margin-bottom:4px">远端私库（${esc(conflict.repo || '')}）</div>
+          <div>群数：<b>${Number(r.groups || 0)}</b> · 消息：<b>${Number(r.messages || 0)}</b></div>
+          <div>附件：<b>${Number(r.attachments || 0)}</b> · 账号：<b>${Number(r.accounts || 0)}</b></div>
+          <div style="color:var(--muted);font-size:11px;margin-top:2px">最近更新：${esc(formatSyncTimestamp(r.latestUpdatedAt))}</div>
+        </div>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-2);margin-bottom:8px">
+        同路径内容不同文件：<b>${Number(d.differentSamePathCount || 0)}</b> 个 · 本地独有：<b>${Number(d.localOnlyCount || 0)}</b> 个 · 远端独有：<b>${Number(d.remoteOnlyCount || 0)}</b> 个
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;display:flex;flex-direction:column;gap:4px">
+        <div>• <b>以本地覆盖远端</b>：${esc(imp.overwriteRemote || '')}</div>
+        <div>• <b>以远端覆盖本地</b>：${esc(imp.overwriteLocal || '')}</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn sm danger-soft" data-conflict-btn onclick="resolveSyncConflictAction('overwrite_remote')" ${conflictResolvePending ? 'disabled' : ''}>以本地覆盖远端</button>
+        <button type="button" class="btn sm secondary" data-conflict-btn onclick="resolveSyncConflictAction('overwrite_local')" ${conflictResolvePending ? 'disabled' : ''}>以远端覆盖本地</button>
+        <button type="button" class="btn sm secondary" data-conflict-btn onclick="resolveSyncConflictAction('keep_local_paused')" ${conflictResolvePending ? 'disabled' : ''}>暂不绑定（保持本地暂停）</button>
+        <button type="button" class="btn sm secondary" data-conflict-btn onclick="refreshSyncConflict()" ${conflictResolvePending ? 'disabled' : ''}>刷新摘要</button>
+      </div>
+    </div>`;
+}
 
 function updateAppSyncStatus() {
   const status = $('appSyncStatus');
+  const localBox = $('appLocalStorageInfo');
   const button = $('appSyncNow');
   const pullBtn = $('appSyncPull');
   const retryInput = $('appSyncRetries');
@@ -2438,16 +2502,33 @@ function updateAppSyncStatus() {
   const sync = state.syncHealth;
   const lastSync = sync?.lastSyncAt || sync?.lastSyncedAt;
   const retries = Number.isInteger(sync?.maxRetries) ? sync.maxRetries : 3;
+  const isConflict = Boolean(sync?.enabled && (sync.conflict || sync.pausedByUser || sync.mode === 'conflict_paused'));
   if (!sync) status.textContent = '暂未获取同步状态';
-  else if (!sync.enabled) status.textContent = '本地存储（未绑定 GitHub 私库）';
+  else if (!sync.enabled) status.textContent = '当前模式：本地版（本地文件夹存储，未绑定 GitHub 私库）';
+  else if (isConflict) status.textContent = `${sync.repo} (${sync.branch}) · 首次绑定冲突已暂停同步`;
   else if (sync.lastError) status.textContent = `同步异常：${sync.lastError}${sync.pending ? ` · 待同步 ${sync.pending}` : ''}`;
-  else if (lastSync) status.textContent = `${sync.repo} (${sync.branch}) · 已同步 ${formatShortTime(lastSync)}${sync.pending ? ` · 待同步 ${sync.pending}` : ''}`;
-  else if (sync.emptyRemote) status.textContent = `${sync.repo} (${sync.branch}) · 空私库已就绪，建群后自动首次同步`;
-  else status.textContent = `${sync.repo} (${sync.branch}) · 等待首次同步`;
-  button.disabled = manualSyncPending || sync?.enabled === false;
+  else if (lastSync) status.textContent = `GitHub 备份版 · ${sync.repo} (${sync.branch}) · 已同步 ${formatShortTime(lastSync)}${sync.pending ? ` · 待同步 ${sync.pending}` : ''}`;
+  else if (sync.emptyRemote) status.textContent = `GitHub 备份版 · ${sync.repo} (${sync.branch}) · 空私库已就绪，建群后自动首次同步`;
+  else status.textContent = `GitHub 备份版 · ${sync.repo} (${sync.branch}) · 等待首次同步`;
+
+  if (localBox) {
+    if (sync && !sync.enabled) {
+      localBox.classList.remove('hidden');
+      localBox.innerHTML = `
+        <div style="margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-sidebar);font-size:12px;color:var(--text-2);line-height:1.55">
+          ${sync.dataDir ? `<div>本地数据目录：<code>${esc(sync.dataDir)}</code></div>` : ''}
+          <div style="color:var(--muted);margin-top:2px">直接备份或复制该文件夹即可保存全部群聊、附件与成员留档；恢复时放回原目录，或启动时通过 <code>--data-dir</code> / <code>HUB_DATA_DIR</code> 指定。按需配置 GitHub 私库即可升级为「GitHub 备份版」。</div>
+        </div>`;
+    } else {
+      localBox.classList.add('hidden');
+      localBox.innerHTML = '';
+    }
+  }
+  renderSyncConflictBox();
+  button.disabled = manualSyncPending || conflictResolvePending || sync?.enabled === false || isConflict;
   button.textContent = manualSyncPending ? '同步中…' : '立即同步';
   if (pullBtn) {
-    pullBtn.disabled = manualSyncPending || sync?.enabled === false;
+    pullBtn.disabled = manualSyncPending || conflictResolvePending || sync?.enabled === false || isConflict;
   }
   if (retryInput && document.activeElement !== retryInput) {
     retryInput.value = String(retries);
@@ -2457,6 +2538,66 @@ function updateAppSyncStatus() {
     retrySaveBtn.disabled = sync?.enabled === false;
   }
 }
+
+window.refreshSyncConflict = async () => {
+  if (!state.localIsOwner || conflictResolvePending) return;
+  conflictResolvePending = true;
+  updateAppSyncStatus();
+  try {
+    const res = await api('/api/sync/conflict');
+    if (res?.status) state.syncHealth = res.status;
+    showToast(res?.conflict ? '已刷新两端数据对比摘要' : '当前无首绑冲突');
+  } catch (e) {
+    showToast(e.message || '刷新冲突摘要失败', true);
+  } finally {
+    conflictResolvePending = false;
+    updateAppSyncStatus();
+  }
+};
+
+window.resolveSyncConflictAction = async (action) => {
+  if (!state.localIsOwner || conflictResolvePending) return;
+  const conflict = state.syncHealth?.conflict;
+  if (action === 'overwrite_remote') {
+    if (!window.confirm(`确认「以本地覆盖远端」？\n${conflict?.impact?.overwriteRemote || ''}`)) return;
+  } else if (action === 'overwrite_local') {
+    if (!window.confirm(`确认「以远端覆盖本地」？\n${conflict?.impact?.overwriteLocal || ''}`)) return;
+  }
+  conflictResolvePending = true;
+  updateAppSyncStatus();
+  try {
+    const resp = await fetch('/api/sync/resolve-conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, snapshotToken: conflict?.snapshotToken || '' }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      if (data?.conflict && state.syncHealth) {
+        state.syncHealth = { ...state.syncHealth, conflict: data.conflict };
+      }
+      showToast(data?.error || '处理冲突失败', true);
+      return;
+    }
+    if (data?.status) state.syncHealth = data.status;
+    if (action === 'keep_local_paused') {
+      showToast('已保持本地版运行并暂停 GitHub 同步');
+    } else if (data?.ok === false) {
+      showToast(data.error || '覆盖推送中断，剩余文件已保留在同步队列，可稍后重试', true);
+    } else {
+      showToast(action === 'overwrite_remote' ? '已用本地完整快照覆盖远端私库' : '已用远端私库快照恢复本地数据');
+      await loadGroups();
+      if (state.groups.length > 0 && !state.currentGroupId) {
+        await selectGroup(state.groups[0].id, false);
+      }
+    }
+  } catch (e) {
+    showToast(e.message || '处理冲突失败', true);
+  } finally {
+    conflictResolvePending = false;
+    updateAppSyncStatus();
+  }
+};
 
 let accountModalAvatar = 'moss-calm';
 window.pickAccountAvatar = (id, el) => {
@@ -2627,7 +2768,7 @@ $('appSettingsBtn').onclick = () => {
     </div>
     ${remotesCardHtml}
     ${state.localIsOwner ? `<div class="card more-section">
-      <div class="card-title">私库同步</div>
+      <div class="card-title">存储模式与私库备份</div>
       <div class="app-sync-line">
         <span id="appSyncStatus" class="app-sync-status" role="status"></span>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -2635,6 +2776,8 @@ $('appSettingsBtn').onclick = () => {
           <button type="button" class="btn sm secondary" id="appSyncPull" onclick="triggerManualPull()">从私库恢复</button>
         </div>
       </div>
+      <div id="appLocalStorageInfo" class="hidden"></div>
+      <div id="appSyncConflictBox" class="hidden"></div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
         <label for="appSyncRetries" style="margin:0;font-size:12px;color:var(--text-2)">失败自动重试次数（0~10，默认 3）</label>
         <div style="display:flex;align-items:center;gap:6px">

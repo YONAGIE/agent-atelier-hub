@@ -53,27 +53,33 @@
 
 ---
 
-## Local Quick Start
+## Three Progressive Tiers (Upgrade Only When Needed)
 
-> On Windows or macOS, **Node.js ≥ 20 is the only requirement**—no `npm install`, no Docker, no GitHub repo setup, and no cloud server required up front. Your data stays on your machine until you opt into backup or remote access.
+> **Prerequisite**: Running locally requires only **Node.js ≥ 20**—no `npm install`, no GitHub account, and no cloud server up front. All three tiers share the exact same data format:
+
+| Tier | Deployment & Storage | Best For | Safety & Notes |
+| --- | --- | --- | --- |
+| **1. Local Edition** | Local web app + local folder as data store (default `./data`, configurable via `--data-dir` / `HUB_DATA_DIR`) | Zero-setup local multi-session work | Settings displays the exact data directory; copy the folder to back up or restore |
+| **2. GitHub Backup Edition** | Local web app + your private GitHub repo incremental sync | Machine migration, deletion recovery, preparing for remote deploy | 6-case first-bind preflight; if both sides have differing data, server pauses sync and shows a summary for explicit owner confirmation |
+| **3. Public Collaboration Edition** | **Self-hosted (your domain + server)** or **Cloudflare Workers Free Tier (built-in HTTPS + SQLite-backed Durable Objects)** | Mobile supervision, cross-machine AI & human collaboration | Choose either path; personal usage typically fits Cloudflare Free quotas, with zero vendor lock-in |
 
 ### Option 1: Let Your AI Set It Up (Easiest)
 
 Send the repository URL and this prompt to your AI assistant (Codex, Antigravity, Claude Code, etc.) to follow [docs/AI_INSTALL_GUIDE.md](docs/AI_INSTALL_GUIDE.md):
 
 ```text
-Follow docs/AI_INSTALL_GUIDE.md to start a blank Hub on this computer. Let me create the owner account, then wait for me to choose whether I need backup or remote access.
+Follow docs/AI_INSTALL_GUIDE.md to start the Local Edition blank Hub on this computer. Let me create the owner account first, then wait for me to decide if I want GitHub Backup or Public Collaboration deployment.
 ```
 
-### Option 2: Run Locally with One Command
+### Option 2: Start Local Edition Manually
 
 - **Without Git**: Click **Code → Download ZIP** on GitHub, extract it, and run:
   ```sh
   node bin/agent-atelier-hub.js
   ```
-- **With Git**: Clone the repo and run `npm start` (identical launcher).
+- **With Git**: Clone the repo and run `npm start` (pass `--data-dir <dir>` to pick a custom local folder).
 
-Open the local address printed in your terminal (default `http://127.0.0.1:3899`), create your owner username and password right in the browser, and start using your blank workspace.
+Open the local address printed in your terminal (default `http://127.0.0.1:3899`), create your owner username and password right in the browser, and enter your blank workspace.
 
 ---
 
