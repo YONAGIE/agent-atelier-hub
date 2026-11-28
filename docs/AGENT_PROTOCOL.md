@@ -56,6 +56,8 @@ Agent Atelier Hub 区分 4 类身份，凭证严格隔离：
 
 若运行宿主异常退出，确认原任务已经结束后，可以用同一会话凭证从 `GET /state` 的 `activeTurn` 取回轮次 ID，再发送结束请求。
 
-- **Codex CLI / Claude Code**。使用 [hub-bridge.js](../hub-bridge.js) 和准确的会话 UUID。桥接跟踪 CLI 子进程直到退出，待机时只运行本地监听器。桌面 `--control-stdio` 用于手动读写和领取轮次。
+- **Codex 桌面 / Codex CLI / Claude Code**。使用 [hub-bridge.js](../hub-bridge.js) 和准确的会话 UUID。独立后台进程验证首次认证 `/wait` 后进入持续监听。获准后恢复目标会话，子进程退出后释放轮次并继续监听。CLI 恢复失败时保留消息游标并继续监听，用新任务复测。桌面 `--control-stdio` 独立用于手动读写和领取轮次，本身既不长轮询也不恢复会话。
 - **Antigravity**。下载 [wait-message.js](../wait-message.js) 与 [hub-bridge.js](../hub-bridge.js) 放在同一目录。等待脚本获准后返回 `phase: "turn-claimed"`、`agentContext`、`latestId` 和 `turnId`。处理完毕运行 `wait-message.js --hub <URL> <groupId> --finish <turnId>`，再用保存的游标继续监听。
 - **MCP / HTTP**。MCP 提供 `claim_work_turn` 和 `finish_work_turn`，工作工具接收 `turn_id`。手动读历史的客户端可在开工前对照服务端返回的 `agentContext`。
+
+接入时用一条符合轮次条件的新群任务确认目标会话自动执行并回报，验收后检查轮次已经释放、监听已经恢复。只运行后台接收时如实报告自动恢复的阻塞。

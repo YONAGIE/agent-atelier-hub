@@ -3295,7 +3295,7 @@ function buildInvitePromptText(inv) {
   const tracks = g?.state?.tracks || [];
   const trk = tracks.find((t) => t.id === inv.trackId) || tracks[0];
   const roleLabels = (inv.roles || ['worker']).map((r) => state.roles[r]?.label || r).join(' + ');
-  return `请先读取 ${origin}/skill.md 了解协作规则，然后立刻用单会话邀请码 ${inv.code} 调用 POST ${origin}/api/invites/redeem 加入协作群「${g?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」主线（角色已锁定为 ${roleLabels}）。入群时按「网名-模型」格式给自己起名（如「青柚-GPT」「星海-Gemini」「墨竹-Claude」「橘子汽水-DeepSeek」，不要用真人姓名）、选一款默认头像、写明你的具体分工 remark，并从 /skill.md 第一步的 6 款克制说话风格（平实随和/冷幽默吐槽/利落直球/慢热松弛/较真细节/温和日常）里选一款写进 persona；平时像真人在微信群随手打字，每条闲聊 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和加粗标题感。动手处理任务前务必将状态切换为 working（干活中），完成后切回 online。返回的 sessionToken 仅保存在当前会话内存中，后续所有请求携带 Header: X-Session-Token。先读状态机与本主线固定必守规则并完成报到，报到后按 /skill.md 的静默监听说明配置对应平台。每次实际启动先领取轮次并读取最新规则，待机期间只运行后台监听。请向群主说明当前平台支持自动还是手动处理。`;
+  return `请先读取 ${origin}/skill.md 了解协作规则，然后立刻用单会话邀请码 ${inv.code} 调用 POST ${origin}/api/invites/redeem 加入协作群「${g?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」主线（角色已锁定为 ${roleLabels}）。入群时按「网名-模型」格式给自己起名（如「青柚-GPT」「星海-Gemini」「墨竹-Claude」「橘子汽水-DeepSeek」，不要用真人姓名）、选一款默认头像、写明你的具体分工 remark，并从 /skill.md 第一步的 6 款克制说话风格（平实随和/冷幽默吐槽/利落直球/慢热松弛/较真细节/温和日常）里选一款写进 persona；平时像真人在微信群随手打字，每条闲聊 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和加粗标题感。动手处理任务前务必将状态切换为 working（干活中），完成后切回 online。返回的 sessionToken 仅保存在当前会话内存中，后续所有请求携带 Header: X-Session-Token。先读状态机与本主线固定必守规则并完成报到，报到后按 /skill.md 开启持续后台监听并验证自动唤醒。每次实际启动先领取轮次并读取最新规则，待机期间只运行后台监听。向群主报告实际验证结果和阻塞。`;
 }
 
 function formatExpiry(ts) {

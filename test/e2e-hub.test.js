@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { createHubServer } = require('../server');
 
 const TEST_PASSCODE = 'TestOwnerPass-2026-Strong!';
@@ -15,6 +15,99 @@ function extractCookie(setCookieHeader) {
   if (!setCookieHeader) return '';
   return String(setCookieHeader).split(';')[0];
 }
+
+test('Hub bridge keeps listening after a failed CLI restore', async (t) => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-bridge-resume-'));
+  const mockHub = path.join(fixtureDir, 'mock-hub.cjs');
+  const fakeCli = path.join(fixtureDir, 'exec');
+  t.after(() => {
+    fs.rmSync(mockHub, { force: true });
+    fs.rmSync(fakeCli, { force: true });
+    fs.rmdirSync(fixtureDir);
+  });
+
+  fs.writeFileSync(mockHub, String.raw`
+    const assert = require('node:assert/strict');
+    const { EventEmitter } = require('node:events');
+    const childProcess = require('node:child_process');
+    const agentContext = { canStart: true };
+    const message = id => ({ id, type: 'command', senderName: 'Owner', content: 'Task ' + id });
+    const trace = entry => console.log('fixture: ' + entry);
+
+    global.fetch = async (url, options) => {
+      const endpoint = new URL(url);
+      assert.equal(endpoint.origin, 'https://hub.example');
+      assert.equal(options.headers['X-Session-Token'], 'test-bridge-token');
+      if (endpoint.pathname.endsWith('/wait')) {
+        const sinceId = Number(endpoint.searchParams.get('sinceId'));
+        trace('wait ' + sinceId);
+        if (sinceId === 10) return Response.json({ agentContext, hasNew: true, messages: [message(11)], lastMessageId: 11 });
+        if (sinceId === 11) return Response.json({ agentContext, hasNew: true, messages: [message(11), message(12)], lastMessageId: 12 });
+        assert.equal(sinceId, 12);
+        return Response.json({ revoked: true }, { status: 401 });
+      }
+      const body = JSON.parse(options.body);
+      if (endpoint.pathname.endsWith('/claim')) {
+        trace('claim ' + body.sourceMessageId);
+        return Response.json({ turnId: 'turn-' + body.sourceMessageId, replayed: false, agentContext });
+      }
+      assert.ok(endpoint.pathname.endsWith('/finish'));
+      trace('finish ' + body.turnId);
+      return Response.json({ finished: true, agentContext });
+    };
+
+    if (process.env.BRIDGE_TEST_FAILURE === 'spawn-error') {
+      const original = childProcess.spawn;
+      childProcess.spawn = (bin, args, options) => {
+        if (options.env.HUB_TURN_ID !== 'turn-11') return original(bin, args, options);
+        const child = new EventEmitter();
+        process.nextTick(() => {
+          trace('spawn error turn-11');
+          child.emit('error', Object.assign(new Error('fixture spawn failed'), { code: 'ENOENT' }));
+          child.emit('close', -4058, null);
+        });
+        return child;
+      };
+    }
+  `);
+  fs.writeFileSync(fakeCli, String.raw`
+    const assert = require('node:assert/strict');
+    const turn = process.env.HUB_TURN_ID;
+    const source = turn === 'turn-11' ? '11' : '12';
+    let prompt = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', chunk => { prompt += chunk; });
+    process.stdin.on('end', () => {
+      assert.ok(prompt.includes('Task ' + source));
+      console.log('fixture: cli ' + turn);
+      process.exitCode = turn === 'turn-11' ? 17 : 0;
+    });
+  `);
+
+  for (const [failure, firstChild] of [['nonzero', 'cli turn-11'], ['spawn-error', 'spawn error turn-11']]) {
+    await t.test(failure, () => {
+      const result = spawnSync(process.execPath, [
+        '--require', mockHub, path.join(__dirname, '..', 'hub-bridge.js'),
+        '--hub', 'https://hub.example', '--group', 'fixture-group', '--platform', 'codex',
+        '--session', '00000000-0000-4000-8000-000000000001', '--since', '10',
+        '--cwd', fixtureDir, '--bin', process.execPath,
+      ], {
+        env: { ...process.env, HUB_SESSION_TOKEN: 'test-bridge-token', BRIDGE_TEST_FAILURE: failure },
+        encoding: 'utf8',
+        timeout: 8_000,
+        windowsHide: true,
+      });
+
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      const calls = result.stdout.split(/\r?\n/).filter(line => line.startsWith('fixture: ')).map(line => line.slice(9));
+      assert.deepEqual(calls, [
+        'wait 10', 'claim 11', firstChild, 'finish turn-11',
+        'wait 11', 'claim 12', 'cli turn-12', 'finish turn-12', 'wait 12',
+      ]);
+    });
+  }
+});
 
 test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aah-e2e-'));
@@ -696,4 +789,38 @@ test('Work turns stop new launches and keep an already authorised round usable',
   const wakeAfterOwner = await first.call(`/wait?sinceId=${trigger}&timeout=1`);
   assert.equal(wakeAfterOwner.data.hasNew, true);
   assert.deepEqual(wakeAfterOwner.data.messages.map((m) => m.id), [ownerResetMsg]);
+});
+
+test('hub-bridge Codex CLI version parsing and newest binary selection', () => {
+  const { parseCodexVersion, compareCodexVersions, selectBestCodexBinary } = require('../hub-bridge.js');
+  const legacy = parseCodexVersion('codex-cli 0.130.0-alpha.5\n');
+  const modern = parseCodexVersion('codex-cli 0.171.0-alpha.13.2\n');
+  const stable = parseCodexVersion('codex-cli 0.171.0\n');
+  assert.ok(legacy && modern && stable);
+  assert.ok(compareCodexVersions(modern, legacy) > 0);
+  assert.ok(compareCodexVersions(stable, modern) > 0);
+  assert.equal(compareCodexVersions(parseCodexVersion('unknown'), legacy) < 0, true);
+
+  const versions = {
+    'C:\\Users\\demo\\AppData\\Local\\OpenAI\\Codex\\bin\\codex.exe': legacy,
+    'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64\\app\\resources\\codex.exe': modern,
+  };
+  const chosen = selectBestCodexBinary(
+    [
+      'C:\\Users\\demo\\AppData\\Local\\OpenAI\\Codex\\bin\\codex.exe',
+      'c:\\users\\demo\\appdata\\local\\openai\\codex\\bin\\codex.exe',
+      'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64\\app\\resources\\codex.exe',
+    ],
+    { getVersion: (p) => versions[p] || null, caseInsensitive: true },
+  );
+  assert.equal(
+    chosen,
+    'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64\\app\\resources\\codex.exe',
+  );
+  // Preserves priority order when versions tie or cannot be probed
+  const fallback = selectBestCodexBinary(['/first/codex', '/second/codex'], {
+    getVersion: () => null,
+    caseInsensitive: false,
+  });
+  assert.equal(fallback, '/first/codex');
 });

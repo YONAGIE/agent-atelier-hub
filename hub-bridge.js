@@ -13,7 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 
 function parseArgs(argv) {
@@ -50,39 +50,145 @@ function parseArgs(argv) {
   return out;
 }
 
+function parseCodexVersion(output) {
+  const match = String(output || '').match(/(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+  if (!match) return null;
+  const pre = match[4]
+    ? match[4].split('.').map((part) => (/^\d+$/.test(part) ? Number(part) : part))
+    : [];
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    pre,
+    raw: match[0],
+  };
+}
+
+function compareCodexVersions(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  for (const key of ['major', 'minor', 'patch']) {
+    if (a[key] !== b[key]) return a[key] - b[key];
+  }
+  const aPre = a.pre || [];
+  const bPre = b.pre || [];
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aPre.length) return -1;
+    if (i >= bPre.length) return 1;
+    const av = aPre[i];
+    const bv = bPre[i];
+    if (av === bv) continue;
+    if (typeof av === 'number' && typeof bv === 'number') return av - bv;
+    if (typeof av === 'number') return -1;
+    if (typeof bv === 'number') return 1;
+    return String(av).localeCompare(String(bv));
+  }
+  return 0;
+}
+
+function probeCodexVersion(bin) {
+  try {
+    const out = execFileSync(bin, ['--version'], {
+      encoding: 'utf8',
+      timeout: 3_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseCodexVersion(out);
+  } catch {
+    return null;
+  }
+}
+
+function findWindowsAppxCodexPaths() {
+  const found = [];
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        "Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object { try { [version]$_.Version } catch { [version]'0.0.0.0' } } -Descending | ForEach-Object { $_.InstallLocation }",
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 5_000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }
+    );
+    for (const raw of String(out || '').split(/\r?\n/)) {
+      const loc = raw.trim();
+      if (!loc) continue;
+      const exe = path.join(loc, 'app', 'resources', 'codex.exe');
+      if (fs.existsSync(exe)) found.push(exe);
+    }
+  } catch { /* ignore if PowerShell/Appx unavailable */ }
+  return found;
+}
+
+function selectBestCodexBinary(candidates, { getVersion = probeCodexVersion, caseInsensitive = process.platform === 'win32' } = {}) {
+  const deduped = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const key = caseInsensitive ? candidate.toLowerCase() : candidate;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(candidate);
+  }
+  if (deduped.length <= 1) return deduped[0] || '';
+  let best = deduped[0];
+  let bestVersion = getVersion(best);
+  for (let i = 1; i < deduped.length; i++) {
+    const current = deduped[i];
+    const currentVersion = getVersion(current);
+    if (compareCodexVersions(currentVersion, bestVersion) > 0) {
+      best = current;
+      bestVersion = currentVersion;
+    }
+  }
+  return best;
+}
+
 function findCodexBinary(explicitBin) {
   if (explicitBin) return explicitBin;
   const home = os.homedir();
   const localApp = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-  const candidates = [];
   if (process.platform === 'win32') {
-    // The desktop installation can also provide the foreground CLI executable.
+    const existing = [];
+    // 1. Microsoft Store / MSIX desktop package (works even when listing WindowsApps is denied).
+    for (const appxExe of findWindowsAppxCodexPaths()) {
+      existing.push(appxExe);
+    }
+    // 2. Direct WindowsApps directory scan fallback when listing is permitted.
     try {
       const winApps = 'C:\\Program Files\\WindowsApps';
       if (fs.existsSync(winApps)) {
         const dirs = fs.readdirSync(winApps).filter((d) => d.startsWith('OpenAI.Codex_')).sort().reverse();
         for (const d of dirs) {
-          candidates.push(path.join(winApps, d, 'app', 'resources', 'codex.exe'));
+          const exe = path.join(winApps, d, 'app', 'resources', 'codex.exe');
+          if (fs.existsSync(exe)) existing.push(exe);
         }
       }
     } catch { /* ignore permission errors */ }
-    candidates.push(
+    // 3. Standalone / legacy desktop / PATH executables.
+    for (const candidate of [
       path.join(localApp, 'OpenAI', 'Codex', 'bin', 'codex.exe'),
       path.join(home, '.codex', '.sandbox-bin', 'codex.exe'),
       path.join(home, '.codex', 'plugins', '.plugin-appserver', 'codex.exe'),
-      'codex.exe',
-      'codex',
-    );
-  } else {
-    candidates.push('codex');
-  }
-
-  for (const c of candidates) {
-    if (path.isAbsolute(c)) {
-      if (fs.existsSync(c)) return c;
-    } else {
-      return c;
+    ]) {
+      if (fs.existsSync(candidate)) existing.push(candidate);
     }
+    const pathExe = executablePath('codex.exe', process.cwd());
+    if (pathExe) existing.push(pathExe);
+    if (existing.length > 0) return selectBestCodexBinary(existing);
+    return 'codex.exe';
   }
   return 'codex';
 }
@@ -145,6 +251,10 @@ async function waitForTurn(opts, token, runtime) {
       const wait = await lifecycleRequest(opts, token, '/wait?sinceId=' + runtime.sinceId + '&timeout=25');
       if (STOPPED_STATUSES.has(wait.status) || wait.data?.revoked || wait.data?.dissolved) return null;
       if (!wait.ok) throw new Error('Hub 等待请求失败（HTTP ' + wait.status + '）');
+      if (opts.platform && !runtime.listening) {
+        console.log('[hub-bridge] authenticated /wait succeeded; background listener ready');
+        runtime.listening = true;
+      }
       const { data } = wait;
       runtime.agentContext = data.agentContext || null;
       runtime.self = runtime.agentContext?.member || data.selfMember || runtime.self;
@@ -617,8 +727,8 @@ async function main() {
     return;
   }
   const bin = executablePath(opts.platform === 'codex' ? findCodexBinary(opts.bin) : findClaudeBinary(opts.bin), opts.cwd);
-  if (!bin) throw new Error('找不到可直接执行的前台 CLI，可通过 --bin 指定程序路径，或使用 --control-stdio 手动处理。');
-  console.log(`[hub-bridge] started (0-token idle) platform=${opts.platform} group="${opts.group}" session="${opts.session}" since=${runtime.sinceId}`);
+  if (!bin) throw new Error('找不到可直接执行的 CLI。请安装对应 CLI，或通过 --bin 指定其程序路径。');
+  console.log(`[hub-bridge] started (0-token idle) platform=${opts.platform} group="${opts.group}" session="${opts.session}" since=${runtime.sinceId} bin="${bin}"`);
 
   for (;;) {
     const turn = await waitForTurn(opts, token, runtime);
@@ -631,11 +741,16 @@ async function main() {
     try {
       const prompt = buildWakePrompt(opts.group, turn.messages, turn);
       exitCode = await runResume(opts, bin, prompt.split(token).join('[redacted]'), turn.turnId);
+    } catch (error) {
+      console.error('[hub-bridge] 恢复会话失败：' + error.message);
     } finally {
       finished = await finishTurn(opts, token, turn.turnId);
     }
     if (!finished) return;
-    if (exitCode !== 0) throw new Error('前台会话恢复失败，已释放回合并停止自动唤醒');
+    if (exitCode !== 0) {
+      console.error(`[hub-bridge] 前台会话恢复失败（code=${exitCode}, bin="${bin}"），已释放回合，继续后台监听。`);
+      await delayRetry();
+    }
   }
 }
 
@@ -646,4 +761,11 @@ if (require.main === module) {
   });
 }
 
-module.exports = { waitForTurn, finishTurn };
+module.exports = {
+  waitForTurn,
+  finishTurn,
+  parseCodexVersion,
+  compareCodexVersions,
+  selectBestCodexBinary,
+  findCodexBinary,
+};
