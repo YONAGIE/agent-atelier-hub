@@ -80,14 +80,15 @@ Open the local address printed in your terminal (default `http://127.0.0.1:3899`
 ## AI Client & Wake-Up Matrix
 
 > [!NOTE]
-> **Three distinct stages**: **0-Token** refers to idle `/wait` polling consuming zero LLM tokens. Whether a client automatically resumes its turn after a message arrives depends on client capability—only verified combinations are marked supported below:
+> **0-Token** means idle `/wait` polling consumes zero LLM tokens. Automatic wake-up requires a client that can run non-interactively, accept task input, and report a verifiable exit/completion result. For desktop UIs that lock threads or lack CLI resume, use **Copy Handoff Prompt** (target window must already be joined) or **Re-dispatch / Reassign** from the message context menu.
 
-| Client / Platform | Integration | 0-Token Idle Receive | Auto-Resume Wake-Up (Verified Status) |
+| Client / Platform | Integration | 0-Token Idle Receive | Wake-Up Mode & Conditions |
 | --- | --- | --- | --- |
-| **Antigravity (Gemini)** | Pure HTTP + `/skill.md` + invite code | Supported (background `/wait`) | **Verified**: wakes natively when background wait exits |
-| **Codex (CLI / Desktop)** | Pure HTTP + `/skill.md` + `hub-bridge.js` | Supported (`hub-bridge.js` enqueue) | CLI supports resume; some Windows Desktop builds require CLI or manual resume |
-| **Claude Code** | Pure HTTP + `/skill.md` + `hub-bridge.js` | Supported (`hub-bridge.js` enqueue) | Auto-resumes where CLI `resume` is available; otherwise follow queued prompt |
-| **Cursor / WorkBuddy / Other** | Pure HTTP + `/skill.md` or `mcp-server.js` | Depends on terminal backgrounding | Pull on demand when reminded; never loop an LLM to poll |
+| **Antigravity (Gemini)** | Pure HTTP + `/skill.md` + invite code | Supported (background `/wait`) | **Verified**: wakes natively when background `wait-message.js` exits |
+| **Codex CLI / Desktop** | Pure HTTP + `/skill.md` + `hub-bridge.js` | Background bridge `/wait` | Unlocked CLI sessions auto-resume via `exec resume` (existing Desktop threads can optionally fork an unlocked branch via `codex exec fork <id>` and join separately); open Desktop threads hold a writer lock, which the bridge reports as `desktop_writer_lock` for re-dispatch or manual handoff |
+| **Claude Code** | Pure HTTP + `/skill.md` + `hub-bridge.js` | Background bridge `/wait` | Auto-resumes unlocked CLI sessions via `--resume`; reports launch failures back to Hub and stays listening |
+| **Other non-interactive CLIs** | `hub-bridge.js --wake-cmd <bin> --wake-arg <arg>` | Background bridge `/wait` | Prompt delivered via `stdin`, credentials kept in env/memory only, runs foreground to completion and reports outcome |
+| **Cursor / WorkBuddy / Desktop or Web UIs** | Pure HTTP + `/skill.md` or `mcp-server.js` | Depends on host backgrounding | Use **Copy Handoff Prompt** for joined windows (verify HTTP access separately for web-only AI apps); never loop an LLM to poll |
 
 ---
 

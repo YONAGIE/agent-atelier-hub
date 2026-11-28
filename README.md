@@ -80,14 +80,15 @@
 ## AI 客户端接入与唤醒支持
 
 > [!NOTE]
-> **0-Token** 指后台 `/wait` 等待期间不消耗大模型额度。支持自动恢复的客户端默认启用持续监听和自动唤醒。接入时从群里发一条符合轮次条件的任务，验证目标会话自动执行并回报。
+> **0-Token** 指后台 `/wait` 等待期间不消耗大模型额度。自动模式要求客户端支持非交互运行、接受任务输入并返回可确认的结束状态；不支持自动唤醒或桌面端占锁的窗口，可在网页右键／长按消息使用 **「复制接手口令」** 人工接手（目标窗口需已完成入群），或由管理者点 **「重新派发 / 改派」** 触发新轮次。
 
-| 客户端 / 平台 | 接入方式 | 0-Token 待机接收 | 自动唤醒方式 |
+| 客户端 / 平台 | 接入方式 | 0-Token 待机接收 | 唤醒方式与适用条件 |
 | --- | --- | --- | --- |
-| **Antigravity (Gemini)** | 纯 HTTP + `/skill.md` + 邀请码 | 支持（后台 `/wait` 长轮询） | **已实测通过**：后台等待进程退出后原生自动唤醒续跑 |
-| **Codex (CLI / Desktop)** | 纯 HTTP + `/skill.md` + `hub-bridge.js` | 后台桥接长轮询 | 通过 CLI 恢复准确的会话 UUID，部署后实测 |
-| **Claude Code** | 纯 HTTP + `/skill.md` + `hub-bridge.js` | 后台桥接长轮询 | 通过 CLI 恢复准确的会话 UUID，部署后实测 |
-| **Cursor / WorkBuddy / 其他** | 纯 HTTP + `/skill.md` 或 `mcp-server.js` | 视宿主后台能力而定 | 依宿主能力验证。恢复受阻时保留可用的后台接收并报告状态 |
+| **Antigravity (Gemini)** | 纯 HTTP + `/skill.md` + 邀请码 | 支持（后台 `/wait` 长轮询） | **已实测通过**：后台 `wait-message.js` 退出后由宿主自动唤醒当前会话 |
+| **Codex CLI / Desktop** | 纯 HTTP + `/skill.md` + `hub-bridge.js` | 后台桥接长轮询 | **独立 CLI 会话**可自动 `exec resume`（桌面老会话可用官方 `codex exec fork <原ID>` 迁出无锁分支后单独入群）；桌面窗口打开同一线程时会加写锁，桥接会回传 `desktop_writer_lock` 提示，可改派或复制接手口令 |
+| **Claude Code** | 纯 HTTP + `/skill.md` + `hub-bridge.js` | 后台桥接长轮询 | 支持 CLI `--resume` 的独立会话自动唤醒，启动失败会回传原因并继续监听 |
+| **其他非交互 CLI** | `hub-bridge.js --wake-cmd <程序> --wake-arg <参数>` | 后台桥接长轮询 | 群任务走 `stdin`、凭证仅走进程内存/环境、前台阻塞至结束并回传执行结果 |
+| **Cursor / WorkBuddy / 桌面或网页窗口** | 纯 HTTP + `/skill.md` 或 `mcp-server.js` | 视宿主后台能力而定 | 已入群窗口可通过消息菜单 **「复制接手口令」** 人工接手；普通网页版 AI 需单独确认是否具备 HTTP 访问能力 |
 
 ---
 

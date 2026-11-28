@@ -610,6 +610,23 @@
     outline-offset: 2px;
   }
   .message-actions button:focus-visible { outline-offset: -2px; }
+  .wake-failure-strip {
+    margin-top: 6px; padding: 7px 10px; border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--danger, #dc2626) 28%, var(--border));
+    background: color-mix(in srgb, var(--danger, #dc2626) 7%, var(--bg-card));
+    color: var(--text); font-size: 12px; line-height: 1.5; max-width: 100%;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .wake-failure-item { word-break: break-word; }
+  .wake-failure-item strong { color: var(--danger, #b91c1c); font-weight: 600; }
+  .wake-failure-meta { color: var(--text-dim); font-size: 11px; margin-left: 4px; }
+  .redispatch-pill {
+    display: inline-flex; align-items: center; gap: 4px; margin-top: 4px;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border-strong);
+    background: var(--bg-card); color: var(--accent); font-size: 11px; cursor: pointer;
+    width: fit-content;
+  }
+  .redispatch-pill:hover { background: var(--accent-soft); }
   .bubble[data-msg-id].is-touch-pressing,
   .bubble[data-msg-id].is-touch-pressing *,
   .att-box[data-msg-id].is-touch-pressing,
@@ -1285,6 +1302,8 @@
 <div id="messageActions" class="message-actions hidden" role="menu" aria-label="消息操作">
   <button id="quoteMessageAction" type="button" role="menuitem">引用</button>
   <button id="copyMessageAction" type="button" role="menuitem">复制</button>
+  <button id="copyHandoffAction" type="button" role="menuitem">复制接手口令</button>
+  <button id="redispatchMessageAction" type="button" role="menuitem">重新派发 / 改派</button>
 </div>
 
 <!-- Image Lightbox -->
@@ -3059,7 +3078,11 @@ function renderStage() {
   const msgSig = JSON.stringify([
     gid, state.selectedTrackId, state.myMemberId,
     members.map((m) => [m.memberId, m.name, m.status, m.avatar?.value, m.roles, m.isHuman, m.clientType, canEditMember(m)]),
-    scopedMsgs.map((m) => [m.id, m.content, m.type, m.senderClient, m.contentFormat, m.replyTo?.id, (m.attachments || []).length]),
+    scopedMsgs.map((m) => [
+      m.id, m.content, m.type, m.senderClient, m.contentFormat, m.replyTo?.id, (m.attachments || []).length,
+      (m.wakeReports || []).map((r) => [r.memberId, r.outcome, r.errorCode, r.errorDetail, r.roundRefunded, r.reportedAt]),
+      m.redispatchedTo || null,
+    ]),
   ]);
 
   const readSig = JSON.stringify(readReceipts);
@@ -3149,6 +3172,17 @@ function renderStage() {
     }
     const timeStr = formatShortTime(m.createdAt);
 
+    const failedReports = (m.wakeReports || []).filter((r) => r && r.outcome && r.outcome !== 'completed');
+    const wakeFailureHtml = failedReports.length ? `
+      <div class="wake-failure-strip">
+        ${failedReports.map((r) => `
+          <div class="wake-failure-item">
+            <strong>${esc(r.memberName || r.memberId)} 唤醒失败</strong>：${esc(r.errorDetail || r.errorCode || '客户端异常退出')}${r.roundRefunded ? '<span class="wake-failure-meta">（已退回空转轮次）</span>' : ''}
+          </div>
+        `).join('')}
+        ${m.redispatchedTo ? `<button type="button" class="redispatch-pill" onclick="event.stopPropagation();jumpToMessage(${Number(m.redispatchedTo)})">已重新派发 → #${Number(m.redispatchedTo)}</button>` : ''}
+      </div>` : (m.redispatchedTo ? `<button type="button" class="redispatch-pill" onclick="event.stopPropagation();jumpToMessage(${Number(m.redispatchedTo)})">已重新派发 → #${Number(m.redispatchedTo)}</button>` : '');
+
     return `
       <div class="msg-row ${isMe ? 'me' : ''}" id="msgRow_${m.id}" data-msg-id="${m.id}">
         ${renderMemberAvatar(avatar, gid, liveMem, memStatus)}
@@ -3161,6 +3195,7 @@ function renderStage() {
           </div>
           ${showTextBubble ? `<div class="bubble ${esc(m.type)}" data-msg-id="${m.id}" tabindex="0" aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu">${typeLabels[m.type] ? `<div class="b-label">${typeLabels[m.type]}</div>` : ''}${quoteHtml}${!isPlaceholderAttText ? renderBubbleText(m, liveMem) : ''}</div>` : ''}
           ${attsHtml}
+          ${wakeFailureHtml}
           <div class="read-row">
             ${isMe ? `${readTagHtml}<span class="msg-time">${timeStr}</span>` : `<span class="msg-time">${timeStr}</span>${readTagHtml}`}
           </div>
@@ -3745,10 +3780,101 @@ window.jumpToMessage = (msgId) => {
   setTimeout(() => el.classList.remove('flash'), 1200);
 };
 
+function buildHandoffPrompt(msg) {
+  const g = state.currentGroup;
+  const groupName = g?.meta?.name || state.currentGroupId || '';
+  const track = (g?.state?.tracks || []).find((t) => t.id === msg.trackId);
+  const trackLabel = track ? `「${track.title}」` : '';
+  const excerpt = String(msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const failed = (msg.wakeReports || []).filter((r) => r && r.outcome && r.outcome !== 'completed');
+  const failLine = failed.length
+    ? `\n上次自动唤醒异常：${failed.map((r) => `${r.memberName || r.memberId}（${r.errorDetail || r.errorCode}）`).join('；')}`
+    : '';
+  return [
+    `请在协作群「${groupName}」${trackLabel}读取最新群状态与消息 #${msg.id}，按本主线固定必守规则接手处理并回报。`,
+    excerpt ? `消息 #${msg.id} 摘要：${excerpt}` : '',
+    failLine.trim(),
+    '（提示：目标 AI 窗口需已完成入群；如需触发新的自动唤醒轮次，请使用「重新派发 / 改派」。）',
+  ].filter(Boolean).join('\n');
+}
+
+window.openRedispatchModal = (msgId) => {
+  const g = state.currentGroup;
+  const gid = state.currentGroupId;
+  const msg = g?.messages?.find((item) => item.id === Number(msgId));
+  if (!g || !gid || !msg) return;
+  const failedList = (msg.wakeReports || []).filter((r) => r && r.outcome && r.outcome !== 'completed');
+  const latestFailed = failedList.length ? failedList[failedList.length - 1] : null;
+  const defaultTargetId = latestFailed?.memberId
+    || (msg.mentionMemberIds || []).find((id) => id !== state.myMemberId && id !== 'owner')
+    || '';
+  const candidates = (g.members || []).filter((m) => {
+    if (m.memberId === 'system' || m.memberId === 'owner') return false;
+    if (!m.isHuman && msg.trackId && m.trackId && m.trackId !== msg.trackId) return false;
+    return true;
+  });
+  const excerpt = String(msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  const failHtml = failedList.length
+    ? `<div class="wake-failure-strip" style="margin-bottom:12px">${failedList.map((r) => `<div class="wake-failure-item"><strong>${esc(r.memberName || r.memberId)} 上次失败</strong>：${esc(r.errorDetail || r.errorCode || '')}</div>`).join('')}</div>`
+    : '';
+  openModal(`重新派发 / 改派 #${msg.id}`, `
+    ${failHtml}
+    <div style="font-size:12px;color:var(--text-dim);margin-bottom:12px;line-height:1.5">
+      将以引用原消息 <b>#${msg.id}</b> 的方式发出一条新派发指令，自动重新经过角色、暂停状态和轮次校验。
+      ${excerpt ? `<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg-soft);color:var(--text)">${esc(excerpt)}</div>` : ''}
+    </div>
+    <div class="field" style="margin-bottom:12px">
+      <label for="redispatchTarget" style="display:block;font-size:12px;margin-bottom:6px;font-weight:600">派发给成员</label>
+      <select id="redispatchTarget" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
+        <option value="">自动沿用原目标 / 仅主线派发</option>
+        ${candidates.map((m) => `<option value="${esc(m.memberId)}" ${m.memberId === defaultTargetId ? 'selected' : ''}>${esc(m.name)}${m.remark ? `（${esc(m.remark.slice(0, 24))}）` : ''}</option>`).join('')}
+      </select>
+    </div>
+    <div class="field" style="margin-bottom:14px">
+      <label for="redispatchNote" style="display:block;font-size:12px;margin-bottom:6px;font-weight:600">补充说明（可选）</label>
+      <input id="redispatchNote" type="text" maxlength="200" placeholder="例如：已切换独立 CLI 会话，请重新接手" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)" />
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="btn ghost" onclick="closeModal()">取消</button>
+      <button type="button" class="btn primary" id="confirmRedispatchBtn" onclick="submitRedispatch(${msg.id})">确认派发</button>
+    </div>
+  `);
+};
+
+window.submitRedispatch = async (msgId) => {
+  const gid = state.currentGroupId;
+  const btn = $('confirmRedispatchBtn');
+  if (!gid || !btn || btn.disabled) return;
+  const targetMemberId = $('redispatchTarget')?.value || null;
+  const note = $('redispatchNote')?.value?.trim() || '';
+  btn.disabled = true;
+  btn.textContent = '派发中...';
+  try {
+    const res = await api(groupApiUrl(gid, `/messages/${encodeURIComponent(msgId)}/redispatch`), {
+      method: 'POST',
+      body: JSON.stringify({ targetMemberId, note }),
+    });
+    closeModal();
+    if (state.currentGroupId === gid && state.currentGroup) {
+      showAcceptedMessage(state.currentGroup, res);
+    }
+    queueRealtimeRefresh(gid, true);
+    showToast(`已重新派发为 #${res.message?.id || ''}`);
+  } catch (e) {
+    showToast(e.message || '重新派发失败', true);
+    if (btn.isConnected) {
+      btn.disabled = false;
+      btn.textContent = '确认派发';
+    }
+  }
+};
+
 function installMessageActionsMenu() {
   const menu = $('messageActions');
   const quote = $('quoteMessageAction');
   const copy = $('copyMessageAction');
+  const copyHandoff = $('copyHandoffAction');
+  const redispatch = $('redispatchMessageAction');
   const messages = $('msgList');
   const bubbleSelector = '.bubble[data-msg-id], .att-box[data-msg-id]';
   const interactive = 'a, button, input, select, textarea, summary, [contenteditable], .quote-box, .att-img';
@@ -3768,14 +3894,27 @@ function installMessageActionsMenu() {
     return target.closest?.(bubbleSelector) || null;
   }
 
-  function getCopyText(bubble) {
-    if (!bubble?.isConnected) return '';
+  function getMessage(bubble) {
+    if (!bubble?.isConnected) return null;
     const id = Number(bubble.dataset.msgId);
-    const message = state.currentGroup?.messages?.find((item) => item.id === id);
-    const text = String(message?.content || '');
+    if (!Number.isSafeInteger(id)) return null;
+    return state.currentGroup?.messages?.find((item) => item.id === id) || null;
+  }
+
+  function getCopyText(bubble) {
+    const message = getMessage(bubble);
+    if (!message) return '';
+    const text = String(message.content || '');
     const trimmed = text.trim();
     if (!trimmed || (message.attachments?.length && /^\[发送了 \d+ 个附件\]$/.test(trimmed))) return '';
     return text;
+  }
+
+  function canRedispatchMessage(message) {
+    if (!message || ['system', 'blocker'].includes(message.type)) return false;
+    if (isGroupManager()) return true;
+    const hasFailure = (message.wakeReports || []).some((r) => r && r.outcome && r.outcome !== 'completed');
+    return Boolean(message.memberId === state.myMemberId || hasFailure);
   }
 
   function hasSelection(bubble) {
@@ -3815,7 +3954,10 @@ function installMessageActionsMenu() {
     openedByTouch = Boolean(fromTouch);
     if (fromTouch) lastTouch = { bubble, time: Date.now() };
     anchor.setAttribute('aria-expanded', 'true');
+    const message = getMessage(bubble);
     copy.classList.toggle('hidden', !getCopyText(bubble));
+    copyHandoff.classList.toggle('hidden', !message || message.type === 'system');
+    redispatch.classList.toggle('hidden', !canRedispatchMessage(message));
 
     const viewport = window.visualViewport;
     const left = viewport?.offsetLeft || 0;
@@ -3908,7 +4050,8 @@ function installMessageActionsMenu() {
       close(true);
     } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
       event.preventDefault();
-      const items = copy.classList.contains('hidden') ? [quote] : [quote, copy];
+      const items = Array.from(menu.querySelectorAll('button:not(.hidden)'));
+      if (!items.length) return;
       const index = items.indexOf(document.activeElement);
       if (event.key === 'Home') items[0].focus();
       else if (event.key === 'End') items[items.length - 1].focus();
@@ -3936,6 +4079,24 @@ function installMessageActionsMenu() {
     } catch {
       showToast('复制失败，请手动选中复制', true);
     }
+  });
+
+  copyHandoff.addEventListener('click', async () => {
+    const msg = getMessage(anchor);
+    close(true);
+    if (!msg) return;
+    try {
+      await writeClipboardText(buildHandoffPrompt(msg));
+      showToast('已复制接手口令（请粘贴到已入群的 AI 窗口）');
+    } catch {
+      showToast('复制失败，请手动复制消息号', true);
+    }
+  });
+
+  redispatch.addEventListener('click', () => {
+    const msg = getMessage(anchor);
+    close();
+    if (msg) openRedispatchModal(msg.id);
   });
 
   return { close };

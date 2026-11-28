@@ -824,3 +824,225 @@ test('hub-bridge Codex CLI version parsing and newest binary selection', () => {
   });
   assert.equal(fallback, '/first/codex');
 });
+
+test('Phase 1 wake failure classification, finishTurn rollback, redispatch, and --wake-cmd E2E', async (t) => {
+  const { classifyWakeFailure, resolveWakeArgs } = require('../hub-bridge.js');
+
+  assert.equal(classifyWakeFailure({ exitCode: 0 }).outcome, 'completed');
+  assert.equal(
+    classifyWakeFailure({ exitCode: 1, stderr: 'thread-store conflict: thread 01a1 already has an active writer', durationMs: 1200 }).errorCode,
+    'desktop_writer_lock',
+  );
+  assert.equal(
+    classifyWakeFailure({ exitCode: 1, stderr: 'Error loading config.toml: unknown variant max', durationMs: 200 }).errorCode,
+    'cli_config_error',
+  );
+  assert.equal(
+    classifyWakeFailure({ exitCode: 1, stderr: 'Not inside a trusted directory', durationMs: 400 }).errorCode,
+    'cli_workdir_error',
+  );
+  assert.equal(
+    classifyWakeFailure({ exitCode: 1, stderr: 'no rollout found for thread id', durationMs: 400 }).errorCode,
+    'cli_session_unavailable',
+  );
+  assert.equal(
+    classifyWakeFailure({ exitCode: 1, stderr: 'HTTP 401 unauthorized', durationMs: 400 }).errorCode,
+    'cli_auth_error',
+  );
+  const rate = classifyWakeFailure({ exitCode: 1, stderr: 'rate limit exceeded 429', durationMs: 9000 });
+  assert.equal(rate.outcome, 'exec_failed');
+  assert.equal(rate.errorCode, 'rate_or_usage_limit');
+  const spawnFail = classifyWakeFailure({ exitCode: 1, spawnError: new Error('ENOENT') });
+  assert.equal(spawnFail.outcome, 'launch_failed');
+  assert.equal(spawnFail.errorCode, 'cli_launch_error');
+
+  const resolved = resolveWakeArgs(
+    { wakeCmd: process.execPath, wakeArgs: ['worker.js', '--msg', '{sourceMessageId}', '--turn', '{turnId}'], session: '', group: 'g', hub: 'http://h', cwd: '/tmp' },
+    { turnId: 'turn_abc', sourceMessageId: 42 },
+    'prompt',
+  );
+  assert.equal(resolved.useStdin, true);
+  assert.deepEqual(resolved.args, ['worker.js', '--msg', '42', '--turn', 'turn_abc']);
+
+  const tempRoot = fs.realpathSync(os.tmpdir());
+  const dataDir = fs.mkdtempSync(path.join(tempRoot, 'aah-phase1-'));
+  const { server } = await createHubServer({
+    dataDir, ownerPasscode: TEST_PASSCODE, env: { GITHUB_SYNC_REPO: '', GITHUB_TOKEN: '' },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    if (path.dirname(fs.realpathSync(dataDir)) === tempRoot) fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  async function call(url, { method = 'GET', body, headers = {} } = {}) {
+    const response = await fetch(base + url, {
+      method, headers: { 'Content-Type': 'application/json', ...headers },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: response.status, data: await response.json(), cookie: response.headers.get('set-cookie') };
+  }
+  const login = await call('/api/auth/login', { method: 'POST', body: { passcode: TEST_PASSCODE } });
+  const owner = (url, method, body) => call(url, { method, body, headers: { Cookie: extractCookie(login.cookie) } });
+  const created = await owner('/api/groups', 'POST', { name: '重派测试群', maxTopicRounds: 2, maxTotalRounds: 3 });
+  assert.equal(created.status, 201);
+  const gid = created.data.meta.id;
+  const group = '/api/groups/' + encodeURIComponent(gid);
+  const trackId = created.data.state.tracks[0].id;
+  const track2 = await owner(group + '/tracks', 'POST', { title: '主线二' });
+  const track2Id = track2.data.track.id;
+
+  async function join(name, role = 'worker', tid = trackId) {
+    const { data: { invite } } = await owner(group + '/invites', 'POST', { trackId: tid, roles: [role] });
+    const result = await call('/api/invites/redeem', {
+      method: 'POST', body: { name, code: invite.code, clientType: 'codex' },
+    });
+    assert.equal(result.status, 201);
+    return {
+      memberId: result.data.member.memberId,
+      token: result.data.sessionToken,
+      call: (suffix, method, body, turnId) => call(group + suffix, {
+        method, body,
+        headers: { 'X-Session-Token': result.data.sessionToken, ...(turnId ? { 'X-Hub-Turn-Id': turnId } : {}) },
+      }),
+    };
+  }
+  const agentA = await join('甲');
+  const agentB = await join('乙');
+  const observer = await join('旁观者', 'observer');
+  const otherTrackAgent = await join('二线成员', 'worker', track2Id);
+
+  // Consume 2 normal rounds first so the 3rd claim hits maxTotalRounds=3 autoCheckpointBlocker
+  assert.equal((await agentB.call('/messages', 'POST', { content: '前置轮次 1' })).status, 201);
+  assert.equal((await agentB.call('/messages', 'POST', { content: '前置轮次 2' })).status, 201);
+
+  // 1. Trigger message (resets topic round) -> agentA claims (hits maxTotalRounds=3 checkpoint), then launch_failed refunds round & unlocks checkpoint!
+  const cmd = await owner(group + '/messages', 'POST', { type: 'command', trackId, content: '@甲 检查构建脚本' });
+  const origId = cmd.data.message.id;
+  const claimed = await agentA.call('/turns/claim', 'POST', { sourceMessageId: origId });
+  assert.equal(claimed.status, 200);
+  assert.ok(claimed.data.autoCheckpointBlocker, 'should hit total checkpoint on claim');
+  assert.equal(claimed.data.agentContext.track.currentTotalRound, 3);
+
+  const failedFinish = await agentA.call('/turns/finish', 'POST', {
+    turnId: claimed.data.turnId,
+    outcome: 'launch_failed',
+    errorCode: 'desktop_writer_lock',
+    errorDetail: 'Codex 桌面端正占用写锁',
+  });
+  assert.equal(failedFinish.status, 200);
+  assert.equal(failedFinish.data.finished, true);
+  assert.equal(failedFinish.data.roundRefunded, true);
+  assert.equal(failedFinish.data.agentContext.track.currentTotalRound, 2);
+  assert.equal(failedFinish.data.agentContext.track.currentTopicRound, 0);
+  assert.equal(failedFinish.data.agentContext.canStart, true);
+
+  // Duplicate claim on the same failed sourceMessageId never opens a second turn
+  const dupClaim = await agentA.call('/turns/claim', 'POST', { sourceMessageId: origId });
+  assert.equal(dupClaim.status, 200);
+  assert.equal(dupClaim.data.replayed, true);
+
+  // Source message persists the failure report for UI display
+  const feedAfterFail = await owner(group + '/messages');
+  const failedMsg = feedAfterFail.data.messages.find((m) => m.id === origId);
+  assert.equal(failedMsg.wakeReports.length, 1);
+  assert.equal(failedMsg.wakeReports[0].errorCode, 'desktop_writer_lock');
+  assert.equal(failedMsg.wakeReports[0].roundRefunded, true);
+
+  // 2. Authorization checks on redispatch
+  assert.equal((await observer.call(`/messages/${origId}/redispatch`, 'POST', {})).status, 403);
+  assert.equal((await owner(group + `/messages/${origId}/redispatch`, 'POST', { targetMemberId: otherTrackAgent.memberId })).status, 400);
+
+  // Paused group blocks non-manager redispatch
+  assert.equal((await owner(group, 'PATCH', { paused: true })).status, 200);
+  assert.equal((await agentA.call(`/messages/${origId}/redispatch`, 'POST', { targetMemberId: agentB.memberId })).status, 423);
+  assert.equal((await owner(group, 'PATCH', { paused: false })).status, 200);
+
+  // 3. Manager reassigns failed task to agentB via redispatch -> links replyTo & unlocks fresh claim
+  const redispatched = await owner(group + `/messages/${origId}/redispatch`, 'POST', {
+    targetMemberId: agentB.memberId,
+    note: '改由乙接手',
+  });
+  assert.equal(redispatched.status, 201);
+  const newMsgId = redispatched.data.message.id;
+  assert.equal(redispatched.data.message.replyTo.id, origId);
+  assert.equal(redispatched.data.message.redispatchOf, origId);
+  const refreshedOrig = (await owner(group + '/messages')).data.messages.find((m) => m.id === origId);
+  assert.equal(refreshedOrig.redispatchedTo, newMsgId);
+
+  // 4. Real subprocess test for hub-bridge.js --wake-cmd (1st fails with desktop_writer_lock, 2nd succeeds after redispatch!)
+  const scriptPath = path.join(dataDir, 'custom-wake.cjs');
+  const statePath = path.join(dataDir, 'wake-runs.json');
+  fs.writeFileSync(scriptPath, `
+    const fs = require('fs');
+    const sourceId = Number(process.argv[2]);
+    let prompt = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => { prompt += c; });
+    process.stdin.on('end', () => {
+      const runs = fs.existsSync(${JSON.stringify(statePath)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, 'utf8')) : [];
+      runs.push({
+        sourceId,
+        hasToken: Boolean(process.env.HUB_SESSION_TOKEN),
+        hasTurnId: Boolean(process.env.HUB_TURN_ID),
+        promptHasSource: prompt.includes('#' + sourceId),
+      });
+      fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(runs));
+      if (runs.length === 1) {
+        process.stderr.write('thread-store conflict: thread demo already has an active writer\\n');
+        process.exit(1);
+      }
+      process.exit(0);
+    });
+  `);
+
+  const bridgeChild = spawn(
+    process.execPath,
+    [
+      path.join(__dirname, '..', 'hub-bridge.js'),
+      '--hub', base, '--group', gid, '--since', String(newMsgId - 1),
+      '--wake-cmd', process.execPath, '--wake-arg', scriptPath, '--wake-arg', '{sourceMessageId}',
+    ],
+    {
+      env: { ...process.env, HUB_SESSION_TOKEN: agentB.token },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    },
+  );
+  t.after(() => { try { bridgeChild.kill(); } catch {} });
+
+  // Wait for 1st wake (launch_failed with desktop_writer_lock) to be reported to Hub
+  const waitUntil = async (fn, timeoutMs = 10000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (await fn()) return;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    throw new Error('waitUntil timed out');
+  };
+  await waitUntil(async () => {
+    const feed = await owner(group + '/messages');
+    const m = feed.data.messages.find((x) => x.id === newMsgId);
+    return m?.wakeReports?.some((r) => r.memberId === agentB.memberId && r.errorCode === 'desktop_writer_lock');
+  });
+
+  // Redispatch again -> bridge is STILL listening and succeeds on 2nd run!
+  const retry2 = await owner(group + `/messages/${newMsgId}/redispatch`, 'POST', {
+    targetMemberId: agentB.memberId,
+    note: '二次重试',
+  });
+  assert.equal(retry2.status, 201);
+  const retry2Id = retry2.data.message.id;
+  await waitUntil(() => {
+    if (!fs.existsSync(statePath)) return false;
+    const runs = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    return runs.length >= 2 && runs[1].sourceId === retry2Id;
+  }, 12000);
+  const runs = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0].hasToken, true);
+  assert.equal(runs[0].hasTurnId, true);
+  assert.equal(runs[0].promptHasSource, true);
+  assert.equal(runs[1].sourceId, retry2Id);
+  assert.equal(runs[1].promptHasSource, true);
+});

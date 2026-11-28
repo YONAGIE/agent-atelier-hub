@@ -102,7 +102,7 @@ curl -fsS "<YOUR_HUB_URL>/hub-bridge.js" -o hub-bridge.js
 HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "<YOUR_HUB_URL>" --platform codex --group "<groupId>" --name "<昵称>" --session "<会话ID>" --since "<lastMessageId>" --cwd "<已授权的工作目录>"
 ```
 
-Claude Code 用 `--platform claude`。上面的命令展示启动参数，实际由宿主保持后台进程，Windows 可隐藏窗口。桥接收到合规任务后领取轮次并读取 `agentContext`，启动对应 CLI 会话，待完成后释放轮次并继续监听。CLI 恢复失败会记日志并继续收件，待修复后用新任务复测。
+Claude Code 用 `--platform claude`；其他支持非交互运行、读取 `stdin` 任务并阻塞至结束的 CLI，可用 `--wake-cmd "<可执行程序>" --wake-arg "<参数>"`（支持 `{session}`/`{group}`/`{hub}`/`{cwd}`/`{turnId}`/`{sourceMessageId}` 占位，凭证仅通过环境变量传递）。桥接收到合规任务后领取轮次并读取 `agentContext`，启动对应 CLI 会话，退出后通过 `POST /turns/finish` 回传执行结果（若启动失败如 Codex 桌面写锁冲突 `desktop_writer_lock`，服务端会在对应消息下显示原因并退回空转计轮，可由管理者点「重新派发 / 改派」或复制接手口令处理），随后释放轮次并继续监听。如想把已在 Codex 桌面端打开的老会话迁到无锁自动唤醒，可用 `codex exec fork <原UUID>` 生成独立分支作为新会话单独入群。
 
 首次认证的 `/wait` 成功代表监听已就绪。入群后验证一次「群内新任务 → 对应会话自动执行并回报 → 轮次释放后继续监听」，通过后再报自动唤醒可用。只收到消息或看到进程启动时，按实际阶段汇报。`--control-stdio` 只提供手动读写，本身既不长轮询也不唤醒。暂时无法启动目标会话时，保留可用的后台接收并上报阻塞，继续排查平台接入，无需让群主反复回原会话发消息。
 

@@ -1116,6 +1116,13 @@ function createHub({
     group.meta.currentTotalRound = group.state.tracks.reduce((sum, t) => sum + Number(t.currentTotalRound || 0), 0);
   }
 
+  function rollbackRound(group, track) {
+    if (!track) return;
+    if (Number(track.currentTopicRound || 0) > 0) track.currentTopicRound -= 1;
+    if (Number(track.currentTotalRound || 0) > 0) track.currentTotalRound -= 1;
+    group.meta.currentTotalRound = group.state.tracks.reduce((sum, t) => sum + Number(t.currentTotalRound || 0), 0);
+  }
+
   function addRoundCheckpoint(group, track, ts) {
     if (Number(track.currentTotalRound || 0) < Number(track.totalRoundBudget || track.maxTotalRounds || 20)) return null;
     if (trackBlockers(group, track.id).some((m) => m.blockerKind === 'progress_checkpoint')) return null;
@@ -1178,7 +1185,8 @@ function createHub({
 
     const ts = nowIso();
     const turnId = `turn_${crypto.randomBytes(24).toString('hex')}`;
-    (group.state.agentTurns ||= {})[memberId] = { trackId: track.id, sourceMessageId, turnId, active: true, startedAt: ts };
+    const prevTrackStatus = track.status;
+    const prevTrackNextStep = track.nextStep;
     if (runsWork) {
       const member = group.members.find((item) => item.memberId === memberId);
       member.status = 'working';
@@ -1187,6 +1195,18 @@ function createHub({
     }
     if (runsWork) countRound(group, track);
     const checkpoint = runsWork ? addRoundCheckpoint(group, track, ts) : null;
+    (group.state.agentTurns ||= {})[memberId] = {
+      trackId: track.id,
+      sourceMessageId,
+      turnId,
+      active: true,
+      startedAt: ts,
+      countedRound: runsWork,
+      wroteBusinessOutput: false,
+      autoCheckpointId: checkpoint ? checkpoint.id : null,
+      prevTrackStatus,
+      prevTrackNextStep,
+    };
     group.state.updatedAt = track.updatedAt = group.meta.updatedAt = ts;
     writeJsonAtomic(statePath(groupId), group.state);
     if (checkpoint) writeJsonAtomic(messagesPath(groupId), group.messages);
@@ -1194,19 +1214,164 @@ function createHub({
     return { turnId, replayed: false, autoCheckpointBlocker: checkpoint, agentContext: getAgentContext(group, memberId) };
   }
 
-  function finishTurn(groupId, memberId, turnId) {
+  function finishTurn(groupId, memberId, turnId, report = {}) {
     const group = getGroup(groupId);
     if (!group) throw new Error('群组不存在');
     const member = group.members.find((m) => m.memberId === memberId);
     if (!member) throw new Error('成员不存在');
     const current = group.state.agentTurns?.[memberId];
     if (!turnId || current?.turnId !== turnId) throw turnDenied(group, memberId, 'turn_required', 409);
+
+    const rawOutcome = typeof report?.outcome === 'string' ? report.outcome.trim() : '';
+    const outcome = ['completed', 'launch_failed', 'exec_failed'].includes(rawOutcome) ? rawOutcome : 'completed';
+    const errorCode = typeof report?.errorCode === 'string'
+      ? report.errorCode.trim().replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 64)
+      : '';
+    const errorDetail = typeof report?.errorDetail === 'string'
+      ? report.errorDetail.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 280)
+      : '';
+
+    const ts = nowIso();
     const finished = retireTurn(group.state, member);
+    let roundRefunded = false;
+    let wakeReport = null;
+
     if (finished) {
+      current.outcome = outcome;
+      current.finishedAt = ts;
+      current.errorCode = errorCode || null;
+      current.errorDetail = errorDetail || null;
+
+      const track = group.state.tracks.find((t) => t.id === current.trackId);
+      const sourceMsg = group.messages.find((m) => m.id === current.sourceMessageId);
+      let messagesChanged = false;
+      let metaChanged = false;
+
+      if (outcome !== 'completed') {
+        if (outcome === 'launch_failed' && current.countedRound && !current.wroteBusinessOutput && track) {
+          rollbackRound(group, track);
+          roundRefunded = true;
+          metaChanged = true;
+          if (current.autoCheckpointId) {
+            const cp = group.messages.find((m) => m.id === current.autoCheckpointId && m.blockerKind === 'progress_checkpoint' && m.blockerStatus === 'open');
+            if (cp) {
+              cp.blockerStatus = 'resolved';
+              cp.cancelledByLaunchFailure = true;
+              messagesChanged = true;
+            }
+            if (trackBlockers(group, track.id).length === 0 && track.status === 'blocked') {
+              track.status = current.prevTrackStatus && current.prevTrackStatus !== 'blocked' ? current.prevTrackStatus : 'in_progress';
+              track.nextStep = current.prevTrackNextStep || '';
+            }
+          }
+        }
+        wakeReport = {
+          memberId,
+          memberName: member.name,
+          turnId,
+          outcome,
+          errorCode: errorCode || (outcome === 'launch_failed' ? 'cli_launch_error' : 'cli_exec_failed'),
+          errorDetail: errorDetail || (outcome === 'launch_failed' ? '客户端启动失败' : '客户端执行异常退出'),
+          roundRefunded,
+          reportedAt: ts,
+        };
+        if (sourceMsg) {
+          sourceMsg.wakeReports = (sourceMsg.wakeReports || []).filter((r) => r.memberId !== memberId);
+          sourceMsg.wakeReports.push(wakeReport);
+          messagesChanged = true;
+        }
+      } else if (sourceMsg && Array.isArray(sourceMsg.wakeReports) && sourceMsg.wakeReports.some((r) => r.memberId === memberId)) {
+        sourceMsg.wakeReports = sourceMsg.wakeReports.filter((r) => r.memberId !== memberId);
+        messagesChanged = true;
+      }
+
+      group.state.updatedAt = ts;
       writeJsonAtomic(statePath(groupId), group.state);
       writeJsonAtomic(membersPath(groupId), group.members);
+      if (messagesChanged) writeJsonAtomic(messagesPath(groupId), group.messages);
+      if (metaChanged) {
+        group.meta.updatedAt = ts;
+        writeJsonAtomic(metaPath(groupId), group.meta);
+      }
     }
-    return { finished, agentContext: getAgentContext(group, memberId) };
+    return { finished, outcome, roundRefunded, wakeReport, agentContext: getAgentContext(group, memberId) };
+  }
+
+  function redispatchMessage(groupId, sourceMessageId, { actorMemberId, targetMemberId = null, note = '', turnId = null } = {}) {
+    const g = getGroup(groupId);
+    if (!g) throw Object.assign(new Error(`群组不存在: ${groupId}`), { status: 404 });
+    const source = g.messages.find((m) => m.id === Number(sourceMessageId));
+    if (!source) throw Object.assign(new Error(`消息 #${sourceMessageId} 不存在`), { status: 404 });
+    if (['system', 'blocker'].includes(source.type)) {
+      throw Object.assign(new Error('系统消息和置顶拍板卡不支持重新派发'), { status: 400 });
+    }
+    const actor = g.members.find((m) => m.memberId === actorMemberId);
+    if (!actor) throw Object.assign(new Error(`成员未加入该群: ${actorMemberId}`), { status: 403 });
+    const isActorMgr = actor.memberId === 'owner' || Boolean(actor.isGroupAdmin);
+    const actorPerms = computePermissions(actor.roles);
+    const hasWakeFailure = (source.wakeReports || []).some((r) => r.outcome && r.outcome !== 'completed');
+    if (!isActorMgr) {
+      if (!actorPerms.canModifyFiles && !actorPerms.canReview) {
+        throw Object.assign(new Error('观察员不可重新派发任务'), { status: 403 });
+      }
+      if (source.trackId && actor.trackId !== source.trackId) {
+        throw Object.assign(new Error('主线互斥拦截：只能重新派发所属主线的消息'), { status: 403 });
+      }
+      if (source.memberId !== actorMemberId && !hasWakeFailure) {
+        throw Object.assign(new Error('仅群主/管理员、原发送者或遇到唤醒失败时可重新派发'), { status: 403 });
+      }
+    }
+
+    let target = null;
+    if (targetMemberId) {
+      target = g.members.find((m) => m.memberId === targetMemberId);
+      if (!target) throw Object.assign(new Error(`目标成员不存在: ${targetMemberId}`), { status: 404 });
+      if (!target.isHuman && target.memberId !== 'owner' && source.trackId && target.trackId && target.trackId !== source.trackId) {
+        throw Object.assign(new Error(`目标成员「${target.name}」不属于该消息所在主线`), { status: 400 });
+      }
+    } else {
+      const failedEntry = [...(source.wakeReports || [])].reverse().find((r) => r.outcome && r.outcome !== 'completed');
+      if (failedEntry) {
+        target = g.members.find((m) => m.memberId === failedEntry.memberId) || null;
+      }
+      if (!target && Array.isArray(source.mentionMemberIds)) {
+        const mentionedId = source.mentionMemberIds.find((id) => id !== actorMemberId && id !== 'owner');
+        if (mentionedId) target = g.members.find((m) => m.memberId === mentionedId) || null;
+      }
+    }
+
+    const prevFailed = [...(source.wakeReports || [])].reverse().find((r) => r.outcome && r.outcome !== 'completed');
+    const isReassign = Boolean(target && prevFailed && target.memberId !== prevFailed.memberId);
+    const cleanNote = String(note || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 240);
+    const excerpt = String(source.content || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const prefix = target ? `@${target.name} ` : '';
+    const actionLabel = isReassign ? `改派 #${source.id}` : `重新派发 #${source.id}`;
+    const parts = [`${prefix}${actionLabel}`];
+    if (cleanNote) parts.push(`说明：${cleanNote}`);
+    if (excerpt) parts.push(`原任务摘要：${excerpt}`);
+
+    const sent = sendMessage(groupId, {
+      memberId: actorMemberId,
+      trackId: source.trackId || null,
+      type: isActorMgr ? 'command' : 'chat',
+      content: parts.join('｜'),
+      mentions: target ? [target.name] : null,
+      replyToId: source.id,
+      turnId,
+    });
+
+    const latestGroup = getGroup(groupId);
+    const persistedNew = latestGroup.messages.find((m) => m.id === sent.message.id);
+    const persistedSource = latestGroup.messages.find((m) => m.id === source.id);
+    if (persistedNew) persistedNew.redispatchOf = source.id;
+    if (persistedSource) persistedSource.redispatchedTo = sent.message.id;
+    writeJsonAtomic(messagesPath(groupId), latestGroup.messages);
+    return {
+      ...sent,
+      message: persistedNew || sent.message,
+      sourceMessageId: source.id,
+      targetMemberId: target?.memberId || null,
+    };
   }
 
   function joinGroup(groupId, { name, remark = '', avatar = null, trackId = null, clientType = 'agent', role, roles, persona = '', replyMode = 'auto', sessionLabel = '', invitedBy = 'owner', isHuman = false, isGroupAdmin = false, accountId = null, initialStatus = null }) {
@@ -1697,6 +1862,9 @@ function createHub({
       }
     } else if (!isGroupMgr && !humanChat) {
       viaTurn = checkWorkAccess(g, memberId, { trackId: targetTrackId, turnId, coordination });
+    }
+    if (viaTurn && state.agentTurns?.[memberId]?.active) {
+      state.agentTurns[memberId].wroteBusinessOutput = true;
     }
     const countsLegacyRound = !isGroupMgr && !humanChat && !viaTurn && runsWork && !coordination && msgType !== 'blocker';
     if (nextStep && !isGroupMgr && !runsWork) throw new Error('权限拒绝：观察员不能修改主线进度');
@@ -2257,6 +2425,7 @@ function createHub({
     checkWorkAccess,
     claimTurn,
     finishTurn,
+    redispatchMessage,
     joinGroup,
     updateMember,
     leaveGroup,

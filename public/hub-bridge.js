@@ -26,6 +26,8 @@ function parseArgs(argv) {
     since: 0,
     cwd: process.cwd(),
     bin: '',
+    wakeCmd: '',
+    wakeArgs: [],
     dryRun: false,
     stdioControl: false,
     attachmentDir: '',
@@ -41,12 +43,15 @@ function parseArgs(argv) {
     else if (k === '--since' && v) { out.since = Number(v); i++; }
     else if (k === '--cwd' && v) { out.cwd = v; i++; }
     else if (k === '--bin' && v) { out.bin = v; i++; }
+    else if (k === '--wake-cmd' && v) { out.wakeCmd = v; i++; }
+    else if (k === '--wake-arg' && v !== undefined) { out.wakeArgs.push(v); i++; }
     else if (k === '--control-stdio') { out.stdioControl = true; }
     else if (k === '--attachment-dir' && v) { out.attachmentDir = path.resolve(v); i++; }
     else if (k === '--dry-run') { out.dryRun = true; }
   }
+  if (out.wakeCmd && !argv.includes('--platform')) out.platform = 'custom';
   if (!out.session && out.platform === 'codex') out.session = process.env.CODEX_THREAD_ID || '';
-  if (!out.bin) out.bin = (out.platform === 'claude' ? process.env.CLAUDE_BIN : process.env.CODEX_BIN) || '';
+  if (!out.bin) out.bin = (out.platform === 'claude' ? process.env.CLAUDE_BIN : (out.platform === 'codex' ? process.env.CODEX_BIN : '')) || '';
   return out;
 }
 
@@ -296,10 +301,16 @@ async function waitForTurn(opts, token, runtime) {
   }
 }
 
-async function finishTurn(opts, token, turnId) {
+async function finishTurn(opts, token, turnId, report = null) {
+  const payload = { turnId };
+  if (report && typeof report === 'object') {
+    if (report.outcome) payload.outcome = report.outcome;
+    if (report.errorCode) payload.errorCode = report.errorCode;
+    if (report.errorDetail) payload.errorDetail = report.errorDetail;
+  }
   for (;;) {
     try {
-      const finish = await lifecycleRequest(opts, token, '/turns/finish', { turnId });
+      const finish = await lifecycleRequest(opts, token, '/turns/finish', payload);
       if (STOPPED_STATUSES.has(finish.status)) return false;
       if (finish.ok) return true;
       if (finish.status < 500 && finish.status !== 429) {
@@ -312,6 +323,90 @@ async function finishTurn(opts, token, turnId) {
       await delayRetry();
     }
   }
+}
+
+function classifyWakeFailure({ exitCode = 0, signal = null, spawnError = null, stderr = '', durationMs = 0 } = {}) {
+  if (!spawnError && !signal && exitCode === 0) {
+    return { outcome: 'completed', errorCode: null, errorDetail: null };
+  }
+  const cleanStderr = String(stderr || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (spawnError) {
+    return {
+      outcome: 'launch_failed',
+      errorCode: 'cli_launch_error',
+      errorDetail: `无法启动唤醒程序：${spawnError.message || spawnError.code || 'spawn failed'}`.slice(0, 260),
+    };
+  }
+  if (/already has an active writer|thread-store conflict/i.test(cleanStderr)) {
+    return {
+      outcome: 'launch_failed',
+      errorCode: 'desktop_writer_lock',
+      errorDetail: 'Codex 桌面端正占用该会话写锁（already has an active writer），无法并发唤醒；请改用独立 CLI 会话、codex exec fork 分支，或通过网页复制接手口令人工触发',
+    };
+  }
+  if (/error loading config\.toml|unknown variant|invalid config/i.test(cleanStderr)) {
+    return {
+      outcome: 'launch_failed',
+      errorCode: 'cli_config_error',
+      errorDetail: '本机 CLI 版本与 config.toml 配置不兼容，请改用最新版 CLI（Windows 建议省略 --bin 自动发现桌面版）',
+    };
+  }
+  if (/not a git repository|untrusted directory|trusted directory/i.test(cleanStderr)) {
+    return {
+      outcome: 'launch_failed',
+      errorCode: 'cli_workdir_error',
+      errorDetail: '工作目录未被 CLI 信任或不是 Git 仓库，请检查 --cwd 参数',
+    };
+  }
+  if (/no rollout found|thread.*not found|session.*not found/i.test(cleanStderr)) {
+    return {
+      outcome: 'launch_failed',
+      errorCode: 'cli_session_unavailable',
+      errorDetail: '找不到目标会话 ID，请检查 --session UUID 是否有效',
+    };
+  }
+  if (/authentication|unauthorized|401|sign[\s.-]?in|login required/i.test(cleanStderr)) {
+    return {
+      outcome: 'launch_failed',
+      errorCode: 'cli_auth_error',
+      errorDetail: 'CLI 登录态失效或未认证，请先在本机重新登录',
+    };
+  }
+  if (/rate[\s.-]?limit|usage[\s.-]?limit|quota|429/i.test(cleanStderr)) {
+    return {
+      outcome: 'exec_failed',
+      errorCode: 'rate_or_usage_limit',
+      errorDetail: '模型额度或频控受限，请稍后重新派发或改派其他会话',
+    };
+  }
+  const fastFail = Number(durationMs) < 5_000;
+  const suffix = cleanStderr ? `：${cleanStderr.slice(-160)}` : '';
+  return {
+    outcome: fastFail ? 'launch_failed' : 'exec_failed',
+    errorCode: fastFail ? 'cli_launch_error' : 'cli_exec_failed',
+    errorDetail: `前台 CLI 异常退出（${signal || `code=${exitCode}`}）${suffix}`.slice(0, 260),
+  };
+}
+
+function resolveWakeArgs(opts, turn, promptText) {
+  if (opts.wakeCmd) {
+    const vars = {
+      session: opts.session || '',
+      group: opts.group || '',
+      hub: opts.hub || '',
+      cwd: opts.cwd || '',
+      turnId: turn?.turnId || '',
+      sourceMessageId: String(turn?.sourceMessageId || ''),
+    };
+    const args = (opts.wakeArgs || []).map((arg) =>
+      String(arg).replace(/\{(session|group|hub|cwd|turnId|sourceMessageId)\}/g, (_, key) => vars[key] ?? '')
+    );
+    return { args, useStdin: true };
+  }
+  if (opts.platform === 'codex') {
+    return { args: ['exec', 'resume', opts.session, '-'], useStdin: true };
+  }
+  return { args: ['--resume', opts.session, '-p', promptText], useStdin: false };
 }
 
 function buildWakePrompt(groupId, messages, turn) {
@@ -338,16 +433,13 @@ function buildWakePrompt(groupId, messages, turn) {
   return lines.join('\n');
 }
 
-function runResume(opts, bin, promptText, turnId) {
+function runResume(opts, bin, promptText, turn, token = '') {
   return new Promise((resolve) => {
-    let args;
-    let useStdin = false;
-    if (opts.platform === 'codex') {
-      args = ['exec', 'resume', opts.session, '-'];
-      useStdin = true;
-    } else {
-      args = ['--resume', opts.session, '-p', promptText];
-    }
+    const { args, useStdin } = resolveWakeArgs(opts, turn, promptText);
+    const turnId = turn?.turnId || '';
+    const startedAt = Date.now();
+    let spawnError = null;
+    let stderrTail = '';
 
     console.log(`[hub-bridge] waking ${opts.platform} via: ${bin} ${args.slice(0, 3).join(' ')}`);
     const childEnv = {
@@ -355,23 +447,40 @@ function runResume(opts, bin, promptText, turnId) {
       HUB_URL: opts.hub,
       HUB_GROUP_ID: opts.group,
       HUB_TURN_ID: turnId,
+      HUB_SOURCE_MESSAGE_ID: String(turn?.sourceMessageId || ''),
     };
     const child = spawn(bin, args, {
       cwd: opts.cwd,
       env: childEnv,
-      stdio: [useStdin ? 'pipe' : 'ignore', 'inherit', 'inherit'],
+      stdio: [useStdin ? 'pipe' : 'ignore', 'inherit', 'pipe'],
       windowsHide: true,
     });
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        const raw = chunk.toString('utf8');
+        const safe = token ? raw.split(token).join('[redacted]') : raw;
+        process.stderr.write(safe);
+        stderrTail = (stderrTail + safe).slice(-8192);
+      });
+    }
     if (useStdin && child.stdin) {
       child.stdin.on('error', error => console.error('[hub-bridge] unable to send wake prompt:', error.message));
       child.stdin.end(promptText, 'utf8');
     }
     child.on('error', (err) => {
+      spawnError = err;
       console.error('[hub-bridge] failed to launch CLI:', err.message);
     });
     child.once('close', (code, signal) => {
+      const durationMs = Date.now() - startedAt;
       console.log(`[hub-bridge] ${opts.platform} turn finished (${signal || `code=${code}`})`);
-      resolve(code ?? 1);
+      resolve({
+        exitCode: code ?? 1,
+        signal: signal || null,
+        spawnError,
+        stderrTail,
+        durationMs,
+      });
     });
   });
 }
@@ -705,16 +814,23 @@ async function main() {
   const opts = parseArgs(process.argv);
   const token = process.env.HUB_SESSION_TOKEN || '';
   if (!opts.hub || !opts.group || !token) {
-    console.error('Usage: HUB_SESSION_TOKEN=<token> node hub-bridge.js --hub <hubUrl> --platform codex|claude --group <groupId> --session <exact-id> [--name <nickname>] [--since <msgId>] [--cwd <dir>] [--control-stdio --attachment-dir <dir>]');
+    console.error('Usage: HUB_SESSION_TOKEN=<token> node hub-bridge.js --hub <hubUrl> --platform codex|claude|custom --group <groupId> [--session <exact-id>] [--wake-cmd <exe> --wake-arg <arg> ...] [--name <nickname>] [--since <msgId>] [--cwd <dir>] [--control-stdio --attachment-dir <dir>]');
     console.error('Tip: You can also set HUB_URL in the environment instead of passing --hub.');
     process.exit(2);
   }
 
   if (!Number.isSafeInteger(opts.since) || opts.since < 0) throw new Error('--since 必须为非负整数');
   const runtime = { sinceId: opts.since, agentContext: null, self: null, turnId: null };
-  if (!opts.stdioControl && !['codex', 'claude'].includes(opts.platform)) throw new Error('前台唤醒支持 codex 或 claude');
-  if (!opts.stdioControl && (opts.session ? !SESSION_ID.test(opts.session) : !opts.dryRun)) {
+  const usesCustomWake = Boolean(opts.wakeCmd);
+  if (!opts.stdioControl && !usesCustomWake && !['codex', 'claude'].includes(opts.platform)) {
+    throw new Error('前台唤醒支持 codex、claude，或通过 --wake-cmd 指定自定义唤醒程序');
+  }
+  const needsSession = !opts.stdioControl && (!usesCustomWake || opts.wakeArgs.some((a) => String(a).includes('{session}')));
+  if (needsSession && (opts.session ? !SESSION_ID.test(opts.session) : !opts.dryRun)) {
     throw new Error('请指定会话 UUID。自动唤醒不能使用 last 或会话名。');
+  }
+  if (!opts.stdioControl && usesCustomWake && opts.session && !SESSION_ID.test(opts.session)) {
+    throw new Error('若传入 --session，必须为标准会话 UUID。');
   }
 
   if (opts.dryRun) {
@@ -726,8 +842,11 @@ async function main() {
     await startStdioControl(opts, token, runtime);
     return;
   }
-  const bin = executablePath(opts.platform === 'codex' ? findCodexBinary(opts.bin) : findClaudeBinary(opts.bin), opts.cwd);
-  if (!bin) throw new Error('找不到可直接执行的 CLI。请安装对应 CLI，或通过 --bin 指定其程序路径。');
+  const rawBin = usesCustomWake
+    ? opts.wakeCmd
+    : (opts.platform === 'codex' ? findCodexBinary(opts.bin) : findClaudeBinary(opts.bin));
+  const bin = executablePath(rawBin, opts.cwd);
+  if (!bin) throw new Error('找不到可直接执行的 CLI。请安装对应 CLI，或通过 --bin / --wake-cmd 指定其程序路径。');
   console.log(`[hub-bridge] started (0-token idle) platform=${opts.platform} group="${opts.group}" session="${opts.session}" since=${runtime.sinceId} bin="${bin}"`);
 
   for (;;) {
@@ -737,18 +856,31 @@ async function main() {
       return;
     }
     let finished;
-    let exitCode;
+    let runResult = { exitCode: 1, signal: null, spawnError: null, stderrTail: '', durationMs: 0 };
+    let wakeReport = { outcome: 'launch_failed', errorCode: 'cli_launch_error', errorDetail: '启动前异常' };
     try {
       const prompt = buildWakePrompt(opts.group, turn.messages, turn);
-      exitCode = await runResume(opts, bin, prompt.split(token).join('[redacted]'), turn.turnId);
+      runResult = await runResume(opts, bin, prompt.split(token).join('[redacted]'), turn, token);
+      wakeReport = classifyWakeFailure({
+        exitCode: runResult.exitCode,
+        signal: runResult.signal,
+        spawnError: runResult.spawnError,
+        stderr: runResult.stderrTail,
+        durationMs: runResult.durationMs,
+      });
     } catch (error) {
+      wakeReport = {
+        outcome: 'launch_failed',
+        errorCode: 'cli_launch_error',
+        errorDetail: `恢复会话失败：${error.message}`.slice(0, 260),
+      };
       console.error('[hub-bridge] 恢复会话失败：' + error.message);
     } finally {
-      finished = await finishTurn(opts, token, turn.turnId);
+      finished = await finishTurn(opts, token, turn.turnId, wakeReport);
     }
     if (!finished) return;
-    if (exitCode !== 0) {
-      console.error(`[hub-bridge] 前台会话恢复失败（code=${exitCode}, bin="${bin}"），已释放回合，继续后台监听。`);
+    if (wakeReport.outcome !== 'completed') {
+      console.error(`[hub-bridge] 前台会话恢复失败（${wakeReport.errorCode}, code=${runResult.exitCode}, bin="${bin}"）：${wakeReport.errorDetail}；已回传结果并释放回合，继续后台监听。`);
       await delayRetry();
     }
   }
@@ -768,4 +900,6 @@ module.exports = {
   compareCodexVersions,
   selectBestCodexBinary,
   findCodexBinary,
+  classifyWakeFailure,
+  resolveWakeArgs,
 };
