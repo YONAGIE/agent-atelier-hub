@@ -1079,6 +1079,60 @@ export class NodeHubService {
     return this.restore({ manual: false });
   }
 
+  async #reconcileStrictHeadMismatch(prefetchedInspection = null) {
+    try {
+      const latestInspection = prefetchedInspection || await this.github.inspect();
+      const latestLocal = collectDataFiles(this.dataDir);
+      const diff = compareLocalAndRemoteFiles(latestLocal, latestInspection.files);
+      const now = new Date().toISOString();
+
+      // If remote already holds the exact byte-for-byte local snapshot (e.g., commit succeeded on GitHub
+      // but the HTTP ACK was lost before local baseline updated), verify & register the baseline cleanly.
+      if (diff.identical) {
+        this.baselineVerified = true;
+        this.syncPausedByUser = false;
+        this.strictExpectedHead = undefined;
+        this.syncConflict = null;
+        this.syncedCommit = latestInspection.head || null;
+        this.syncedDigests = new Map([...latestLocal.entries()].map(([p, info]) => [p, info.digest]));
+        this.pendingPaths.clear();
+        this.syncMeta.ready = true;
+        this.syncMeta.emptyRemote = !latestInspection.hasData;
+        this.syncMeta.lastSyncAt = now;
+        this.syncMeta.lastError = null;
+        this.#saveSyncState();
+        return { reconciledIdentical: true, conflict: null };
+      }
+
+      // Remote and local have diverged: drop the stale strict-overwrite plan and transition cleanly
+      // into a persisted conflict_paused state so the owner can inspect & re-confirm without deadlock.
+      this.baselineVerified = false;
+      this.syncPausedByUser = false;
+      this.strictExpectedHead = undefined;
+      this.syncedCommit = null;
+      this.syncedDigests.clear();
+      this.pendingPaths.clear();
+      this.syncConflict = await this.#buildConflictSummary(latestLocal, latestInspection);
+      this.syncMeta.ready = true;
+      this.syncMeta.emptyRemote = !latestInspection.hasData;
+      this.syncMeta.lastError = '续传前检测到远端私库已出现新提交，已暂停同步并生成最新冲突摘要，请在设置页核对后重新确认';
+      this.#saveSyncState();
+      this.broadcast({ groupId: '*', kind: 'sync_conflict' });
+      return { reconciledIdentical: false, conflict: this.getPublicSyncConflict() };
+    } catch {
+      this.baselineVerified = false;
+      this.syncPausedByUser = false;
+      this.strictExpectedHead = undefined;
+      this.syncedCommit = null;
+      this.syncedDigests.clear();
+      this.pendingPaths.clear();
+      this.syncMeta.ready = true;
+      this.syncMeta.lastError = '续传前检测到远端私库版本变化，且刷新对比摘要失败；请稍后刷新冲突摘要并重新确认';
+      this.#saveSyncState();
+      return { reconciledIdentical: false, conflict: this.getPublicSyncConflict() };
+    }
+  }
+
   async inspectSyncConflict() {
     if (!this.github.enabled) {
       return { conflict: false, summary: null, status: await this.status() };
@@ -1088,6 +1142,15 @@ export class NodeHubService {
         this.restoring = this.#preflightFirstBind().finally(() => { this.restoring = null; });
       }
       await this.restoring;
+    } else if (this.strictExpectedHead !== undefined && this.pendingPaths.size > 0 && !this.pushing) {
+      try {
+        const liveInspection = await this.github.inspect();
+        if ((liveInspection.head || null) !== (this.strictExpectedHead || null)) {
+          await this.#reconcileStrictHeadMismatch(liveInspection);
+        }
+      } catch (error) {
+        this.syncMeta.lastError = error.message;
+      }
     }
     return {
       conflict: Boolean(this.syncConflict),
@@ -1105,7 +1168,7 @@ export class NodeHubService {
       throw unavailable('同步冲突处理正在执行，请勿重复提交', 409);
     }
     if (this.baselineVerified && !this.syncConflict) {
-      throw unavailable('当前没有待处理的首次绑定冲突', 409);
+      throw unavailable('当前没有待处理的同步冲突', 409);
     }
 
     const work = (async () => {
@@ -1182,24 +1245,9 @@ export class NodeHubService {
 
       const pushResult = await this.push({ manual: false });
       if (pushResult?.code === 'remote_head_changed') {
-        if ((pushResult.batchesCommitted || 0) === 0) {
-          this.syncedDigests = prevState.syncedDigests;
-          this.syncedCommit = prevState.syncedCommit;
-          this.pendingPaths = prevState.pendingPaths;
-          this.baselineVerified = prevState.baselineVerified;
-          this.syncPausedByUser = prevState.syncPausedByUser;
-          this.strictExpectedHead = prevState.strictExpectedHead;
+        if ((pushResult.batchesCommitted || 0) === 0 && prevState.syncPausedByUser) {
+          this.syncPausedByUser = true;
           this.#saveSyncState();
-        }
-        try {
-          const latestInspection = await this.github.inspect();
-          const latestLocal = collectDataFiles(this.dataDir);
-          const diff = compareLocalAndRemoteFiles(latestLocal, latestInspection.files);
-          this.syncConflict = (!latestInspection.hasData || latestLocal.size === 0 || diff.identical)
-            ? null
-            : await this.#buildConflictSummary(latestLocal, latestInspection);
-        } catch {
-          this.syncConflict = prevState.syncConflict;
         }
         throw Object.assign(
           new Error('执行覆盖前远端私库已出现新提交，已中止覆盖并刷新最新对比摘要，请核对后重新确认'),
@@ -1487,6 +1535,25 @@ export class NodeHubService {
       this.#saveSyncState();
       return { changed: totalChanged, uploaded: totalUploaded, deleted: totalDeleted, batchesCommitted };
     } catch (error) {
+      if (error?.code === 'remote_head_changed') {
+        const reconciled = await this.#reconcileStrictHeadMismatch();
+        if (reconciled.reconciledIdentical) {
+          return {
+            changed: totalChanged,
+            uploaded: totalUploaded,
+            deleted: totalDeleted,
+            batchesCommitted,
+            reconciledIdentical: true,
+          };
+        }
+        return {
+          error: this.syncMeta.lastError || error.message,
+          code: 'remote_head_changed',
+          status: 409,
+          conflict: reconciled.conflict,
+          batchesCommitted,
+        };
+      }
       this.syncMeta.lastError = error.message;
       return { error: error.message, code: error.code || null, status: error.status || null, batchesCommitted };
     }

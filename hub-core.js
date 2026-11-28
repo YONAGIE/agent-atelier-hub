@@ -1277,6 +1277,8 @@ function createHub({
               (m) => m.type === 'blocker'
                 && m.blockerKind === 'progress_checkpoint'
                 && m.blockerStatus === 'open'
+                && !m.heldBy
+                && !m.heldAt
                 && (!m.trackId || m.trackId === track.id)
                 && (belowBudget || m.id === current.autoCheckpointId),
             );

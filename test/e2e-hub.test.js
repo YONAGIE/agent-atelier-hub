@@ -1193,6 +1193,32 @@ test('Security & edge-case regressions: anonymous /api/health privacy, split-chu
     assert.equal(st.data.agentContext.canStart, true);
   }
 
+  // P2-1b: Owner-held progress_checkpoint (action='hold') MUST stay open & blocked even after a concurrent launch_failed refund!
+  {
+    const { gUrl, tid, a, b } = await mkGroup('群主人工暂停保护群', 3);
+    assert.equal((await b.call('/messages', 'POST', { content: '前置 1' })).status, 201);
+    const src = (await owner(gUrl + '/messages', 'POST', { type: 'command', trackId: tid, content: '@A @B 并发任务' })).data.message.id;
+    const ta = await a.call('/turns/claim', 'POST', { sourceMessageId: src });
+    const tb = await b.call('/turns/claim', 'POST', { sourceMessageId: src });
+    const cpId = tb.data.autoCheckpointBlocker.id;
+    assert.ok(cpId);
+    const held = await owner(gUrl + `/blockers/${cpId}/resolve`, 'POST', { action: 'hold', decisionText: '暂停调整方向' });
+    assert.equal(held.status, 200);
+    const refund = await a.call('/turns/finish', 'POST', { turnId: ta.data.turnId, outcome: 'launch_failed', errorCode: 'desktop_writer_lock' });
+    assert.equal(refund.data.roundRefunded, true);
+    await b.call('/turns/finish', 'POST', { turnId: tb.data.turnId, outcome: 'completed' });
+    const st = await a.call('/state', 'GET');
+    const feed = await owner(gUrl + '/messages');
+    const cp = feed.data.messages.find((m) => m.id === cpId);
+    assert.equal(st.data.agentContext.track.currentTotalRound, 2, 'Empty turn round should still be refunded');
+    assert.equal(cp.blockerStatus, 'open', 'Owner-held checkpoint must remain open');
+    assert.equal(cp.heldBy, 'owner');
+    assert.equal(cp.cancelledByLaunchFailure, undefined);
+    assert.equal(st.data.agentContext.track.status, 'blocked', 'Track must remain blocked under owner hold');
+    assert.equal(st.data.agentContext.canStart, false);
+    assert.equal(st.data.agentContext.reason, 'track_blocked');
+  }
+
   // P2-2: Old-topic launch_failed MUST NOT decrement new topic's currentTopicRound
   {
     const { gUrl, tid, a, b } = await mkGroup('议题代次隔离群', 20);

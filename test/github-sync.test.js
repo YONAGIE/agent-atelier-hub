@@ -1464,4 +1464,105 @@ test('Sync conflict races: overwrite_local blocks concurrent writes & re-verifie
     peer.dispose();
     svc.dispose();
   }
+
+  // Case 3: Single-batch overwrite_remote commit succeeds on remote, HTTP ACK lost -> restart reconciles identical baseline cleanly!
+  {
+    const { dir, svc, token } = await makeConflictingInstance('or-ack-lost');
+    let hit = false;
+    const origPush = svc.github.pushFiles.bind(svc.github);
+    svc.github.pushFiles = async (files, opts) => {
+      const result = await origPush(files, opts);
+      if (!hit) {
+        hit = true;
+        throw new Error('commit accepted on GitHub but HTTP response lost');
+      }
+      return result;
+    };
+    const attempt = await svc.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: token });
+    assert.equal(attempt.ok, false);
+    svc.dispose();
+
+    const reboot = new NodeHubService({ dataDir: dir, env });
+    await reboot.startupSync();
+    const res = await reboot.push({ manual: true });
+    assert.ok(!res.error, 'Lost-ACK identical snapshot should reconcile cleanly without deadlock');
+    assert.equal(res.reconciledIdentical, true);
+    const st = await reboot.status();
+    assert.equal(st.mode, 'github_backup');
+    assert.equal(st.pending, 0);
+    assert.equal(reboot.strictExpectedHead, undefined);
+    // Subsequent pull & push work normally
+    assert.equal((await reboot.pull()).restored, true);
+    reboot.dispose();
+  }
+
+  // Case 4: Multi-batch overwrite_remote interrupted -> peer pushes new commit -> restart transitions into recoverable conflict_paused!
+  {
+    const dir = mkDir('or-multibatch-diverged');
+    fs.cpSync(path.join(dirSeed, 'groups'), path.join(dir, 'groups'), { recursive: true });
+    const prep = new NodeHubService({ dataDir: dir, env: {} });
+    await prep.run((h) => h.sendMessage(gid, { memberId: 'owner', type: 'chat', content: 'multi-batch-local-change' }));
+    for (let i = 0; i < 20; i++) {
+      fs.writeFileSync(path.join(dir, 'groups', gid, `extra-${String(i).padStart(2, '0')}.txt`), `payload-${i}`);
+    }
+    prep.dispose();
+
+    const svc = new NodeHubService({ dataDir: dir, env });
+    const snap = await svc.startupSync();
+    assert.equal(snap.conflict, true);
+
+    // Let batch 1 succeed on remote, drop network before batch 2
+    let pushCount = 0;
+    const origPush = svc.github.pushFiles.bind(svc.github);
+    svc.github.pushFiles = async (files, opts) => {
+      pushCount += 1;
+      if (pushCount === 2) throw new Error('network dropped before batch 2');
+      return origPush(files, opts);
+    };
+    const mid = await svc.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: snap.summary.snapshotToken });
+    assert.equal(mid.ok, false);
+    assert.equal(pushCount, 2);
+    svc.dispose();
+
+    // Peer pushes a new commit after batch 1
+    const peer = new NodeHubService({ dataDir: mkDir('or-multibatch-peer'), env });
+    await peer.startupSync();
+    await peer.run((h) => h.sendMessage(gid, { memberId: 'owner', type: 'chat', content: 'peer-commit-mid-resume' }));
+    assert.ok(!(await peer.push({ manual: true })).error);
+    peer.dispose();
+
+    // Original instance restarts and tries to resume -> MUST preserve peer commit AND expose recoverable conflict!
+    const reboot = new NodeHubService({ dataDir: dir, env });
+    const start = await reboot.startupSync();
+    assert.equal(start.preservedPending, true);
+    const resumeRes = await reboot.push({ manual: true });
+    assert.equal(resumeRes.code, 'remote_head_changed');
+    assert.ok(mock.getBranchFiles('main')[`data/groups/${gid}/messages.json`].toString('utf8').includes('peer-commit-mid-resume'));
+
+    const st = await reboot.status();
+    assert.equal(st.mode, 'conflict_paused');
+    assert.equal(st.baselineVerified, false);
+    assert.equal(st.pending, 0);
+    assert.equal(reboot.strictExpectedHead, undefined);
+    const inspected = await reboot.inspectSyncConflict();
+    assert.equal(inspected.conflict, true);
+    assert.ok(inspected.summary?.snapshotToken);
+
+    // keep_local_paused works (no "当前没有待处理冲突" dead-end!), and overwrite_local with fresh snapshotToken recovers cleanly!
+    const paused = await reboot.resolveSyncConflict({ action: 'keep_local_paused' });
+    assert.equal(paused.ok, true);
+    assert.equal(paused.status.pausedByUser, true);
+
+    // Even after another restart, conflict remains safely paused until owner explicitly confirms!
+    reboot.dispose();
+    const reboot2 = new NodeHubService({ dataDir: dir, env });
+    await reboot2.startupSync();
+    const inspected2 = await reboot2.inspectSyncConflict();
+    assert.equal(inspected2.conflict, true);
+    const recovered = await reboot2.resolveSyncConflict({ action: 'overwrite_local', snapshotToken: inspected2.summary.snapshotToken });
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.status.mode, 'github_backup');
+    assert.ok(reboot2.hub().getGroup(gid).messages.some((m) => m.content === 'peer-commit-mid-resume'));
+    reboot2.dispose();
+  }
 });
