@@ -864,6 +864,30 @@ test('Phase 1 wake failure classification, finishTurn rollback, redispatch, and 
   assert.equal(resolved.useStdin, true);
   assert.deepEqual(resolved.args, ['worker.js', '--msg', '42', '--turn', 'turn_abc']);
 
+  const codexResolved = resolveWakeArgs(
+    { platform: 'codex', session: '00000000-0000-4000-8000-000000000001', model: 'gpt-5.6-luna', effort: 'low', skipGitRepoCheck: true },
+    { turnId: 'turn_1', sourceMessageId: 1 },
+    'prompt',
+  );
+  assert.equal(codexResolved.useStdin, true);
+  assert.deepEqual(codexResolved.args, [
+    'exec', 'resume',
+    '-c', 'sandbox_workspace_write.network_access=true',
+    '--skip-git-repo-check',
+    '-m', 'gpt-5.6-luna',
+    '-c', 'model_reasoning_effort=low',
+    '00000000-0000-4000-8000-000000000001', '-',
+  ]);
+  assert.equal(codexResolved.args.some((a) => String(a).includes('ignore_default_excludes')), false);
+
+  const claudeResolved = resolveWakeArgs(
+    { platform: 'claude', session: '00000000-0000-4000-8000-000000000002', model: 'claude-sonnet-4-6' },
+    { turnId: 'turn_2', sourceMessageId: 2 },
+    'hello',
+  );
+  assert.equal(claudeResolved.useStdin, false);
+  assert.deepEqual(claudeResolved.args, ['--resume', '00000000-0000-4000-8000-000000000002', '--model', 'claude-sonnet-4-6', '-p', 'hello']);
+
   const tempRoot = fs.realpathSync(os.tmpdir());
   const dataDir = fs.mkdtempSync(path.join(tempRoot, 'aah-phase1-'));
   const { server } = await createHubServer({
@@ -1153,6 +1177,22 @@ test('Security & edge-case regressions: anonymous /api/health privacy, split-chu
     '--hub', base, '--group', 'g', '--platform', 'codex', '--session', 'ses_fixture123', '--dry-run',
   ], { env: { ...process.env, HUB_SESSION_TOKEN: secret }, encoding: 'utf8', windowsHide: true });
   assert.notEqual(dryCodexBadSession.status, 0, 'Built-in codex platform must still require UUID session');
+
+  const dryCodexOptsOk = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'hub-bridge.js'),
+    '--hub', base, '--group', 'g', '--platform', 'codex',
+    '--session', '00000000-0000-4000-8000-000000000001',
+    '--model', 'gpt-5.6-luna', '--effort', 'low', '--skip-git-repo-check', '--dry-run',
+  ], { env: { ...process.env, HUB_SESSION_TOKEN: secret }, encoding: 'utf8', windowsHide: true });
+  assert.equal(dryCodexOptsOk.status, 0, dryCodexOptsOk.stderr);
+
+  const dryCodexBadEffort = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'hub-bridge.js'),
+    '--hub', base, '--group', 'g', '--platform', 'codex',
+    '--session', '00000000-0000-4000-8000-000000000001',
+    '--effort', 'turbo', '--dry-run',
+  ], { env: { ...process.env, HUB_SESSION_TOKEN: secret }, encoding: 'utf8', windowsHide: true });
+  assert.notEqual(dryCodexBadEffort.status, 0, 'Invalid --effort must be rejected');
 
   // 3. Turn & redispatch edge cases (P1-5, P2-1, P2-2, P2-3, P2-4)
   async function mkGroup(name, total = 20) {

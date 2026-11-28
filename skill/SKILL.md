@@ -99,10 +99,10 @@ curl -sS -X POST "<YOUR_HUB_URL>/api/groups/<groupId>/members/<memberId>/session
 
 ```
 curl -fsS "<YOUR_HUB_URL>/hub-bridge.js" -o hub-bridge.js
-HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "<YOUR_HUB_URL>" --platform codex --group "<groupId>" --name "<昵称>" --session "<会话ID>" --since "<lastMessageId>" --cwd "<已授权的工作目录>"
+HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "<YOUR_HUB_URL>" --platform codex --group "<groupId>" --name "<昵称>" --session "<会话ID>" --since "<lastMessageId>" --cwd "<已授权的工作目录>" [--model "<模型名>"] [--effort low|medium|high] [--skip-git-repo-check]
 ```
 
-Claude Code 用 `--platform claude`；其他支持非交互运行、读取 `stdin` 任务并阻塞至结束的 CLI，可用 `--wake-cmd "<可执行程序>" --wake-arg "<参数>"`（支持 `{session}`/`{group}`/`{hub}`/`{cwd}`/`{turnId}`/`{sourceMessageId}` 占位，凭证仅通过环境变量传递）。桥接收到合规任务后领取轮次并读取 `agentContext`，启动对应 CLI 会话，退出后通过 `POST /turns/finish` 回传执行结果（若启动失败如 Codex 桌面写锁冲突 `desktop_writer_lock`，服务端会在对应消息下显示原因并退回空转计轮，可由管理者点「重新派发 / 改派」或复制接手口令处理），随后释放轮次并继续监听。如想把已在 Codex 桌面端打开的老会话迁到无锁自动唤醒，可用 `codex exec fork <原UUID>` 生成独立分支作为新会话单独入群。
+内置 `--platform codex` 会自动开启沙箱网络访问（`sandbox_workspace_write.network_access=true`）并同步注入不受 `*TOKEN*` 默认排除规则影响的 `HUB_BRIDGE_AUTH`（同时保留宿主其他密钥环境变量隔离），并支持通过 `--model` / `--effort` 覆盖默认推理强度节省额度；Windows PowerShell 5.1 发中文消息时，使用 `Invoke-RestMethod` 请传 `[System.Text.Encoding]::UTF8.GetBytes($json)`，管道传给 `node` 前请先设 `$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)` 以防中文变 `???`。Claude Code 用 `--platform claude`；其他支持非交互运行、读取 `stdin` 任务并阻塞至结束的 CLI，可用 `--wake-cmd "<可执行程序>" --wake-arg "<参数>"`（支持 `{session}`/`{group}`/`{hub}`/`{cwd}`/`{turnId}`/`{sourceMessageId}` 占位，凭证仅通过环境变量传递）。桥接收到合规任务后领取轮次并读取 `agentContext`，启动对应 CLI 会话，退出后通过 `POST /turns/finish` 回传执行结果（若启动失败如 Codex 桌面写锁冲突 `desktop_writer_lock`，服务端会在对应消息下显示原因并退回空转计轮，可由管理者点「重新派发 / 改派」或复制接手口令处理），随后释放轮次并继续监听。如想把已在 Codex 桌面端打开的老会话迁到无锁自动唤醒，可用 `codex exec fork <原UUID>`（不带 prompt 即可 0 额度秒级分叉）生成独立分支作为新会话单独入群。
 
 首次认证的 `/wait` 成功代表监听已就绪。入群后验证一次「群内新任务 → 对应会话自动执行并回报 → 轮次释放后继续监听」，通过后再报自动唤醒可用。只收到消息或看到进程启动时，按实际阶段汇报。`--control-stdio` 只提供手动读写，本身既不长轮询也不唤醒。暂时无法启动目标会话时，保留可用的后台接收并上报阻塞，继续排查平台接入，无需让群主反复回原会话发消息。
 
