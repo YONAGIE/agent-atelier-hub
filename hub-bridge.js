@@ -15,6 +15,49 @@ const path = require('path');
 const os = require('os');
 const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
+const { StringDecoder } = require('string_decoder');
+
+function normalizeSecrets(secrets) {
+  const list = Array.isArray(secrets) ? secrets : [secrets];
+  return [...new Set(list.filter((s) => typeof s === 'string' && s.length > 0))]
+    .sort((a, b) => b.length - a.length);
+}
+
+function redactText(text, secrets) {
+  let out = String(text ?? '');
+  for (const secret of normalizeSecrets(secrets)) {
+    out = out.split(secret).join('[redacted]');
+  }
+  return out;
+}
+
+function createStreamRedactor(secrets, onSafeText) {
+  const list = normalizeSecrets(secrets);
+  const holdback = list.length ? Math.max(0, list[0].length - 1) : 0;
+  let pending = '';
+  return {
+    push(chunk) {
+      if (!chunk) return;
+      pending = redactText(pending + String(chunk), list);
+      if (holdback === 0) {
+        if (pending) onSafeText(pending);
+        pending = '';
+        return;
+      }
+      if (pending.length > holdback) {
+        const safeLen = pending.length - holdback;
+        onSafeText(pending.slice(0, safeLen));
+        pending = pending.slice(safeLen);
+      }
+    },
+    flush() {
+      if (!pending) return;
+      const finalText = redactText(pending, list);
+      pending = '';
+      if (finalText) onSafeText(finalText);
+    },
+  };
+}
 
 function parseArgs(argv) {
   const out = {
@@ -302,11 +345,12 @@ async function waitForTurn(opts, token, runtime) {
 }
 
 async function finishTurn(opts, token, turnId, report = null) {
+  const secrets = [token, process.env.HUB_SESSION_TOKEN];
   const payload = { turnId };
   if (report && typeof report === 'object') {
     if (report.outcome) payload.outcome = report.outcome;
     if (report.errorCode) payload.errorCode = report.errorCode;
-    if (report.errorDetail) payload.errorDetail = report.errorDetail;
+    if (report.errorDetail) payload.errorDetail = redactText(report.errorDetail, secrets);
   }
   for (;;) {
     try {
@@ -455,30 +499,41 @@ function runResume(opts, bin, promptText, turn, token = '') {
       stdio: [useStdin ? 'pipe' : 'ignore', 'inherit', 'pipe'],
       windowsHide: true,
     });
+    const secrets = [token, process.env.HUB_SESSION_TOKEN];
+    const stderrDecoder = new StringDecoder('utf8');
+    const stderrRedactor = createStreamRedactor(secrets, (safe) => {
+      process.stderr.write(safe);
+      stderrTail = (stderrTail + safe).slice(-8192);
+    });
+    const flushStderr = () => {
+      const rem = stderrDecoder.end();
+      if (rem) stderrRedactor.push(rem);
+      stderrRedactor.flush();
+    };
     if (child.stderr) {
       child.stderr.on('data', (chunk) => {
-        const raw = chunk.toString('utf8');
-        const safe = token ? raw.split(token).join('[redacted]') : raw;
-        process.stderr.write(safe);
-        stderrTail = (stderrTail + safe).slice(-8192);
+        stderrRedactor.push(Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk));
       });
+      child.stderr.once('end', flushStderr);
     }
     if (useStdin && child.stdin) {
-      child.stdin.on('error', error => console.error('[hub-bridge] unable to send wake prompt:', error.message));
-      child.stdin.end(promptText, 'utf8');
+      child.stdin.on('error', error => console.error('[hub-bridge] unable to send wake prompt:', redactText(error.message, secrets)));
+      child.stdin.end(redactText(promptText, secrets), 'utf8');
     }
     child.on('error', (err) => {
       spawnError = err;
-      console.error('[hub-bridge] failed to launch CLI:', err.message);
+      console.error('[hub-bridge] failed to launch CLI:', redactText(err.message, secrets));
     });
     child.once('close', (code, signal) => {
+      flushStderr();
+      const safeTail = redactText(stderrTail, secrets);
       const durationMs = Date.now() - startedAt;
       console.log(`[hub-bridge] ${opts.platform} turn finished (${signal || `code=${code}`})`);
       resolve({
         exitCode: code ?? 1,
         signal: signal || null,
         spawnError,
-        stderrTail,
+        stderrTail: safeTail,
         durationMs,
       });
     });
@@ -826,11 +881,17 @@ async function main() {
     throw new Error('前台唤醒支持 codex、claude，或通过 --wake-cmd 指定自定义唤醒程序');
   }
   const needsSession = !opts.stdioControl && (!usesCustomWake || opts.wakeArgs.some((a) => String(a).includes('{session}')));
-  if (needsSession && (opts.session ? !SESSION_ID.test(opts.session) : !opts.dryRun)) {
-    throw new Error('请指定会话 UUID。自动唤醒不能使用 last 或会话名。');
-  }
-  if (!opts.stdioControl && usesCustomWake && opts.session && !SESSION_ID.test(opts.session)) {
-    throw new Error('若传入 --session，必须为标准会话 UUID。');
+  if (!usesCustomWake) {
+    if (needsSession && (opts.session ? !SESSION_ID.test(opts.session) : !opts.dryRun)) {
+      throw new Error('请指定会话 UUID。自动唤醒不能使用 last 或会话名。');
+    }
+  } else {
+    if (needsSession && !opts.session && !opts.dryRun) {
+      throw new Error('自定义 --wake-arg 包含 {session} 占位符时，请通过 --session 指定目标会话标识。');
+    }
+    if (opts.session && (/[\r\n\0]/.test(opts.session) || opts.session.length > 256)) {
+      throw new Error('--session 格式无效（不能包含换行或控制字符，且长度不超过 256）。');
+    }
   }
 
   if (opts.dryRun) {
@@ -858,29 +919,34 @@ async function main() {
     let finished;
     let runResult = { exitCode: 1, signal: null, spawnError: null, stderrTail: '', durationMs: 0 };
     let wakeReport = { outcome: 'launch_failed', errorCode: 'cli_launch_error', errorDetail: '启动前异常' };
+    const secrets = [token, process.env.HUB_SESSION_TOKEN];
     try {
       const prompt = buildWakePrompt(opts.group, turn.messages, turn);
-      runResult = await runResume(opts, bin, prompt.split(token).join('[redacted]'), turn, token);
+      runResult = await runResume(opts, bin, redactText(prompt, secrets), turn, token);
       wakeReport = classifyWakeFailure({
         exitCode: runResult.exitCode,
         signal: runResult.signal,
         spawnError: runResult.spawnError,
-        stderr: runResult.stderrTail,
+        stderr: redactText(runResult.stderrTail, secrets),
         durationMs: runResult.durationMs,
       });
+      if (wakeReport.errorDetail) {
+        wakeReport.errorDetail = redactText(wakeReport.errorDetail, secrets);
+      }
     } catch (error) {
+      const safeErrMsg = redactText(error.message, secrets);
       wakeReport = {
         outcome: 'launch_failed',
         errorCode: 'cli_launch_error',
-        errorDetail: `恢复会话失败：${error.message}`.slice(0, 260),
+        errorDetail: `恢复会话失败：${safeErrMsg}`.slice(0, 260),
       };
-      console.error('[hub-bridge] 恢复会话失败：' + error.message);
+      console.error('[hub-bridge] 恢复会话失败：' + safeErrMsg);
     } finally {
       finished = await finishTurn(opts, token, turn.turnId, wakeReport);
     }
     if (!finished) return;
     if (wakeReport.outcome !== 'completed') {
-      console.error(`[hub-bridge] 前台会话恢复失败（${wakeReport.errorCode}, code=${runResult.exitCode}, bin="${bin}"）：${wakeReport.errorDetail}；已回传结果并释放回合，继续后台监听。`);
+      console.error(`[hub-bridge] 前台会话恢复失败（${wakeReport.errorCode}, code=${runResult.exitCode}, bin="${bin}"）：${redactText(wakeReport.errorDetail, secrets)}；已回传结果并释放回合，继续后台监听。`);
       await delayRetry();
     }
   }
@@ -902,4 +968,6 @@ module.exports = {
   findCodexBinary,
   classifyWakeFailure,
   resolveWakeArgs,
+  redactText,
+  createStreamRedactor,
 };

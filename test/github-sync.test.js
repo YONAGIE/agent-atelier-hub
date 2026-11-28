@@ -1347,3 +1347,121 @@ test('Phase 2 first-bind 6-case preflight: local mode, identical baseline, dual 
   assert.equal(localGroupsAfterOL[0].id, intGid);
   svcOL.dispose();
 });
+
+test('Sync conflict races: overwrite_local blocks concurrent writes & re-verifies local snapshot; overwrite_remote enforces expectedHead CAS', async (t) => {
+  const { NodeHubService } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'node-service.js')).href);
+  const mock = createMockGitHub({ mode: 'zero-commit', isPrivate: true });
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${mock.server.address().port}`;
+  const dirs = [];
+  const mkDir = (tag) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), `aah-race-${tag}-`));
+    dirs.push(d);
+    return d;
+  };
+  t.after(async () => {
+    await new Promise((resolve) => mock.server.close(resolve));
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  });
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data',
+    GITHUB_SYNC_BRANCH: 'main',
+    GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: origin,
+  };
+
+  // Seed remote with one group
+  const dirSeed = mkDir('seed');
+  const seed = new NodeHubService({ dataDir: dirSeed, env });
+  await seed.startupSync();
+  const grp = await seed.run((h) => h.createGroup({ name: '并发竞态测试群', trackTitle: '主线一', goal: '验证同步安全' }));
+  const gid = grp.meta.id;
+  await seed.push({ manual: true });
+  seed.dispose();
+
+  async function makeConflictingInstance(tag) {
+    const dir = mkDir(tag);
+    fs.cpSync(path.join(dirSeed, 'groups'), path.join(dir, 'groups'), { recursive: true });
+    const prep = new NodeHubService({ dataDir: dir, env: {} });
+    await prep.run((h) => h.sendMessage(gid, { memberId: 'owner', type: 'chat', content: `${tag}:local-diverged` }));
+    prep.dispose();
+    const svc = new NodeHubService({ dataDir: dir, env });
+    const snap = await svc.inspectSyncConflict();
+    assert.equal(snap.conflict, true);
+    return { dir, svc, token: snap.summary.snapshotToken };
+  }
+
+  // Case 1a: Concurrent service.run() write during overwrite_local MUST be rejected with 409 (never accepted then wiped!)
+  {
+    const { svc, token } = await makeConflictingInstance('ol-block-run');
+    let injected = false;
+    let runError = null;
+    const origRead = svc.github.readFile.bind(svc.github);
+    svc.github.readFile = async (sha) => {
+      if (!injected) {
+        injected = true;
+        assert.notEqual(svc.restoring, null, 'overwrite_local must mark service.restoring active');
+        try {
+          await svc.run((h) => h.sendMessage(gid, { memberId: 'owner', type: 'chat', content: 'should-be-blocked-during-restore' }));
+        } catch (err) {
+          runError = err;
+        }
+      }
+      return origRead(sha);
+    };
+    const res = await svc.resolveSyncConflict({ action: 'overwrite_local', snapshotToken: token });
+    assert.equal(res.ok, true);
+    assert.ok(runError && runError.status === 409, 'Concurrent write during overwrite_local must be rejected with HTTP 409');
+    svc.dispose();
+  }
+
+  // Case 1b: Even if local disk mutates directly mid-download (bypassing run()), pre-commit re-check aborts with 409 snapshot_stale!
+  {
+    const { svc, token } = await makeConflictingInstance('ol-disk-drift');
+    let injected = false;
+    const origRead = svc.github.readFile.bind(svc.github);
+    svc.github.readFile = async (sha) => {
+      if (!injected) {
+        injected = true;
+        svc.hub().sendMessage(gid, { memberId: 'owner', type: 'chat', content: 'direct-disk-write-during-download' });
+      }
+      return origRead(sha);
+    };
+    await assert.rejects(
+      () => svc.resolveSyncConflict({ action: 'overwrite_local', snapshotToken: token }),
+      (err) => err.status === 409 && err.code === 'snapshot_stale' && Boolean(err.conflict?.snapshotToken),
+    );
+    assert.ok(
+      svc.hub().getGroup(gid).messages.some((m) => m.content === 'direct-disk-write-during-download'),
+      'Pre-commit snapshot check must abort swap and preserve newly written local message',
+    );
+    svc.dispose();
+  }
+
+  // Case 2: Concurrent remote push after snapshot confirmation MUST fail overwrite_remote with 409 snapshot_stale & preserve peer message!
+  {
+    const { svc, token } = await makeConflictingInstance('or-stale-head');
+    const peer = new NodeHubService({ dataDir: mkDir('or-peer'), env });
+    await peer.startupSync();
+    let injectedPeer = false;
+    const origPush = svc.github.pushFiles.bind(svc.github);
+    svc.github.pushFiles = async (files, opts) => {
+      if (!injectedPeer) {
+        injectedPeer = true;
+        await peer.run((h) => h.sendMessage(gid, { memberId: 'owner', type: 'chat', content: 'peer-message-after-confirm' }));
+        const peerPush = await peer.push({ manual: true });
+        assert.ok(!peerPush.error);
+      }
+      return origPush(files, opts);
+    };
+    await assert.rejects(
+      () => svc.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: token }),
+      (err) => err.status === 409 && err.code === 'snapshot_stale' && Boolean(err.conflict?.snapshotToken),
+    );
+    const remoteMsgs = mock.getBranchFiles('main')[`data/groups/${gid}/messages.json`].toString('utf8');
+    assert.ok(remoteMsgs.includes('peer-message-after-confirm'), 'Peer commit must NOT be overwritten by stale confirmation');
+    assert.equal((await svc.status()).baselineVerified, false, 'Aborted overwrite_remote must keep baselineVerified=false');
+    peer.dispose();
+    svc.dispose();
+  }
+});

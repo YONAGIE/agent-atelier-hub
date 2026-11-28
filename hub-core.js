@@ -727,7 +727,8 @@ function createHub({
     }
     if (!isManager) {
       if (!perms.canModifyFiles && !perms.canReview) throw new Error('权限拒绝：观察员不能修改主线进度');
-      checkWorkAccess(g, memberId, { trackId, turnId });
+      const viaTurn = checkWorkAccess(g, memberId, { trackId, turnId });
+      if (viaTurn) markTurnBusinessOutput(g, memberId, turnId);
     }
 
     const changes = [];
@@ -785,6 +786,7 @@ function createHub({
     }
     if (patch.resetTopicRound) {
       t.currentTopicRound = 0;
+      t.topicGeneration = Number(t.topicGeneration || 0) + 1;
       t.wakeAfterMessageId = latestMessageId(g);
       changes.push('重置本主线议题轮次');
     }
@@ -1110,15 +1112,25 @@ function createHub({
     return false;
   }
 
+  function markTurnBusinessOutput(group, memberId, turnId) {
+    if (!group || !memberId || !turnId) return false;
+    const current = group.state?.agentTurns?.[memberId];
+    if (current?.active && current.turnId === turnId) {
+      current.wroteBusinessOutput = true;
+      return true;
+    }
+    return false;
+  }
+
   function countRound(group, track) {
     track.currentTopicRound = Number(track.currentTopicRound || 0) + 1;
     track.currentTotalRound = Number(track.currentTotalRound || 0) + 1;
     group.meta.currentTotalRound = group.state.tracks.reduce((sum, t) => sum + Number(t.currentTotalRound || 0), 0);
   }
 
-  function rollbackRound(group, track) {
+  function rollbackRound(group, track, { rollbackTopic = true } = {}) {
     if (!track) return;
-    if (Number(track.currentTopicRound || 0) > 0) track.currentTopicRound -= 1;
+    if (rollbackTopic && Number(track.currentTopicRound || 0) > 0) track.currentTopicRound -= 1;
     if (Number(track.currentTotalRound || 0) > 0) track.currentTotalRound -= 1;
     group.meta.currentTotalRound = group.state.tracks.reduce((sum, t) => sum + Number(t.currentTotalRound || 0), 0);
   }
@@ -1126,6 +1138,10 @@ function createHub({
   function addRoundCheckpoint(group, track, ts) {
     if (Number(track.currentTotalRound || 0) < Number(track.totalRoundBudget || track.maxTotalRounds || 20)) return null;
     if (trackBlockers(group, track.id).some((m) => m.blockerKind === 'progress_checkpoint')) return null;
+    if (track.status !== 'blocked') {
+      track.prevStatusBeforeCheckpoint = track.status;
+      track.prevNextStepBeforeCheckpoint = track.nextStep || '';
+    }
     const checkpoint = {
       id: latestMessageId(group) + 1,
       memberId: 'system', senderName: '系统', senderRoles: ['system'], senderClient: 'hub',
@@ -1202,6 +1218,7 @@ function createHub({
       active: true,
       startedAt: ts,
       countedRound: runsWork,
+      topicGeneration: Number(track.topicGeneration || 0),
       wroteBusinessOutput: false,
       autoCheckpointId: checkpoint ? checkpoint.id : null,
       prevTrackStatus,
@@ -1249,19 +1266,35 @@ function createHub({
 
       if (outcome !== 'completed') {
         if (outcome === 'launch_failed' && current.countedRound && !current.wroteBusinessOutput && track) {
-          rollbackRound(group, track);
+          const sameTopicGeneration = Number(track.topicGeneration || 0) === Number(current.topicGeneration || 0);
+          rollbackRound(group, track, { rollbackTopic: sameTopicGeneration });
           roundRefunded = true;
           metaChanged = true;
-          if (current.autoCheckpointId) {
-            const cp = group.messages.find((m) => m.id === current.autoCheckpointId && m.blockerKind === 'progress_checkpoint' && m.blockerStatus === 'open');
-            if (cp) {
+          const budget = Number(track.totalRoundBudget || track.maxTotalRounds || 20);
+          const belowBudget = Number(track.currentTotalRound || 0) < budget;
+          if (current.autoCheckpointId || belowBudget) {
+            const openCheckpoints = group.messages.filter(
+              (m) => m.type === 'blocker'
+                && m.blockerKind === 'progress_checkpoint'
+                && m.blockerStatus === 'open'
+                && (!m.trackId || m.trackId === track.id)
+                && (belowBudget || m.id === current.autoCheckpointId),
+            );
+            for (const cp of openCheckpoints) {
               cp.blockerStatus = 'resolved';
               cp.cancelledByLaunchFailure = true;
               messagesChanged = true;
             }
-            if (trackBlockers(group, track.id).length === 0 && track.status === 'blocked') {
-              track.status = current.prevTrackStatus && current.prevTrackStatus !== 'blocked' ? current.prevTrackStatus : 'in_progress';
-              track.nextStep = current.prevTrackNextStep || '';
+            if (openCheckpoints.length > 0 && trackBlockers(group, track.id).length === 0 && track.status === 'blocked') {
+              const fallbackStatus = (track.prevStatusBeforeCheckpoint && track.prevStatusBeforeCheckpoint !== 'blocked')
+                ? track.prevStatusBeforeCheckpoint
+                : (current.prevTrackStatus && current.prevTrackStatus !== 'blocked' ? current.prevTrackStatus : 'in_progress');
+              track.status = fallbackStatus;
+              track.nextStep = track.prevNextStepBeforeCheckpoint !== undefined
+                ? track.prevNextStepBeforeCheckpoint
+                : (current.prevTrackNextStep || '');
+              delete track.prevStatusBeforeCheckpoint;
+              delete track.prevNextStepBeforeCheckpoint;
             }
           }
         }
@@ -1326,11 +1359,16 @@ function createHub({
     if (targetMemberId) {
       target = g.members.find((m) => m.memberId === targetMemberId);
       if (!target) throw Object.assign(new Error(`目标成员不存在: ${targetMemberId}`), { status: 404 });
+      if (!isActorMgr && target.memberId === actorMemberId) {
+        throw Object.assign(new Error('不能由自己给自己重新派发（自己发出的消息无法领取轮次）；请改派给同主线其他成员，或请群主/管理员重新派发'), { status: 400 });
+      }
       if (!target.isHuman && target.memberId !== 'owner' && source.trackId && target.trackId && target.trackId !== source.trackId) {
         throw Object.assign(new Error(`目标成员「${target.name}」不属于该消息所在主线`), { status: 400 });
       }
     } else {
-      const failedEntry = [...(source.wakeReports || [])].reverse().find((r) => r.outcome && r.outcome !== 'completed');
+      const failedEntry = [...(source.wakeReports || [])]
+        .reverse()
+        .find((r) => r.outcome && r.outcome !== 'completed' && (isActorMgr || r.memberId !== actorMemberId));
       if (failedEntry) {
         target = g.members.find((m) => m.memberId === failedEntry.memberId) || null;
       }
@@ -1338,12 +1376,15 @@ function createHub({
         const mentionedId = source.mentionMemberIds.find((id) => id !== actorMemberId && id !== 'owner');
         if (mentionedId) target = g.members.find((m) => m.memberId === mentionedId) || null;
       }
+      if (!isActorMgr && (!target || target.memberId === actorMemberId)) {
+        throw Object.assign(new Error('不能由自己给自己重新派发（自己发出的消息无法领取轮次）；请指定同主线其他成员接手，或请群主/管理员重新派发'), { status: 400 });
+      }
     }
 
     const prevFailed = [...(source.wakeReports || [])].reverse().find((r) => r.outcome && r.outcome !== 'completed');
     const isReassign = Boolean(target && prevFailed && target.memberId !== prevFailed.memberId);
     const cleanNote = String(note || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 240);
-    const excerpt = String(source.content || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const excerpt = String(source.content || '').replace(/\s+/g, ' ').replace(/[@＠]/g, '').trim().slice(0, 120);
     const prefix = target ? `@${target.name} ` : '';
     const actionLabel = isReassign ? `改派 #${source.id}` : `重新派发 #${source.id}`;
     const parts = [`${prefix}${actionLabel}`];
@@ -1355,7 +1396,8 @@ function createHub({
       trackId: source.trackId || null,
       type: isActorMgr ? 'command' : 'chat',
       content: parts.join('｜'),
-      mentions: target ? [target.name] : null,
+      mentions: target ? [target.name] : [],
+      mentionMemberIds: target ? [target.memberId] : [],
       replyToId: source.id,
       turnId,
     });
@@ -1717,10 +1759,11 @@ function createHub({
     return { mentions: found, mentionMemberIds: memberIds };
   }
 
-  function addAttachment(groupId, { name, mimeType = 'application/octet-stream', base64Data, uploadedBy = '群主', isAvatar = false, trackId = null }) {
+  function addAttachment(groupId, { name, mimeType = 'application/octet-stream', base64Data, uploadedBy = '群主', isAvatar = false, trackId = null, memberId = null, turnId = null }) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state } = g;
+    if (memberId && turnId) markTurnBusinessOutput(g, memberId, turnId);
 
     const cleanBase64 = String(base64Data || '').replace(/^data:[^;]+;base64,/, '');
     const buf = Buffer.from(cleanBase64, 'base64');
@@ -1794,6 +1837,7 @@ function createHub({
       contentFormat,
       type = 'chat',
       mentions = null,
+      mentionMemberIds = null,
       blockerOptions = null,
       attachmentIds = [],
       evidenceFiles = [],
@@ -1863,8 +1907,8 @@ function createHub({
     } else if (!isGroupMgr && !humanChat) {
       viaTurn = checkWorkAccess(g, memberId, { trackId: targetTrackId, turnId, coordination });
     }
-    if (viaTurn && state.agentTurns?.[memberId]?.active) {
-      state.agentTurns[memberId].wroteBusinessOutput = true;
+    if (viaTurn) {
+      markTurnBusinessOutput(g, memberId, turnId);
     }
     const countsLegacyRound = !isGroupMgr && !humanChat && !viaTurn && runsWork && !coordination && msgType !== 'blocker';
     if (nextStep && !isGroupMgr && !runsWork) throw new Error('权限拒绝：观察员不能修改主线进度');
@@ -1879,12 +1923,21 @@ function createHub({
     if (sender.status !== 'working') sender.status = 'online';
     writeJsonAtomic(membersPath(groupId), members);
 
-    const extracted = extractMentions(text, members);
-    const parsedMentions = Array.isArray(mentions) && mentions.length > 0 ? mentions : extracted.mentions;
-    const parsedMentionIds = [...extracted.mentionMemberIds];
-    for (const name of parsedMentions) {
-      const matched = members.find((m) => m.name === name);
-      if (matched && !parsedMentionIds.includes(matched.memberId)) parsedMentionIds.push(matched.memberId);
+    let parsedMentions;
+    let parsedMentionIds;
+    if (Array.isArray(mentionMemberIds)) {
+      parsedMentionIds = [...new Set(mentionMemberIds.filter((id) => typeof id === 'string' && members.some((m) => m.memberId === id)))];
+      parsedMentions = Array.isArray(mentions)
+        ? [...new Set(mentions.filter(Boolean))]
+        : parsedMentionIds.map((id) => members.find((m) => m.memberId === id)?.name).filter(Boolean);
+    } else {
+      const extracted = extractMentions(text, members);
+      parsedMentions = Array.isArray(mentions) && mentions.length > 0 ? mentions : extracted.mentions;
+      parsedMentionIds = [...extracted.mentionMemberIds];
+      for (const name of parsedMentions) {
+        const matched = members.find((m) => m.name === name);
+        if (matched && !parsedMentionIds.includes(matched.memberId)) parsedMentionIds.push(matched.memberId);
+      }
     }
 
     let warning = null;
@@ -1896,6 +1949,7 @@ function createHub({
         targetTrack.wakeAfterMessageId = latestMessageId(g);
       }
       targetTrack.currentTopicRound = 0;
+      targetTrack.topicGeneration = Number(targetTrack.topicGeneration || 0) + 1;
     } else if (countsLegacyRound) {
       countRound(g, targetTrack);
       if (targetTrack.currentTopicRound >= targetTrack.maxTopicRounds) {
@@ -2051,7 +2105,10 @@ function createHub({
       const remainingOpen = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === trk.id));
       const topicCapReached = trk.currentTopicRound >= trk.maxTopicRounds;
       const recovery = target.blockerKind === 'member_blocker' && !remainingOpen.length && topicCapReached;
-      if (resetTopicRound === true || recovery) trk.currentTopicRound = 0;
+      if (resetTopicRound === true || recovery) {
+        trk.currentTopicRound = 0;
+        trk.topicGeneration = Number(trk.topicGeneration || 0) + 1;
+      }
       if (action === 'extend' || extendTotalRounds === true) {
         trk.totalRoundBudget = trk.currentTotalRound + trk.maxTotalRounds;
       }

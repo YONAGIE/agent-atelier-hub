@@ -970,7 +970,10 @@ test('Phase 1 wake failure classification, finishTurn rollback, redispatch, and 
   const refreshedOrig = (await owner(group + '/messages')).data.messages.find((m) => m.id === origId);
   assert.equal(refreshedOrig.redispatchedTo, newMsgId);
 
-  // 4. Real subprocess test for hub-bridge.js --wake-cmd (1st fails with desktop_writer_lock, 2nd succeeds after redispatch!)
+  // 4. Real subprocess test for hub-bridge.js --wake-cmd:
+  //    Wake 1 fails with desktop_writer_lock (launch_failed + round refunded);
+  //    Wake 2 (after redispatch) ACTUALLY replies to Hub via POST /messages + exits 0 + finishes turn;
+  //    Wake 3 (fresh command after turn 2 closes) wakes again + posts a 2nd real reply to Hub!
   const scriptPath = path.join(dataDir, 'custom-wake.cjs');
   const statePath = path.join(dataDir, 'wake-runs.json');
   fs.writeFileSync(scriptPath, `
@@ -979,22 +982,49 @@ test('Phase 1 wake failure classification, finishTurn rollback, redispatch, and 
     let prompt = '';
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (c) => { prompt += c; });
-    process.stdin.on('end', () => {
+    process.stdin.on('end', async () => {
       const runs = fs.existsSync(${JSON.stringify(statePath)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, 'utf8')) : [];
-      runs.push({
-        sourceId,
-        hasToken: Boolean(process.env.HUB_SESSION_TOKEN),
-        hasTurnId: Boolean(process.env.HUB_TURN_ID),
-        promptHasSource: prompt.includes('#' + sourceId),
-      });
-      fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(runs));
-      if (runs.length === 1) {
+      const runIndex = runs.length + 1;
+      if (runIndex === 1) {
+        runs.push({
+          sourceId,
+          runIndex,
+          hasToken: Boolean(process.env.HUB_SESSION_TOKEN),
+          hasTurnId: Boolean(process.env.HUB_TURN_ID),
+          promptHasSource: prompt.includes('#' + sourceId),
+          replied: false,
+        });
+        fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(runs));
         process.stderr.write('thread-store conflict: thread demo already has an active writer\\n');
         process.exit(1);
       }
-      process.exit(0);
+      const url = process.env.HUB_URL + '/api/groups/' + encodeURIComponent(process.env.HUB_GROUP_ID) + '/messages';
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Session-Token': process.env.HUB_SESSION_TOKEN,
+          'X-Hub-Turn-Id': process.env.HUB_TURN_ID,
+        },
+        body: JSON.stringify({ type: 'chat', content: 'CLI实测回报 #' + sourceId + ' (run ' + runIndex + ')' }),
+      });
+      const ok = resp.status === 201;
+      runs.push({
+        sourceId,
+        runIndex,
+        hasToken: Boolean(process.env.HUB_SESSION_TOKEN),
+        hasTurnId: Boolean(process.env.HUB_TURN_ID),
+        promptHasSource: prompt.includes('#' + sourceId),
+        replied: ok,
+        replyStatus: resp.status,
+      });
+      fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(runs));
+      process.exit(ok ? 0 : 2);
     });
   `);
+
+  // Extend total budget so continuous 2nd + 3rd wake replies have plenty of rounds
+  assert.equal((await owner(group + '/tracks/' + trackId, 'PATCH', { totalRoundBudget: 10 })).status, 200);
 
   const bridgeChild = spawn(
     process.execPath,
@@ -1002,6 +1032,7 @@ test('Phase 1 wake failure classification, finishTurn rollback, redispatch, and 
       path.join(__dirname, '..', 'hub-bridge.js'),
       '--hub', base, '--group', gid, '--since', String(newMsgId - 1),
       '--wake-cmd', process.execPath, '--wake-arg', scriptPath, '--wake-arg', '{sourceMessageId}',
+      '--session', 'ses_custom_non_uuid_01',
     ],
     {
       env: { ...process.env, HUB_SESSION_TOKEN: agentB.token },
@@ -1026,23 +1057,197 @@ test('Phase 1 wake failure classification, finishTurn rollback, redispatch, and 
     return m?.wakeReports?.some((r) => r.memberId === agentB.memberId && r.errorCode === 'desktop_writer_lock');
   });
 
-  // Redispatch again -> bridge is STILL listening and succeeds on 2nd run!
+  // Redispatch again -> bridge wakes up, posts REAL reply to Hub, finishes turn cleanly!
   const retry2 = await owner(group + `/messages/${newMsgId}/redispatch`, 'POST', {
     targetMemberId: agentB.memberId,
     note: '二次重试',
   });
   assert.equal(retry2.status, 201);
   const retry2Id = retry2.data.message.id;
-  await waitUntil(() => {
-    if (!fs.existsSync(statePath)) return false;
-    const runs = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    return runs.length >= 2 && runs[1].sourceId === retry2Id;
+  await waitUntil(async () => {
+    const feed = await owner(group + '/messages');
+    const stateRes = await agentB.call('/state', 'GET');
+    return feed.data.messages.some((m) => m.memberId === agentB.memberId && m.content.includes(`CLI实测回报 #${retry2Id}`))
+      && stateRes.data.agentContext?.canStart === true;
   }, 12000);
+
+  // Send a brand-new 3rd task -> bridge STILL listens after turn release, wakes up AGAIN & posts a 2nd real reply!
+  const followUp = await owner(group + '/messages', 'POST', { type: 'command', trackId, content: '@乙 连续唤醒验证任务' });
+  assert.equal(followUp.status, 201);
+  const followUpId = followUp.data.message.id;
+  await waitUntil(async () => {
+    const feed = await owner(group + '/messages');
+    const stateRes = await agentB.call('/state', 'GET');
+    return feed.data.messages.some((m) => m.memberId === agentB.memberId && m.content.includes(`CLI实测回报 #${followUpId}`))
+      && stateRes.data.agentContext?.canStart === true;
+  }, 12000);
+
   const runs = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-  assert.equal(runs.length, 2);
+  assert.equal(runs.length, 3);
   assert.equal(runs[0].hasToken, true);
   assert.equal(runs[0].hasTurnId, true);
   assert.equal(runs[0].promptHasSource, true);
   assert.equal(runs[1].sourceId, retry2Id);
-  assert.equal(runs[1].promptHasSource, true);
+  assert.equal(runs[1].replied, true);
+  assert.equal(runs[2].sourceId, followUpId);
+  assert.equal(runs[2].replied, true);
+});
+
+test('Security & edge-case regressions: anonymous /api/health privacy, split-chunk redaction, generic --session, and all 5 turn/redispatch boundaries', async (t) => {
+  const { createStreamRedactor } = require('../hub-bridge');
+  const tempRoot = fs.realpathSync(os.tmpdir());
+  const dataDir = fs.mkdtempSync(path.join(tempRoot, 'aah-sec-edges-'));
+  const { server } = await createHubServer({
+    dataDir, ownerPasscode: TEST_PASSCODE, env: { GITHUB_SYNC_REPO: '', GITHUB_TOKEN: '' },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    if (path.dirname(fs.realpathSync(dataDir)) === tempRoot) fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  async function call(url, { method = 'GET', body, headers = {} } = {}) {
+    const response = await fetch(base + url, {
+      method, headers: { 'Content-Type': 'application/json', ...headers },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: response.status, data: await response.json(), cookie: response.headers.get('set-cookie') };
+  }
+
+  // 1. P1-4: Anonymous /api/health MUST NOT leak dataDir/repo/conflict/groupNames; owner /api/sync/status returns full details
+  const anonHealth = await call('/api/health');
+  assert.equal(anonHealth.status, 200);
+  assert.equal(anonHealth.data.sync.dataDir, undefined);
+  assert.equal(anonHealth.data.sync.repo, undefined);
+  assert.equal(anonHealth.data.sync.conflict, undefined);
+  assert.equal(anonHealth.data.sync.lastError, undefined);
+  assert.deepEqual(Object.keys(anonHealth.data.sync).sort(), ['enabled', 'hasConflict', 'mode', 'ready']);
+  assert.equal((await call('/api/sync/status')).status, 401);
+
+  const login = await call('/api/auth/login', { method: 'POST', body: { passcode: TEST_PASSCODE } });
+  const owner = (url, method, body) => call(url, { method, body, headers: { Cookie: extractCookie(login.cookie) } });
+  const ownerSync = await owner('/api/sync/status', 'GET');
+  assert.equal(ownerSync.status, 200);
+  assert.equal(ownerSync.data.status.dataDir, path.resolve(dataDir));
+
+  // 2. P1-3 & P2-5: Streaming split-chunk redactor + non-UUID --session with --wake-cmd
+  const secret = 'fixture-split-bridge-secret-998877';
+  let redactedOut = '';
+  const streamRedactor = createStreamRedactor([secret], (safe) => { redactedOut += safe; });
+  streamRedactor.push('prefix token=' + secret.slice(0, 11));
+  streamRedactor.push(secret.slice(11, 22));
+  streamRedactor.push(secret.slice(22) + ' suffix\n');
+  streamRedactor.flush();
+  assert.equal(redactedOut.includes(secret), false);
+  assert.equal(redactedOut, 'prefix token=[redacted] suffix\n');
+
+  const dryGeneric = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'hub-bridge.js'),
+    '--hub', base, '--group', 'g', '--wake-cmd', process.execPath,
+    '--wake-arg', '{session}', '--session', 'ses_fixture123', '--dry-run',
+  ], { env: { ...process.env, HUB_SESSION_TOKEN: secret }, encoding: 'utf8', windowsHide: true });
+  assert.equal(dryGeneric.status, 0, dryGeneric.stderr);
+
+  const dryCodexBadSession = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'hub-bridge.js'),
+    '--hub', base, '--group', 'g', '--platform', 'codex', '--session', 'ses_fixture123', '--dry-run',
+  ], { env: { ...process.env, HUB_SESSION_TOKEN: secret }, encoding: 'utf8', windowsHide: true });
+  assert.notEqual(dryCodexBadSession.status, 0, 'Built-in codex platform must still require UUID session');
+
+  // 3. Turn & redispatch edge cases (P1-5, P2-1, P2-2, P2-3, P2-4)
+  async function mkGroup(name, total = 20) {
+    const c = await owner('/api/groups', 'POST', { name, maxTopicRounds: 10, maxTotalRounds: total });
+    const gid = c.data.meta.id;
+    const gUrl = '/api/groups/' + encodeURIComponent(gid);
+    const tid = c.data.state.tracks[0].id;
+    async function join(nick) {
+      const inv = await owner(gUrl + '/invites', 'POST', { trackId: tid, roles: ['worker'] });
+      const red = await call('/api/invites/redeem', { method: 'POST', body: { name: nick, code: inv.data.invite.code, clientType: 'codex' } });
+      return {
+        memberId: red.data.member.memberId,
+        token: red.data.sessionToken,
+        call: (suffix, method, body, turnId) => call(gUrl + suffix, {
+          method, body,
+          headers: { 'X-Session-Token': red.data.sessionToken, ...(turnId ? { 'X-Hub-Turn-Id': turnId } : {}) },
+        }),
+      };
+    }
+    return { gid, gUrl, tid, a: await join('A'), b: await join('B') };
+  }
+
+  // P2-1: Non-creator launch_failed refund drops total below budget -> resolves open progress_checkpoint & unlocks track
+  {
+    const { gUrl, tid, a, b } = await mkGroup('并发退轮解卡群', 3);
+    assert.equal((await b.call('/messages', 'POST', { content: '前置 1' })).status, 201);
+    const src = (await owner(gUrl + '/messages', 'POST', { type: 'command', trackId: tid, content: '@A @B 并发任务' })).data.message.id;
+    const ta = await a.call('/turns/claim', 'POST', { sourceMessageId: src });
+    const tb = await b.call('/turns/claim', 'POST', { sourceMessageId: src });
+    assert.ok(tb.data.autoCheckpointBlocker);
+    const refund = await a.call('/turns/finish', 'POST', { turnId: ta.data.turnId, outcome: 'launch_failed', errorCode: 'desktop_writer_lock' });
+    assert.equal(refund.data.roundRefunded, true);
+    await b.call('/turns/finish', 'POST', { turnId: tb.data.turnId, outcome: 'completed' });
+    const st = await a.call('/state', 'GET');
+    assert.equal(st.data.agentContext.track.currentTotalRound, 2);
+    assert.equal(st.data.agentContext.track.status, 'pending_clarify');
+    assert.equal(st.data.agentContext.openBlockers.length, 0);
+    assert.equal(st.data.agentContext.canStart, true);
+  }
+
+  // P2-2: Old-topic launch_failed MUST NOT decrement new topic's currentTopicRound
+  {
+    const { gUrl, tid, a, b } = await mkGroup('议题代次隔离群', 20);
+    const oldSrc = (await owner(gUrl + '/messages', 'POST', { type: 'command', trackId: tid, content: '@A 旧议题' })).data.message.id;
+    const ta = await a.call('/turns/claim', 'POST', { sourceMessageId: oldSrc });
+    const newSrc = (await owner(gUrl + '/messages', 'POST', { type: 'command', trackId: tid, content: '@B 新议题' })).data.message.id;
+    const tb = await b.call('/turns/claim', 'POST', { sourceMessageId: newSrc });
+    assert.equal(tb.data.agentContext.track.currentTopicRound, 1);
+    await a.call('/turns/finish', 'POST', { turnId: ta.data.turnId, outcome: 'launch_failed', errorCode: 'cli_launch_error' });
+    const st = await b.call('/state', 'GET');
+    assert.equal(st.data.agentContext.track.currentTopicRound, 1, 'Old topic failure must not decrement new topic round');
+    assert.equal(st.data.agentContext.track.currentTotalRound, 1);
+    await b.call('/turns/finish', 'POST', { turnId: tb.data.turnId, outcome: 'completed' });
+  }
+
+  // P2-3: Business writes via updateTrack or addAttachment prevent launch_failed refund
+  {
+    const { gUrl, tid, a, b } = await mkGroup('业务写入禁退轮群', 20);
+    const src1 = (await owner(gUrl + '/messages', 'POST', { type: 'command', trackId: tid, content: '@A 更新目标' })).data.message.id;
+    const ta = await a.call('/turns/claim', 'POST', { sourceMessageId: src1 });
+    assert.equal((await a.call(`/tracks/${tid}`, 'PATCH', { nextStep: '已更新下一步进度', status: 'in_progress' }, ta.data.turnId)).status, 200);
+    const finA = await a.call('/turns/finish', 'POST', { turnId: ta.data.turnId, outcome: 'launch_failed', errorCode: 'cli_launch_error' });
+    assert.equal(finA.data.roundRefunded, false, 'updateTrack write must count as business output');
+
+    const src2 = (await owner(gUrl + '/messages', 'POST', { type: 'command', trackId: tid, content: '@B 上传附件' })).data.message.id;
+    const tb = await b.call('/turns/claim', 'POST', { sourceMessageId: src2 });
+    assert.equal((await b.call('/attachments', 'POST', {
+      name: 'proof.txt', mimeType: 'text/plain', base64Data: Buffer.from('ok').toString('base64'),
+    }, tb.data.turnId)).status, 201);
+    const finB = await b.call('/turns/finish', 'POST', { turnId: tb.data.turnId, outcome: 'launch_failed', errorCode: 'cli_launch_error' });
+    assert.equal(finB.data.roundRefunded, false, 'addAttachment write must count as business output');
+  }
+
+  // P2-4 & P1-5: Self-redispatch rejected with 400; owner reassign @A -> B ONLY wakes B (A rejected with 403)
+  {
+    const { gUrl, tid, a, b } = await mkGroup('改派精准目标群', 20);
+    const orig = (await owner(gUrl + '/messages', 'POST', { type: 'command', trackId: tid, content: '@A 检查交付物' })).data.message.id;
+    const ta = await a.call('/turns/claim', 'POST', { sourceMessageId: orig });
+    await a.call('/turns/finish', 'POST', { turnId: ta.data.turnId, outcome: 'launch_failed', errorCode: 'desktop_writer_lock' });
+
+    // Non-manager self-redispatch (implicit or explicit) MUST fail with 400
+    assert.equal((await a.call(`/messages/${orig}/redispatch`, 'POST', {})).status, 400);
+    assert.equal((await a.call(`/messages/${orig}/redispatch`, 'POST', { targetMemberId: a.memberId })).status, 400);
+
+    // Owner reassigns @A -> B: mentionMemberIds contains ONLY B; A gets 403 ineligible_source, B claims cleanly!
+    const reassigned = await owner(gUrl + `/messages/${orig}/redispatch`, 'POST', { targetMemberId: b.memberId });
+    assert.equal(reassigned.status, 201);
+    assert.deepEqual(reassigned.data.message.mentionMemberIds, [b.memberId]);
+    assert.equal(reassigned.data.message.content.includes('@A'), false);
+    const claimByA = await a.call('/turns/claim', 'POST', { sourceMessageId: reassigned.data.message.id });
+    assert.equal(claimByA.status, 403);
+    assert.equal(claimByA.data.reason, 'ineligible_source');
+    const claimByB = await b.call('/turns/claim', 'POST', { sourceMessageId: reassigned.data.message.id });
+    assert.equal(claimByB.status, 200);
+    assert.equal(claimByB.data.replayed, false);
+    await b.call('/turns/finish', 'POST', { turnId: claimByB.data.turnId, outcome: 'completed' });
+  }
 });

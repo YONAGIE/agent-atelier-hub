@@ -111,6 +111,7 @@ export class GitHubSync {
   #origin;
   #fetch;
   #retryDelayMs;
+  #scopedExpectedHead = undefined;
 
   constructor(env = {}, options = {}) {
     this.repo = (env.GITHUB_SYNC_REPO ?? '').trim();
@@ -351,12 +352,27 @@ export class GitHubSync {
     });
   }
 
-  async pushFiles(files) {
+  async withExpectedHead(expectedHead, fn) {
+    const prev = this.#scopedExpectedHead;
+    this.#scopedExpectedHead = expectedHead;
+    try {
+      return await fn();
+    } finally {
+      this.#scopedExpectedHead = prev;
+    }
+  }
+
+  async pushFiles(files, options = {}) {
     if (!Array.isArray(files) || files.length > maxBatchFiles) {
       throw new Error(`单次 GitHub 同步最多可处理 ${maxBatchFiles} 个文件。`);
     }
     if (files.length === 0) return { changed: 0, uploaded: 0, deleted: 0 };
     await this.#verifyPrivateRepo();
+
+    const expectedHead = options && Object.prototype.hasOwnProperty.call(options, 'expectedHead')
+      ? options.expectedHead
+      : this.#scopedExpectedHead;
+    const hasExpectedHead = expectedHead !== undefined;
 
     const desired = new Map();
     let size = 0;
@@ -373,6 +389,12 @@ export class GitHubSync {
     let bootstrapped = 0;
     const uploadedBlobs = new Set();
     let snapshot = await this.#snapshot();
+    if (hasExpectedHead && (snapshot.head || null) !== (expectedHead || null)) {
+      throw Object.assign(
+        new GitHubError('校验远端提交版本', 409, '远端分支已出现新提交，请刷新冲突摘要后重新确认'),
+        { code: 'remote_head_changed', remoteHead: snapshot.head || null },
+      );
+    }
     if (snapshot.emptyRepo) {
       const firstUpload = [...desired.entries()].find(([, entry]) => entry.content !== null);
       if (!firstUpload) return { changed: 0, uploaded: 0, deleted: 0 };
@@ -462,6 +484,15 @@ export class GitHubSync {
         });
         return { changed: changes.length + bootstrapped, uploaded, deleted: deletedCount, head: nextHead };
       } catch (error) {
+        if (hasExpectedHead) {
+          if ([409, 422].includes(error.status)) {
+            throw Object.assign(
+              new GitHubError('保存同步提交', 409, '提交前远端分支已出现新提交，旧确认已失效'),
+              { code: 'remote_head_changed' },
+            );
+          }
+          throw error;
+        }
         if (attempt !== 0 || ![409, 422].includes(error.status)) throw error;
         await this.#verifyPrivateRepo();
         const latest = await this.#snapshot();

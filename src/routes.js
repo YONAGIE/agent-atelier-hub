@@ -564,6 +564,13 @@ async function handleRequest(request, env, service) {
   }
 
   if (method === 'GET' && pathname === '/api/health') {
+    const rawSync = await service.status();
+    const safeSync = {
+      enabled: Boolean(rawSync?.enabled),
+      mode: rawSync?.mode || (rawSync?.enabled ? 'github_backup' : 'local'),
+      ready: Boolean(rawSync?.ready),
+      hasConflict: Boolean(rawSync?.conflict || rawSync?.mode === 'conflict_paused'),
+    };
     return json(200, {
       ok: true,
       service: 'agent-atelier-hub',
@@ -574,7 +581,7 @@ async function handleRequest(request, env, service) {
       agentMemberAuth: true,
       inviteCodes: true,
       skillUrl: `${url.origin}/skill.md`,
-      sync: await service.status(),
+      sync: safeSync,
     });
   }
   if (method === 'POST' && pathname === '/api/auth/login') {
@@ -1035,6 +1042,10 @@ async function handleRequest(request, env, service) {
       sessionTokenHash,
     });
   }
+  if (method === 'GET' && pathname === '/api/sync/status') {
+    requireOwner(owner, '查看私库同步状态');
+    return json(200, { status: await service.status() });
+  }
   if (method === 'GET' && pathname === '/api/sync/conflict') {
     requireOwner(owner, '查看同步冲突摘要');
     if (typeof service.inspectSyncConflict === 'function') {
@@ -1490,6 +1501,8 @@ async function handleRequest(request, env, service) {
       }
       const { absolutePath, ...record } = hub.addAttachment(groupId, {
         ...body, uploadedBy: member.name,
+        memberId: currentManager ? null : memberId,
+        turnId: currentManager ? null : turnId,
         trackId: currentManager ? (body.trackId || member.trackId || null) : member.trackId,
       });
       return record;

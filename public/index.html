@@ -2244,13 +2244,14 @@ window.requestLogout = async () => {
 $('groupSearchInput').oninput = (e) => { state.groupQuery = e.target.value.trim().toLowerCase(); renderGroupList(); };
 
 async function loadGroups() {
-  const [data, health, remoteRes] = await Promise.all([
+  const [data, health, syncRes, remoteRes] = await Promise.all([
     api('/api/groups'),
     api('/api/health').catch(() => ({})),
+    state.localIsOwner ? api('/api/sync/status').catch(() => null) : Promise.resolve(null),
     state.localIsOwner ? api('/api/remotes').catch(() => ({ enabled: false, remotes: [] })) : Promise.resolve({ enabled: false, remotes: [] }),
   ]);
   state.runtime = health.runtime || state.runtime;
-  state.syncHealth = health.sync || state.syncHealth;
+  state.syncHealth = syncRes?.status || health.sync || state.syncHealth;
   state.remoteHubsEnabled = Boolean(remoteRes?.enabled);
   state.remoteHubs = remoteRes?.remotes || [];
 
@@ -2796,8 +2797,8 @@ $('appSettingsBtn').onclick = () => {
     </div>`);
   updateAppSyncStatus();
   if (state.localIsOwner) {
-    fetch('/api/health').then((r) => r.json()).then((h) => {
-      if (h?.sync) { state.syncHealth = h.sync; updateAppSyncStatus(); }
+    api('/api/sync/status').then((res) => {
+      if (res?.status) { state.syncHealth = res.status; updateAppSyncStatus(); }
     }).catch(() => {});
   }
 };
@@ -3946,16 +3947,18 @@ window.openRedispatchModal = (msgId) => {
   const gid = state.currentGroupId;
   const msg = g?.messages?.find((item) => item.id === Number(msgId));
   if (!g || !gid || !msg) return;
+  const isMgr = isGroupManager();
   const failedList = (msg.wakeReports || []).filter((r) => r && r.outcome && r.outcome !== 'completed');
-  const latestFailed = failedList.length ? failedList[failedList.length - 1] : null;
-  const defaultTargetId = latestFailed?.memberId
-    || (msg.mentionMemberIds || []).find((id) => id !== state.myMemberId && id !== 'owner')
-    || '';
+  const latestFailed = [...failedList].reverse().find((r) => isMgr || r.memberId !== state.myMemberId) || null;
   const candidates = (g.members || []).filter((m) => {
     if (m.memberId === 'system' || m.memberId === 'owner') return false;
+    if (!isMgr && m.memberId === state.myMemberId) return false;
     if (!m.isHuman && msg.trackId && m.trackId && m.trackId !== msg.trackId) return false;
     return true;
   });
+  const defaultTargetId = latestFailed?.memberId
+    || (msg.mentionMemberIds || []).find((id) => id !== state.myMemberId && id !== 'owner' && candidates.some((c) => c.memberId === id))
+    || (!isMgr ? (candidates[0]?.memberId || '') : '');
   const excerpt = String(msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   const failHtml = failedList.length
     ? `<div class="wake-failure-strip" style="margin-bottom:12px">${failedList.map((r) => `<div class="wake-failure-item"><strong>${esc(r.memberName || r.memberId)} 上次失败</strong>：${esc(r.errorDetail || r.errorCode || '')}</div>`).join('')}</div>`
@@ -3969,7 +3972,7 @@ window.openRedispatchModal = (msgId) => {
     <div class="field" style="margin-bottom:12px">
       <label for="redispatchTarget" style="display:block;font-size:12px;margin-bottom:6px;font-weight:600">派发给成员</label>
       <select id="redispatchTarget" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
-        <option value="">自动沿用原目标 / 仅主线派发</option>
+        ${isMgr ? '<option value="">自动沿用原目标 / 仅主线派发</option>' : (candidates.length === 0 ? '<option value="">暂无其他同主线成员，请群主或管理员重新派发</option>' : '')}
         ${candidates.map((m) => `<option value="${esc(m.memberId)}" ${m.memberId === defaultTargetId ? 'selected' : ''}>${esc(m.name)}${m.remark ? `（${esc(m.remark.slice(0, 24))}）` : ''}</option>`).join('')}
       </select>
     </div>
