@@ -1155,6 +1155,236 @@
   }
   .av-svg { width: 100%; height: 100%; display: block; border-radius: inherit; }
 
+  /* ===== Topbar Group Status Pill ===== */
+  .group-status-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .group-status-pill .gs-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    background: var(--emerald);
+  }
+  .group-status-pill .gs-dot.working { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .group-status-pill .gs-dot.blocked { background: var(--rose); }
+  .group-status-pill .gs-dot.paused { background: var(--amber); }
+  .group-status-pill .gs-badge {
+    font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  @media (max-width: 480px) {
+    .group-status-pill { padding: 4px 8px; font-size: 11.5px; gap: 5px; }
+    .group-status-pill .gs-badge { display: none; }
+  }
+
+  /* ===== Pure Read-Only Member Status Card ===== */
+  .member-status-backdrop {
+    position: fixed; inset: 0; z-index: 94; background: rgba(15, 23, 42, 0.16);
+  }
+  .member-status-popover {
+    position: fixed; z-index: 95; width: 300px; max-width: calc(100vw - 24px);
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px;
+    box-shadow: var(--shadow-lg, 0 18px 42px rgba(15, 23, 42, 0.18));
+    padding: 14px 15px; color: var(--text);
+  }
+  .msc-head { display: flex; align-items: flex-start; gap: 11px; }
+  .msc-info { flex: 1; min-width: 0; }
+  .msc-name-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .msc-name { font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+  .msc-close { width: 26px; height: 26px; flex-shrink: 0; }
+  .msc-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+  .msc-status-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 12px; padding: 8px 10px; border-radius: 10px;
+    background: var(--bg-subtle); font-size: 12.5px; font-weight: 600;
+  }
+  .msc-status-bar[data-status="working"] {
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border);
+  }
+  .msc-status-bar[data-status="online"] {
+    background: rgba(16, 185, 129, 0.1); color: var(--emerald);
+  }
+  .msc-status-left { display: inline-flex; align-items: center; gap: 7px; }
+  .msc-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+  .msc-status-bar[data-status="working"] .msc-dot { animation: mscPulse 1.8s ease-in-out infinite; }
+  @keyframes mscPulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.82); } }
+  .msc-time { font-size: 11px; font-weight: 500; color: var(--muted); }
+  .msc-task-box {
+    margin-top: 10px; padding: 9px 11px; border-radius: 10px;
+    background: var(--bg-subtle); border: 1px solid var(--border);
+  }
+  .msc-task-label { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+  .msc-task-val { font-size: 13px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
+  .msc-task-val.empty { color: var(--muted); font-style: italic; }
+  .msc-remark {
+    margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border);
+    font-size: 12px; line-height: 1.55; color: var(--text-2); overflow-wrap: anywhere;
+  }
+  @media (max-width: 1023px) {
+    .member-status-backdrop { background: rgba(15, 23, 42, 0.36); }
+    .member-status-popover {
+      left: 12px !important; right: 12px !important; top: auto !important; bottom: 16px !important;
+      width: auto; max-width: none; border-radius: 18px; padding: 16px;
+    }
+  }
+
+  /* ===== Human-Readable Group Overview ===== */
+  .overview-top-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .overview-goal-text {
+    font-size: 13px; line-height: 1.6; color: var(--text-2); margin-bottom: 8px; overflow-wrap: anywhere;
+  }
+  .overview-goal-toggle {
+    background: none; border: 0; padding: 0; color: var(--accent); font-size: 12px; font-weight: 600;
+    cursor: pointer; margin-bottom: 10px;
+  }
+  .overview-div-group { margin-top: 8px; }
+  .overview-div-group:first-of-type { margin-top: 0; }
+  .overview-div-head {
+    font-size: 11.5px; font-weight: 700; color: var(--muted); margin-bottom: 6px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .overview-div-row {
+    display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px;
+    border-radius: 10px; background: var(--bg-subtle); margin-bottom: 6px;
+  }
+  .overview-div-row:last-child { margin-bottom: 0; }
+  .overview-div-main { flex: 1; min-width: 0; }
+  .overview-div-name {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 12.5px; font-weight: 600;
+  }
+  .overview-div-desc {
+    font-size: 12px; color: var(--text-2); margin-top: 2px; line-height: 1.45; overflow-wrap: anywhere;
+  }
+  .overview-div-task {
+    font-size: 12px; color: var(--accent); font-weight: 500; margin-top: 3px; line-height: 1.45; overflow-wrap: anywhere;
+  }
+  .team-member-task {
+    font-size: 12px; color: var(--accent); background: var(--accent-soft);
+    border: 1px solid var(--accent-border); border-radius: 8px;
+    padding: 4px 8px; margin-top: 5px; line-height: 1.45; overflow-wrap: anywhere;
+  }
+
+  /* ===== Deliverable Bubble Metadata Strip ===== */
+  .deliverable-meta-strip {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+    margin-bottom: 7px; padding-bottom: 6px; border-bottom: 1px dashed var(--border);
+    font-size: 11.5px; color: var(--text-2);
+  }
+  .dk-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+    border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap;
+  }
+  .dk-badge.final { background: rgba(16, 185, 129, 0.14); color: var(--emerald); }
+  .dk-badge.process { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+  .dk-badge.unset { background: var(--bg-subtle); color: var(--muted); }
+  .rv-badge {
+    display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .rv-badge.passed { background: rgba(16, 185, 129, 0.12); color: var(--emerald); }
+  .rv-badge.rejected { background: rgba(244, 63, 94, 0.12); color: var(--rose); }
+  .rv-badge.pending { background: rgba(245, 158, 11, 0.14); color: var(--amber); }
+
+  /* ===== Expandable Full-Stage Timeline Visual Overlay ===== */
+  .timeline-overlay {
+    position: absolute; inset: 0; z-index: 45;
+    background: var(--bg-canvas); display: flex; flex-direction: column; overflow: hidden;
+  }
+  .tl-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    background: var(--bg-card); flex-shrink: 0; flex-wrap: wrap;
+  }
+  .tl-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .tl-head-title { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tl-head-sub { font-size: 12px; color: var(--muted); }
+  .tl-filters {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 10px 16px; border-bottom: 1px solid var(--border);
+    background: var(--bg-card); flex-shrink: 0;
+  }
+  .tl-filter-sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
+  .tl-chip-btn {
+    border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text-2);
+    border-radius: 999px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all 0.14s ease; white-space: nowrap;
+  }
+  .tl-chip-btn.active {
+    background: var(--accent); color: #fff; border-color: var(--accent);
+  }
+  .tl-body {
+    flex: 1; overflow-y: auto; padding: 16px 20px 32px;
+  }
+  .tl-inner { max-width: 780px; margin: 0 auto; }
+  .tl-date-group { margin-bottom: 20px; }
+  .tl-date-label {
+    position: sticky; top: 0; z-index: 2; display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; margin-bottom: 10px; border-radius: 999px;
+    background: var(--bg-card); border: 1px solid var(--border);
+    font-size: 11.5px; font-weight: 700; color: var(--muted);
+  }
+  .tl-rail { position: relative; padding-left: 22px; }
+  .tl-rail::before {
+    content: ""; position: absolute; left: 7px; top: 6px; bottom: 6px; width: 2px;
+    background: var(--border); border-radius: 2px;
+  }
+  .tl-item { position: relative; margin-bottom: 12px; }
+  .tl-item:last-child { margin-bottom: 0; }
+  .tl-node {
+    position: absolute; left: -21px; top: 14px; width: 14px; height: 14px; border-radius: 50%;
+    background: var(--bg-card); border: 3px solid var(--muted); box-sizing: border-box;
+  }
+  .tl-node.final { background: var(--emerald); border-color: var(--emerald); }
+  .tl-node.process { background: var(--bg-card); border-color: var(--accent); }
+  .tl-node.review_pass { background: var(--emerald); border-color: var(--emerald); }
+  .tl-node.review_reject, .tl-node.blocker { background: var(--rose); border-color: var(--rose); }
+  .tl-node.decision { background: var(--amber); border-color: var(--amber); }
+  .tl-card {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 12px 14px; box-shadow: var(--shadow-xs, 0 1px 2px rgba(15, 23, 42, 0.04));
+  }
+  .tl-card-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 7px;
+  }
+  .tl-card-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .tl-card-meta {
+    display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted);
+    margin-bottom: 7px; flex-wrap: wrap;
+  }
+  .tl-card-meta b { color: var(--text); font-weight: 600; }
+  .tl-purpose {
+    font-size: 13px; color: var(--text); font-weight: 600; line-height: 1.5;
+    margin-bottom: 6px; overflow-wrap: anywhere;
+  }
+  .tl-purpose .tl-unset { color: var(--muted); font-weight: 500; }
+  .tl-summary {
+    font-size: 12.5px; color: var(--text-2); line-height: 1.55; overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+  .tl-atts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .tl-att-link {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 8px;
+    background: var(--bg-subtle); border: 1px solid var(--border);
+    color: var(--accent); text-decoration: none; font-size: 11.5px; font-weight: 500;
+  }
+  .tl-card-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border);
+  }
+  .tl-empty {
+    text-align: center; padding: 48px 18px; color: var(--muted); font-size: 13px;
+  }
+  @media (max-width: 640px) {
+    .tl-head { padding: 10px 12px; }
+    .tl-filters { padding: 8px 12px; }
+    .tl-body { padding: 12px 12px 24px; }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
@@ -1240,6 +1470,7 @@
           <div class="sh-title" id="chatTitle">选择一个群组</div>
           <div class="sh-sub" id="chatSub"></div>
         </div>
+        <button type="button" class="btn sm secondary group-status-pill hidden" id="groupStatusBtn" aria-label="查看群状态总览"></button>
         <button type="button" class="btn sm secondary team-mobile-entry" id="teamMobileBtn">团队</button>
         <button type="button" class="icon-btn" id="groupMoreBtn" title="更多群操作" aria-label="更多群操作"></button>
         <button class="icon-btn desktop-only active" id="toggleInspectorBtn" aria-controls="groupInspector" aria-expanded="true" aria-label="右侧面板" title="展开/收起右侧面板"></button>
@@ -1273,14 +1504,16 @@
         </div>
       </div>
     </div>
+
+    <!-- Expandable Full-Stage Visual Timeline Overlay (preserves chat scroll & draft) -->
+    <section id="timelineOverlay" class="timeline-overlay hidden" role="region" aria-label="群时间线视图"></section>
   </main>
 
   <!-- Right Inspector Panel (Desktop) -->
   <aside class="inspector" id="groupInspector">
-    <div class="insp-head">
+    <div class="insp-head" id="inspectorHead">
       <div class="insp-tabs">
         <button class="insp-tab active" data-tab="team" onclick="switchInspectorTab('team')">团队</button>
-        <button class="insp-tab" data-tab="state" onclick="switchInspectorTab('state')">状态与规则</button>
       </div>
     </div>
     <div class="insp-body scroll" id="inspectorBody"></div>
@@ -1305,6 +1538,10 @@
   <button id="copyHandoffAction" type="button" role="menuitem">复制接手口令</button>
   <button id="redispatchMessageAction" type="button" role="menuitem">重新派发 / 改派</button>
 </div>
+
+<!-- Pure Read-Only Member Status Card -->
+<div id="memberStatusBackdrop" class="member-status-backdrop hidden"></div>
+<div id="memberStatusCard" class="member-status-popover hidden" role="dialog" aria-modal="false" aria-label="成员状态卡"></div>
 
 <!-- Image Lightbox -->
 <div id="lightbox" class="lightbox hidden" onclick="this.classList.add('hidden')">
@@ -1338,6 +1575,7 @@ const ICONS = {
   key: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.5" cy="15.5" r="4.5"/><path d="M11.8 12.2L20 4"/><path d="M17 7l2.5 2.5"/><path d="M14.5 9.5L17 12"/></svg>`,
   more: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg>`,
   pause: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/></svg>`,
+  timeline: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="12" r="2.2"/><circle cx="6" cy="18" r="2.2"/><path d="M11 6h9M11 12h9M11 18h6"/></svg>`,
   play: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="7 5 19 12 7 19 7 5"/></svg>`,
 };
 
@@ -1387,8 +1625,17 @@ const state = {
   invites: [],
   humanInviteCards: [],
   teamInvitesExpanded: false,
+  stateGoalExpanded: false,
+  stateRoundsExpanded: false,
+  stateRulesExpanded: false,
   stateAttachmentsExpanded: false,
-  stateTimelineExpanded: true,
+  stateTimelineExpanded: false,
+  timelineOpen: false,
+  timelineTrackFilter: 'ALL',
+  timelineKindFilter: 'all',
+  timelineOrder: 'desc',
+  timelineExpandedIds: new Set(),
+  memberStatusCardId: null,
   syncHealth: null,
   pendingAtts: [],
   sse: null,
@@ -1592,17 +1839,121 @@ function renderAvatar(avatar, groupId, cls = '') {
   return `<span class="av ${cls}">${renderPresetPortrait(presetId)}</span>`;
 }
 
+function formatRelativeMoment(iso) {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return String(iso).slice(5, 16).replace('T', ' ');
+}
+
 function renderMemberAvatar(avatar, groupId, member, status) {
-  const statusLabel = status ? (status === 'working' ? '干活中' : status === 'online' ? '在线' : '离线') : '';
+  const effectiveStatus = status || member?.status || '';
+  const statusLabel = effectiveStatus
+    ? (effectiveStatus === 'working' ? '干活中' : effectiveStatus === 'online' ? '在线待命' : '离线')
+    : '';
   const contents = renderAvatar(avatar, groupId) + (status ? `<span class="status-dot ${esc(status)}"></span>` : '');
-  if (!canEditMember(member)) {
+  if (!member || !member.memberId || member.memberId === 'system') {
     return `<div class="av-wrap"${statusLabel ? ` title="${statusLabel}"` : ''}>${contents}</div>`;
   }
-  const actionLabel = `${member.memberId === state.myMemberId ? '我的资料' : '成员设置'} · ${member.name}`;
-  const tooltip = statusLabel ? `${actionLabel} · ${statusLabel}` : actionLabel;
-  return `<button type="button" class="av-wrap member-avatar-action" data-edit-member="${esc(member.memberId)}"
-    aria-label="${esc(actionLabel)}" title="${esc(tooltip)}" onclick="openEditMemberModal(this.dataset.editMember)">${contents}</button>`;
+  const actionLabel = `查看成员状态 · ${member.name}`;
+  const tooltip = statusLabel ? `${member.name} · ${statusLabel}` : member.name;
+  return `<button type="button" class="av-wrap member-avatar-action" data-status-member="${esc(member.memberId)}"
+    aria-label="${esc(actionLabel)}" title="${esc(tooltip)}" onclick="event.stopPropagation();openMemberStatusCard(this.dataset.statusMember, this)">${contents}</button>`;
 }
+
+function renderMemberStatusCardHtml(m) {
+  const g = state.currentGroup;
+  const tracks = g?.state?.tracks || [];
+  const trk = m.trackId ? tracks.find((t) => t.id === m.trackId) : null;
+  const isHumanMem = m.memberId !== 'owner' && (m.isHuman || m.clientType === 'human');
+  const st = m.status === 'working' || m.status === 'offline' ? m.status : 'online';
+  const statusText = { working: '干活中', online: '在线待命', offline: '离线' }[st];
+  const taskText = String(m.currentTask || '').trim();
+  const timeText = st === 'working' && m.currentTaskUpdatedAt
+    ? `${formatRelativeMoment(m.currentTaskUpdatedAt)}更新`
+    : (m.lastSeenAt ? `${formatRelativeMoment(m.lastSeenAt)}活跃` : '');
+  const roleBadges = m.memberId === 'owner'
+    ? '<span class="chip accent" style="padding:1px 6px;font-size:10px">超级管理员</span>'
+    : isHumanMem
+      ? `<span class="chip ${m.isGroupAdmin ? 'amber' : 'emerald'}" style="padding:1px 6px;font-size:10px">${m.isGroupAdmin ? '群管理员' : '真人'}</span>`
+      : (m.roles || []).map((r) => `<span class="chip ${r === 'reviewer' ? 'amber' : r === 'worker' ? 'accent' : ''}" style="padding:1px 6px;font-size:10px">${esc(state.roles[r]?.label || r)}</span>`).join('');
+  return `
+    <div class="msc-head">
+      ${renderAvatar(m.avatar, state.currentGroupId, 'lg')}
+      <div class="msc-info">
+        <div class="msc-name-row">
+          <div class="msc-name">${esc(m.name)}</div>
+          <button type="button" class="icon-btn msc-close" aria-label="关闭成员状态卡" onclick="closeMemberStatusCard()">${ICONS.close}</button>
+        </div>
+        <div class="msc-tags">
+          ${roleBadges}
+          ${trk ? `<span class="chip" style="padding:1px 6px;font-size:10px">${esc(trk.title)}</span>` : ''}
+        </div>
+      </div>
+    </div>
+    <div class="msc-status-bar" data-status="${st}">
+      <span class="msc-status-left"><span class="msc-dot" aria-hidden="true"></span><span>${statusText}</span></span>
+      ${timeText ? `<span class="msc-time">${esc(timeText)}</span>` : ''}
+    </div>
+    ${st === 'working' ? `
+      <div class="msc-task-box">
+        <div class="msc-task-label">当前工作任务</div>
+        <div class="msc-task-val${taskText ? '' : ' empty'}">${esc(taskText || '未填写当前任务')}</div>
+      </div>` : ''}
+    <div class="msc-remark"><b>职责分工：</b>${esc(m.remark || '未填写')}</div>`;
+}
+
+let lastStatusCardTrigger = null;
+window.openMemberStatusCard = (memberId, triggerEl = null) => {
+  const g = state.currentGroup;
+  if (!g || !memberId) return;
+  const member = (g.members || []).find((m) => m.memberId === memberId);
+  if (!member) return;
+  state.memberStatusCardId = memberId;
+  lastStatusCardTrigger = triggerEl instanceof HTMLElement ? triggerEl : null;
+  const card = $('memberStatusCard');
+  const backdrop = $('memberStatusBackdrop');
+  card.innerHTML = renderMemberStatusCardHtml(member);
+  backdrop.classList.remove('hidden');
+  card.classList.remove('hidden');
+  if (!isMobile() && triggerEl instanceof HTMLElement) {
+    const rect = triggerEl.getBoundingClientRect();
+    const cardW = 300;
+    const cardH = Math.max(180, card.offsetHeight || 220);
+    let left = rect.right + 10;
+    if (left + cardW > window.innerWidth - 12) left = Math.max(12, rect.left - cardW - 10);
+    let top = rect.top - 6;
+    if (top + cardH > window.innerHeight - 12) top = Math.max(12, window.innerHeight - cardH - 12);
+    card.style.left = `${Math.round(left)}px`;
+    card.style.top = `${Math.round(top)}px`;
+  } else {
+    card.style.left = '';
+    card.style.top = '';
+  }
+};
+
+window.closeMemberStatusCard = () => {
+  const wasOpen = Boolean(state.memberStatusCardId);
+  state.memberStatusCardId = null;
+  $('memberStatusCard').classList.add('hidden');
+  $('memberStatusBackdrop').classList.add('hidden');
+  if (wasOpen && lastStatusCardTrigger && lastStatusCardTrigger.isConnected && typeof lastStatusCardTrigger.focus === 'function') {
+    lastStatusCardTrigger.focus();
+  }
+  lastStatusCardTrigger = null;
+};
+
+function refreshMemberStatusCardIfOpen() {
+  if (!state.memberStatusCardId || !state.currentGroup) return;
+  const member = (state.currentGroup.members || []).find((m) => m.memberId === state.memberStatusCardId);
+  if (!member) { closeMemberStatusCard(); return; }
+  $('memberStatusCard').innerHTML = renderMemberStatusCardHtml(member);
+}
+$('memberStatusBackdrop').onclick = closeMemberStatusCard;
 
 async function api(path, opts = {}) {
   const rawMethod = String(opts.method || 'GET').toUpperCase();
@@ -1653,7 +2004,12 @@ function closeModal() {
 }
 $('closeModalBtn').onclick = closeModal;
 $('modalOverlay').onclick = (e) => { if (e.target === $('modalOverlay')) closeModal(); };
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (state.memberStatusCardId) { closeMemberStatusCard(); return; }
+  if (state.timelineOpen) { closeTimelineOverlay(); return; }
+  closeModal();
+});
 
 $('themeToggleBtn').onclick = () => applyTheme(state.theme === 'dark' ? 'light' : 'dark');
 $('toggleSidebarBtn').onclick = () => {
@@ -1671,6 +2027,7 @@ $('toggleInspectorBtn').onclick = () => {
   $('studioShell').classList.toggle('inspector-closed', !state.inspectorOpen);
   $('toggleInspectorBtn').classList.toggle('active', state.inspectorOpen);
   $('toggleInspectorBtn').setAttribute('aria-expanded', String(state.inspectorOpen));
+  syncInspectorHeaderAndStatusBtn();
 };
 
 const REALTIME_POLL_MS = 3500;
@@ -2383,6 +2740,9 @@ window.selectGroup = async (groupId, openMobileChat = true) => {
   state.selectedTrackId = 'ALL';
   state.inspectedMemberId = null;
   state.inspectedSession = null;
+  closeMemberStatusCard();
+  closeTimelineOverlay();
+  $('groupStatusBtn')?.classList.add('hidden');
   state.pendingAtts = [];
   state.replyToMsg = null;
   renderReplyBar();
@@ -3077,7 +3437,7 @@ function renderStage() {
   // Header + Track Strip (only re-render when header/track data changed!)
   const headerSig = JSON.stringify([
     gid, state.isOwner, isGroupManager(), state.myMemberId, meta.name, meta.groupMode || 'open', Boolean(meta.paused), state.selectedTrackId,
-    members.map((m) => [m.memberId, m.name, m.status, m.avatar?.value]),
+    members.map((m) => [m.memberId, m.name, m.status, m.currentTask || '', m.avatar?.value]),
     tracks.map((t) => [t.id, t.title, t.status, (t.rules || []).length, t.currentTopicRound, t.maxTopicRounds, t.currentTotalRound, t.totalRoundBudget]),
     (openBlockers || []).map((b) => [b.id, b.trackId || null]),
   ]);
@@ -3091,6 +3451,14 @@ function renderStage() {
     $('chatSub').textContent = meta.paused
       ? `${modeLabel} · 已暂停全群工作 · ${onlineCnt}/${members.length} 在线`
       : `${modeLabel} · ${onlineCnt}/${members.length} 在线${workingCnt > 0 ? ` · ${workingCnt} 人干活中` : ''}`;
+
+    const gsBtn = $('groupStatusBtn');
+    if (gsBtn) {
+      const hasOpenBlocker = (openBlockers || []).length > 0;
+      const dotCls = meta.paused ? 'paused' : hasOpenBlocker ? 'blocked' : workingCnt > 0 ? 'working' : 'online';
+      gsBtn.classList.remove('hidden');
+      gsBtn.innerHTML = `<span class="gs-dot ${dotCls}" aria-hidden="true"></span><span>群状态</span>${workingCnt > 0 ? `<span class="gs-badge">${workingCnt} 干活中</span>` : ''}`;
+    }
 
     const pb = $('pauseBanner');
     if (meta.paused) {
@@ -3130,6 +3498,9 @@ function renderStage() {
 
     $('msgInput').placeholder = activeTrk ? `发消息到「${activeTrk.title}」...` : '发消息，直接说或 @成员...';
   }
+
+  refreshMemberStatusCardIfOpen();
+  if (state.timelineOpen) renderTimelineOverlay();
 
   // Pinned Blocker Dock (independent signature so status/round polls never wipe user's typed decision!)
   const canResolveBlockers = isGroupManager();
@@ -3337,7 +3708,7 @@ function renderStage() {
             ${tracks.length > 1 && state.selectedTrackId === 'ALL' && trkTitle ? `<span class="chip" style="padding:0px 6px;font-size:10px">${esc(trkTitle)}</span>` : ''}
             ${m.crossTrack ? `<span class="chip emerald" style="padding:0px 6px;font-size:10px">跨线</span>` : ''}
           </div>
-          ${showTextBubble ? `<div class="bubble ${esc(m.type)}" data-msg-id="${m.id}" tabindex="0" aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu">${typeLabels[m.type] ? `<div class="b-label">${typeLabels[m.type]}</div>` : ''}${quoteHtml}${!isPlaceholderAttText ? renderBubbleText(m, liveMem) : ''}</div>` : ''}
+          ${showTextBubble ? `<div class="bubble ${esc(m.type)}" data-msg-id="${m.id}" tabindex="0" aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu">${typeLabels[m.type] ? `<div class="b-label">${typeLabels[m.type]}</div>` : ''}${m.type === 'deliverable' && (m.deliverableKind || m.purpose) ? `<div class="deliverable-meta-strip"><span class="dk-badge ${m.deliverableKind === 'final' ? 'final' : m.deliverableKind === 'process' ? 'process' : 'unset'}">${m.deliverableKind === 'final' ? '结果交付件' : m.deliverableKind === 'process' ? '过程交付件' : '类型：未填写'}</span>${m.purpose ? `<span>目的：${esc(m.purpose)}</span>` : ''}</div>` : ''}${quoteHtml}${!isPlaceholderAttText ? renderBubbleText(m, liveMem) : ''}</div>` : ''}
           ${attsHtml}
           ${wakeFailureHtml}
           <div class="read-row">
@@ -3395,26 +3766,157 @@ chatScroller.addEventListener('scroll', () => {
 }, { passive: true });
 
 // ===== RIGHT INSPECTOR (Desktop) & MOBILE SHEETS =====
+function syncInspectorHeaderAndStatusBtn() {
+  const head = $('inspectorHead');
+  const isState = state.inspectorTab === 'state';
+  if (head) {
+    head.innerHTML = isState
+      ? `<div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px"><span style="font-size:13.5px;font-weight:700">群状态总览</span><button type="button" class="btn sm secondary" onclick="switchInspectorTab('team')">返回团队</button></div>`
+      : `<div class="insp-tabs"><button class="insp-tab active" data-tab="team" onclick="switchInspectorTab('team')">团队</button></div>`;
+  }
+  const gsBtn = $('groupStatusBtn');
+  if (gsBtn) {
+    const activeDesktopState = !isMobile() && state.inspectorOpen && isState;
+    gsBtn.classList.toggle('active', activeDesktopState);
+    gsBtn.setAttribute('aria-pressed', String(activeDesktopState));
+  }
+}
+
 window.switchInspectorTab = (tab) => {
   state.inspectorTab = tab;
-  document.querySelectorAll('.insp-tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === tab || (tab === 'history' && el.dataset.tab === 'team')));
+  syncInspectorHeaderAndStatusBtn();
   renderInspector();
+};
+
+function summarizeBriefForUi(raw, maxLen = 88) {
+  const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  const brk = clean.search(/[。！？\n]/);
+  if (brk > 12 && brk <= maxLen) return clean.slice(0, brk + 1);
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+function getTimelineItemsFromGroup(g) {
+  if (Array.isArray(g?.overview?.timeline)) return g.overview.timeline;
+  const members = g?.members || [];
+  const tracks = g?.state?.tracks || [];
+  const memberById = new Map(members.map((m) => [m.memberId, m]));
+  const trackById = new Map(tracks.map((t) => [t.id, t]));
+  const relevant = (g?.messages || []).filter((m) => ['deliverable', 'review_pass', 'review_reject', 'blocker', 'decision'].includes(m.type));
+  return relevant.map((m, idx) => {
+    const liveMem = memberById.get(m.memberId);
+    let reviewStatus = null;
+    if (m.type === 'deliverable') {
+      reviewStatus = 'pending';
+      for (let j = idx + 1; j < relevant.length; j++) {
+        const next = relevant[j];
+        if (next.trackId && m.trackId && next.trackId !== m.trackId) continue;
+        if (next.type === 'deliverable' && (!next.replyTo || next.replyTo.id !== m.id)) break;
+        if (next.type === 'review_pass' || next.type === 'review_reject') {
+          if (!next.replyTo || next.replyTo.id === m.id || reviewStatus === 'pending') {
+            reviewStatus = next.type === 'review_pass' ? 'passed' : 'rejected';
+            if (next.replyTo?.id === m.id) break;
+          }
+        }
+      }
+    }
+    const rawTs = String(m.createdAt || '');
+    return {
+      id: `msg_${m.id}`,
+      messageId: m.id,
+      ts: rawTs,
+      dateKey: /^\d{4}-\d{2}-\d{2}/.test(rawTs) ? rawTs.slice(0, 10) : '未知日期',
+      trackId: m.trackId || null,
+      trackTitle: m.trackTitle || (m.trackId ? (trackById.get(m.trackId)?.title || '') : ''),
+      kind: m.type,
+      actorName: liveMem?.name || m.senderName || m.memberId,
+      actorMemberId: m.memberId,
+      actorAvatar: liveMem?.avatar || m.senderAvatar || null,
+      deliverableKind: m.type === 'deliverable' ? (m.deliverableKind || null) : null,
+      purpose: m.type === 'deliverable' ? String(m.purpose || '').trim() : '',
+      reviewStatus,
+      blockerStatus: m.type === 'blocker' ? (m.blockerStatus || 'open') : null,
+      resolutionNote: m.type === 'blocker' ? (m.resolutionNote || '') : '',
+      summary: summarizeBriefForUi(m.content || '', 140),
+      content: String(m.content || ''),
+      attachments: Array.isArray(m.attachments) ? m.attachments : [],
+      files: [],
+    };
+  });
+}
+
+window.toggleStateGoalExpanded = () => {
+  state.stateGoalExpanded = !state.stateGoalExpanded;
+  state.lastInspectorSig = '';
+  renderInspector();
+  if (isMobile() && $('modalOverlay').classList.contains('open')) {
+    $('modalBody').innerHTML = renderStateInspectorHtml();
+  }
 };
 
 function renderStateInspectorHtml() {
   const g = state.currentGroup;
   if (!g) return '';
-  const trk = getActiveTrack() || g.state.tracks[0];
+  const tracks = g.state.tracks || [];
+  const trk = getActiveTrack() || tracks[0];
   if (!trk) return '';
+  const members = g.members || [];
   const topicPct = Math.min(100, Math.round((trk.currentTopicRound / Math.max(1, trk.maxTopicRounds)) * 100));
   const totalPct = Math.min(100, Math.round((trk.currentTotalRound / Math.max(1, trk.totalRoundBudget)) * 100));
   const visAtts = (g.state.attachments || []).filter((a) => !a.isAvatar && (!a.trackId || a.trackId === trk.id));
-
-  const trackOptions = [{ id: 'ALL', title: '全部' }, ...g.state.tracks];
+  const timelineItems = getTimelineItemsFromGroup(g);
+  const trackOptions = [{ id: 'ALL', title: '全部' }, ...tracks];
   const trackStatus = state.taskStates[trk.status]?.label || trk.status;
+
+  const fullGoal = String(trk.goal || g.meta?.description || '').trim() || '暂未填写目标';
+  const briefGoal = summarizeBriefForUi(fullGoal, 56);
+  const goalNeedsToggle = fullGoal.length > briefGoal.length;
+
+  const renderDivisionMemberRow = (m) => {
+    const st = m.status === 'working' || m.status === 'offline' ? m.status : 'online';
+    const stText = { working: '干活中', online: '在线待命', offline: '离线' }[st];
+    const task = st === 'working' ? String(m.currentTask || '').trim() : '';
+    return `
+      <div class="overview-div-row">
+        ${renderMemberAvatar(m.avatar, state.currentGroupId, m, st)}
+        <div class="overview-div-main">
+          <div class="overview-div-name">
+            <span>${esc(m.name)}</span>
+            <span class="team-member-status" data-status="${st}">${stText}</span>
+          </div>
+          ${task ? `<div class="overview-div-task">当前：${esc(task)}</div>` : ''}
+          <div class="overview-div-desc">${esc(m.remark || '未填写分工')}</div>
+        </div>
+      </div>`;
+  };
+
+  const trackDivisionsHtml = tracks.map((t) => {
+    const tMembers = members.filter((m) => m.trackId === t.id);
+    if (!tMembers.length) return '';
+    return `
+      <div class="overview-div-group">
+        <div class="overview-div-head">
+          <span>${esc(t.title)}</span>
+          <span class="chip" style="padding:1px 6px;font-size:10px">${esc(state.taskStates[t.status]?.label || t.status)}</span>
+        </div>
+        ${tMembers.map(renderDivisionMemberRow).join('')}
+      </div>`;
+  }).join('');
+  const unassignedMembers = members.filter((m) => !m.trackId);
+  const unassignedHtml = unassignedMembers.length ? `
+    <div class="overview-div-group">
+      <div class="overview-div-head"><span>群主 / 统筹与待分配</span></div>
+      ${unassignedMembers.map(renderDivisionMemberRow).join('')}
+    </div>` : '';
 
   return `
     <div class="card">
+      <div class="overview-top-bar">
+        <span style="font-size:13px;font-weight:700">群状态总览</span>
+        <button type="button" class="btn sm" id="openTimelineBtn" onclick="openTimelineOverlay()">${ICONS.timeline} 展开时间线（${timelineItems.length}）</button>
+      </div>
+      ${tracks.length > 1 ? `
       <div class="seg-control state-track-picker" role="group" aria-label="切换主线">
         ${trackOptions.map((option) => {
           const selected = state.selectedTrackId === option.id;
@@ -3423,49 +3925,233 @@ function renderStateInspectorHtml() {
             <span>${esc(option.title)}</span>
           </button>`;
         }).join('')}
-      </div>
+      </div>` : ''}
       <div class="card-title">
         <span class="state-track-heading">${esc(trk.title)} <span class="chip">${esc(trackStatus)}</span></span>
         ${isGroupManager() ? `<button class="btn sm secondary" onclick="openTrackEditModal('${esc(trk.id)}')">${ICONS.edit}编辑主线</button>` : ''}
       </div>
-      <div style="font-size:13px;color:var(--text-2);margin-bottom:12px">${esc(trk.goal)}</div>
-      <div class="meter-row">
-        <div class="meter-head"><span>单议题上限</span><b>${trk.currentTopicRound} / ${trk.maxTopicRounds} 轮</b></div>
-        <div class="meter-track"><div class="meter-fill ${topicPct >= 100 ? 'danger' : topicPct >= 66 ? 'warn' : ''}" style="width:${topicPct}%"></div></div>
-      </div>
-      <div class="meter-row">
-        <div class="meter-head"><span>主线总配额</span><b>${trk.currentTotalRound} / ${trk.totalRoundBudget} 轮</b></div>
-        <div class="meter-track"><div class="meter-fill ${totalPct >= 100 ? 'danger' : totalPct >= 80 ? 'warn' : ''}" style="width:${totalPct}%"></div></div>
-      </div>
-      <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:12.5px;color:var(--muted)">
+      <div class="overview-goal-text">${esc(state.stateGoalExpanded ? fullGoal : briefGoal)}</div>
+      ${goalNeedsToggle ? `<button type="button" class="overview-goal-toggle" onclick="toggleStateGoalExpanded()">${state.stateGoalExpanded ? '收起完整目标' : '展开完整目标'}</button>` : ''}
+      <div style="padding-top:9px;border-top:1px solid var(--border);font-size:12.5px;color:var(--muted)">
         <b style="color:var(--text)">下一步：</b>${esc(trk.nextStep || '待定')}
       </div>
     </div>
 
     <div class="card">
-      <div class="card-title">
-        <span>必守固定规则（${(trk.rules || []).length}）</span>
-      </div>
-      ${(trk.rules || []).length ? trk.rules.map((r, i) => `<div class="rule-item"><span class="rule-idx">${i + 1}</span><span>${esc(r)}</span></div>`).join('') : '<div style="font-size:12.5px;color:var(--muted)">暂未设定主线规则</div>'}
-      ${(trk.nonScope || []).length ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--rose)"><b>明确不做：</b>${esc(trk.nonScope.join('；'))}</div>` : ''}
+      <div class="card-title"><span>简明分工（${members.length} 人）</span></div>
+      ${trackDivisionsHtml}${unassignedHtml}
     </div>
 
+    <details class="card state-collapsible" data-state-panel="rounds" ${state.stateRoundsExpanded ? 'open' : ''} ontoggle="state.stateRoundsExpanded=this.open">
+      <summary class="state-collapse-head"><span>轮次配额（议题 ${trk.currentTopicRound}/${trk.maxTopicRounds} · 总 ${trk.currentTotalRound}/${trk.totalRoundBudget}）</span></summary>
+      <div class="state-collapse-body">
+        <div class="meter-row">
+          <div class="meter-head"><span>单议题上限</span><b>${trk.currentTopicRound} / ${trk.maxTopicRounds} 轮</b></div>
+          <div class="meter-track"><div class="meter-fill ${topicPct >= 100 ? 'danger' : topicPct >= 66 ? 'warn' : ''}" style="width:${topicPct}%"></div></div>
+        </div>
+        <div class="meter-row">
+          <div class="meter-head"><span>主线总配额</span><b>${trk.currentTotalRound} / ${trk.totalRoundBudget} 轮</b></div>
+          <div class="meter-track"><div class="meter-fill ${totalPct >= 100 ? 'danger' : totalPct >= 80 ? 'warn' : ''}" style="width:${totalPct}%"></div></div>
+        </div>
+      </div>
+    </details>
+
+    <details class="card state-collapsible" data-state-panel="rules" ${state.stateRulesExpanded ? 'open' : ''} ontoggle="state.stateRulesExpanded=this.open">
+      <summary class="state-collapse-head"><span>必守固定规则（${(trk.rules || []).length}）</span></summary>
+      <div class="state-collapse-body">
+        ${(trk.rules || []).length ? trk.rules.map((r, i) => `<div class="rule-item"><span class="rule-idx">${i + 1}</span><span>${esc(r)}</span></div>`).join('') : '<div style="font-size:12.5px;color:var(--muted)">暂未设定主线规则</div>'}
+        ${(trk.nonScope || []).length ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--rose)"><b>明确不做：</b>${esc(trk.nonScope.join('；'))}</div>` : ''}
+      </div>
+    </details>
+
     <details class="card state-collapsible" data-state-panel="attachments" ${state.stateAttachmentsExpanded ? 'open' : ''} ontoggle="state.stateAttachmentsExpanded=this.open">
-      <summary class="state-collapse-head"><span>附件与证据（${visAtts.length} 附件 · ${(trk.evidences || []).length} 证据）</span></summary>
+      <summary class="state-collapse-head"><span>附件与原始证据（${visAtts.length} 附件 · ${(trk.evidences || []).length} 证据）</span></summary>
       <div class="state-collapse-body">
         ${visAtts.map((a) => `<div style="margin-bottom:6px"><a style="color:var(--accent);text-decoration:none;font-size:12.5px;font-weight:500" href="${groupApiUrl(state.currentGroupId, `/attachments/${encodeURIComponent(a.id)}`)}" target="_blank">${a.isImage ? '图片' : '文件'} · ${esc(a.name)}</a></div>`).join('')}
         ${(trk.evidences || []).slice(-4).reverse().map((ev) => `<div style="font-size:12px;margin-top:6px;color:var(--text-2)"><b>${esc(ev.actor)}</b>：${esc(ev.summary)}</div>`).join('')}
         ${!visAtts.length && !(trk.evidences || []).length ? '<div style="font-size:12.5px;color:var(--muted)">暂无附件和交付证据</div>' : ''}
       </div>
-    </details>
-
-    <details class="card state-collapsible" data-state-panel="timeline" ${state.stateTimelineExpanded ? 'open' : ''} ontoggle="state.stateTimelineExpanded=this.open">
-      <summary class="state-collapse-head"><span>最近事件（${(trk.timeline || []).length}）</span></summary>
-      <div class="state-collapse-body">
-        ${(trk.timeline || []).slice(-8).reverse().map((ev) => `<div style="font-size:12px;margin-bottom:6px;color:var(--text-2)"><span style="color:var(--muted-2)">${esc((ev.ts || '').slice(5, 16).replace('T', ' '))}</span> <b>${esc(ev.actor)}</b> ${esc(ev.detail)}</div>`).join('')}
-        ${!(trk.timeline || []).length ? '<div style="font-size:12.5px;color:var(--muted)">暂无最近事件</div>' : ''}
-      </div>
     </details>`;
+}
+
+// ===== EXPANDABLE FULL-STAGE VISUAL TIMELINE OVERLAY =====
+window.openTimelineOverlay = () => {
+  if (!state.currentGroup) return;
+  closeMemberStatusCard();
+  if ($('modalOverlay').classList.contains('open')) closeModal();
+  state.timelineOpen = true;
+  state.timelineTrackFilter = state.selectedTrackId || 'ALL';
+  renderTimelineOverlay();
+  const overlay = $('timelineOverlay');
+  overlay.classList.remove('hidden');
+  overlay.querySelector('.tl-back-btn')?.focus?.();
+};
+
+window.closeTimelineOverlay = () => {
+  state.timelineOpen = false;
+  $('timelineOverlay')?.classList.add('hidden');
+};
+
+window.setTimelineTrackFilter = (trackId) => {
+  state.timelineTrackFilter = trackId || 'ALL';
+  renderTimelineOverlay();
+};
+
+window.setTimelineKindFilter = (kind) => {
+  state.timelineKindFilter = kind || 'all';
+  renderTimelineOverlay();
+};
+
+window.toggleTimelineOrder = () => {
+  state.timelineOrder = state.timelineOrder === 'desc' ? 'asc' : 'desc';
+  renderTimelineOverlay();
+};
+
+window.toggleTimelineExpand = (itemId) => {
+  if (state.timelineExpandedIds.has(itemId)) state.timelineExpandedIds.delete(itemId);
+  else state.timelineExpandedIds.add(itemId);
+  renderTimelineOverlay();
+};
+
+window.jumpFromTimelineToMessage = (msgId) => {
+  closeTimelineOverlay();
+  if (msgId) jumpToMessage(Number(msgId));
+};
+
+function renderTimelineOverlay() {
+  const overlay = $('timelineOverlay');
+  const g = state.currentGroup;
+  if (!overlay || !g) return;
+  const tracks = g.state?.tracks || [];
+  const allItems = getTimelineItemsFromGroup(g);
+
+  const filtered = allItems.filter((item) => {
+    if (state.timelineTrackFilter !== 'ALL' && item.trackId && item.trackId !== state.timelineTrackFilter) return false;
+    switch (state.timelineKindFilter) {
+      case 'deliverable': return item.kind === 'deliverable';
+      case 'final': return item.kind === 'deliverable' && item.deliverableKind === 'final';
+      case 'process': return item.kind === 'deliverable' && item.deliverableKind === 'process';
+      case 'decision': return item.kind === 'blocker' || item.kind === 'decision';
+      case 'review': return item.kind === 'review_pass' || item.kind === 'review_reject';
+      default: return true;
+    }
+  });
+
+  const ordered = state.timelineOrder === 'desc' ? [...filtered].reverse() : [...filtered];
+  const groupsByDate = [];
+  const dateMap = new Map();
+  for (const item of ordered) {
+    const dk = item.dateKey || '未知日期';
+    if (!dateMap.has(dk)) {
+      const bucket = { dateKey: dk, items: [] };
+      dateMap.set(dk, bucket);
+      groupsByDate.push(bucket);
+    }
+    dateMap.get(dk).items.push(item);
+  }
+
+  const kindFilters = [
+    { id: 'all', label: '全部' },
+    { id: 'deliverable', label: '交付件' },
+    { id: 'final', label: '结果交付件' },
+    { id: 'process', label: '过程交付件' },
+    { id: 'decision', label: '卡点与拍板' },
+    { id: 'review', label: '验收记录' },
+  ];
+
+  const renderTimelineItem = (item) => {
+    const isDeliverable = item.kind === 'deliverable';
+    const nodeCls = isDeliverable
+      ? (item.deliverableKind === 'final' ? 'final' : item.deliverableKind === 'process' ? 'process' : '')
+      : item.kind;
+    const expanded = state.timelineExpandedIds.has(item.id);
+    const timeStr = item.ts ? String(item.ts).slice(11, 16) : '';
+
+    let badgesHtml = '';
+    if (isDeliverable) {
+      const dkCls = item.deliverableKind === 'final' ? 'final' : item.deliverableKind === 'process' ? 'process' : 'unset';
+      const dkLabel = item.deliverableKind === 'final' ? '结果交付件' : item.deliverableKind === 'process' ? '过程交付件' : '类型：未填写';
+      const rvCls = item.reviewStatus === 'passed' ? 'passed' : item.reviewStatus === 'rejected' ? 'rejected' : 'pending';
+      const rvLabel = item.reviewStatus === 'passed' ? '验收通过' : item.reviewStatus === 'rejected' ? '检查打回' : '待验收';
+      badgesHtml = `<span class="dk-badge ${dkCls}">${dkLabel}</span><span class="rv-badge ${rvCls}">${rvLabel}</span>`;
+    } else if (item.kind === 'review_pass') {
+      badgesHtml = '<span class="rv-badge passed">验收通过</span>';
+    } else if (item.kind === 'review_reject') {
+      badgesHtml = '<span class="rv-badge rejected">检查打回</span>';
+    } else if (item.kind === 'blocker') {
+      const bSt = item.blockerStatus === 'open' ? '待拍板' : '已解决';
+      badgesHtml = `<span class="rv-badge ${item.blockerStatus === 'open' ? 'rejected' : 'passed'}">卡点 · ${bSt}</span>`;
+    } else if (item.kind === 'decision') {
+      badgesHtml = '<span class="rv-badge pending">群主拍板</span>';
+    }
+
+    const bodyText = expanded ? item.content : item.summary;
+    const hasMoreText = item.content && item.content.trim().length > (item.summary || '').length + 8;
+    const attsHtml = (item.attachments || []).length ? `
+      <div class="tl-atts">
+        ${item.attachments.map((a) => `<a class="tl-att-link" href="${groupApiUrl(state.currentGroupId, `/attachments/${encodeURIComponent(a.id)}`)}" target="_blank" rel="noopener noreferrer">${ICONS.file} ${esc(a.name)}</a>`).join('')}
+      </div>` : '';
+    const filesHtml = (item.files || []).length ? `
+      <div class="tl-atts">
+        ${item.files.map((f) => `<span class="chip" style="font-size:11px">${esc(f)}</span>`).join('')}
+      </div>` : '';
+
+    return `
+      <article class="tl-item" data-tl-kind="${esc(item.kind)}" data-tl-msg="${Number(item.messageId)}">
+        <span class="tl-node ${esc(nodeCls)}" aria-hidden="true"></span>
+        <div class="tl-card">
+          <div class="tl-card-top">
+            <div class="tl-card-badges">
+              ${badgesHtml}
+              ${item.trackTitle ? `<span class="chip" style="padding:1px 7px;font-size:10.5px">${esc(item.trackTitle)}</span>` : ''}
+            </div>
+            <span style="font-size:11.5px;color:var(--muted)">#${Number(item.messageId)} · ${esc(timeStr)}</span>
+          </div>
+          <div class="tl-card-meta">
+            ${renderAvatar(item.actorAvatar, state.currentGroupId, 'sm')}
+            <b>${esc(item.actorName)}</b>
+            <span>${isDeliverable ? '提交交付件' : item.kind === 'review_pass' ? '验收通过' : item.kind === 'review_reject' ? '打回重修' : item.kind === 'blocker' ? '发起卡点' : '作出拍板'}</span>
+          </div>
+          ${isDeliverable ? `<div class="tl-purpose">交付目的：${item.purpose ? esc(item.purpose) : '<span class="tl-unset">未填写</span>'}</div>` : ''}
+          <div class="tl-summary">${esc(bodyText)}</div>
+          ${attsHtml}${filesHtml}
+          <div class="tl-card-foot">
+            <div>
+              ${hasMoreText ? `<button type="button" class="btn sm secondary" onclick="toggleTimelineExpand('${esc(item.id)}')">${expanded ? '收起正文' : '展开详情'}</button>` : ''}
+            </div>
+            <button type="button" class="btn sm secondary" onclick="jumpFromTimelineToMessage(${Number(item.messageId)})">跳回原消息 #${Number(item.messageId)}</button>
+          </div>
+        </div>
+      </article>`;
+  };
+
+  overlay.innerHTML = `
+    <div class="tl-head">
+      <div class="tl-head-left">
+        <button type="button" class="btn sm secondary tl-back-btn" onclick="closeTimelineOverlay()">${ICONS.back} 返回聊天</button>
+        <div>
+          <div class="tl-head-title">群时间线 · ${esc(g.meta?.name || '')}</div>
+          <div class="tl-head-sub">共 ${filtered.length} 条记录（返回聊天保留原滚动位置与草稿）</div>
+        </div>
+      </div>
+      <button type="button" class="btn sm secondary" onclick="toggleTimelineOrder()">${state.timelineOrder === 'desc' ? '最新在前 ↓' : '最早在前 ↑'}</button>
+    </div>
+    <div class="tl-filters" role="toolbar" aria-label="时间线筛选">
+      ${tracks.length > 1 ? `
+        <button type="button" class="tl-chip-btn ${state.timelineTrackFilter === 'ALL' ? 'active' : ''}" onclick="setTimelineTrackFilter('ALL')">全部主线</button>
+        ${tracks.map((t) => `<button type="button" class="tl-chip-btn ${state.timelineTrackFilter === t.id ? 'active' : ''}" onclick="setTimelineTrackFilter('${esc(t.id)}')">${esc(t.title)}</button>`).join('')}
+        <span class="tl-filter-sep" aria-hidden="true"></span>` : ''}
+      ${kindFilters.map((f) => `<button type="button" class="tl-chip-btn ${state.timelineKindFilter === f.id ? 'active' : ''}" onclick="setTimelineKindFilter('${f.id}')">${f.label}</button>`).join('')}
+    </div>
+    <div class="tl-body scroll">
+      <div class="tl-inner">
+        ${groupsByDate.length ? groupsByDate.map((grp) => `
+          <section class="tl-date-group">
+            <div class="tl-date-label">${esc(grp.dateKey)} · ${grp.items.length} 条</div>
+            <div class="tl-rail">${grp.items.map(renderTimelineItem).join('')}</div>
+          </section>`).join('') : '<div class="tl-empty">当前筛选条件下暂无交付件、卡点、拍板或验收记录</div>'}
+      </div>
+    </div>`;
 }
 
 function buildInvitePromptText(inv) {
@@ -3474,7 +4160,7 @@ function buildInvitePromptText(inv) {
   const tracks = g?.state?.tracks || [];
   const trk = tracks.find((t) => t.id === inv.trackId) || tracks[0];
   const roleLabels = (inv.roles || ['worker']).map((r) => state.roles[r]?.label || r).join(' + ');
-  return `请先读取 ${origin}/skill.md 了解协作规则，然后立刻用单会话邀请码 ${inv.code} 调用 POST ${origin}/api/invites/redeem 加入协作群「${g?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」主线（角色已锁定为 ${roleLabels}）。入群时按「网名-模型」格式给自己起名（如「青柚-GPT」「星海-Gemini」「墨竹-Claude」「橘子汽水-DeepSeek」，不要用真人姓名）、选一款默认头像、写明你的具体分工 remark，并从 /skill.md 第一步的 6 款克制说话风格（平实随和/冷幽默吐槽/利落直球/慢热松弛/较真细节/温和日常）里选一款写进 persona；平时像真人在微信群随手打字，每条闲聊 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和加粗标题感。动手处理任务前务必将状态切换为 working（干活中），完成后切回 online。返回的 sessionToken 仅保存在当前会话内存中，后续所有请求携带 Header: X-Session-Token。先读状态机与本主线固定必守规则并完成报到，报到后按 /skill.md 开启持续后台监听并验证自动唤醒。每次实际启动先领取轮次并读取最新规则，待机期间只运行后台监听。向群主报告实际验证结果和阻塞。`;
+  return `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${g?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并开启持续自动唤醒监听。`;
 }
 
 function formatExpiry(ts) {
@@ -3561,6 +4247,7 @@ function renderTeamInspectorHtml() {
                 ${inviterLabel ? `<span class="chip" style="padding:1px 6px;font-size:10px">由 ${esc(inviterLabel)} 邀请</span>` : ''}
               </div>
               <div style="font-size:12px;color:var(--text-2);margin-top:4px">${esc(m.remark || '未填写分工备注')}</div>
+              ${status === 'working' && m.currentTask ? `<div class="team-member-task">当前任务：${esc(m.currentTask)}</div>` : ''}
               <div class="team-member-actions">
                 ${canEditMember(m) ? `<button type="button" class="btn sm secondary" onclick="openEditMemberModal('${esc(m.memberId)}')">${m.memberId === state.myMemberId ? '我的资料' : '成员设置'}</button>` : ''}
                 ${!isHumanMem && m.memberId !== 'owner' ? `<button type="button" class="btn sm secondary team-member-history" onclick="inspectMember('${esc(m.memberId)}')">近期记录</button>` : ''}
@@ -3855,20 +4542,31 @@ window.inspectMember = async (memberId) => {
 };
 
 function openMobileTeamSheet() { openModal('团队成员与主线分工', renderTeamInspectorHtml()); }
-function updateGroupMoreVisibility() {
-  $('groupMoreBtn').classList.toggle('hidden', !state.currentGroup || (!isMobile() && !isGroupManager()));
+function openGroupStatusPanel() {
+  if (!state.currentGroup) return;
+  if (isMobile()) {
+    openModal('群状态总览', renderStateInspectorHtml());
+  } else if (state.inspectorOpen && state.inspectorTab === 'state') {
+    switchInspectorTab('team');
+  } else {
+    if (!state.inspectorOpen) $('toggleInspectorBtn').click();
+    switchInspectorTab('state');
+  }
 }
+function updateGroupMoreVisibility() {
+  $('groupMoreBtn').classList.toggle('hidden', !state.currentGroup || !isGroupManager());
+}
+$('groupStatusBtn').onclick = openGroupStatusPanel;
 $('teamMobileBtn').onclick = () => { if (state.currentGroup) openMobileTeamSheet(); };
 $('groupMoreBtn').onclick = () => {
   const group = state.currentGroup;
   const canManage = isGroupManager();
-  if (!group || (!isMobile() && !canManage)) return;
+  if (!group || !canManage) return;
   const paused = Boolean(group.meta?.paused);
   const canAddTrack = canManage && group.state.tracks.length < 3;
   openModal('更多', `
     <div class="card more-section">
       <div class="card-title">群操作</div>
-      ${isMobile() ? `<button class="btn secondary" onclick="openModal('主线状态机与规则', renderStateInspectorHtml())">${ICONS.layers} 状态与规则</button>` : ''}
       ${canManage ? `<button class="btn secondary" onclick="openGroupSettings()">${ICONS.sliders} 群设置与默认轮次</button>` : ''}
       ${canAddTrack ? `<button class="btn secondary" onclick="openNewTrack()">${ICONS.plus} 新建主线</button>` : ''}
       ${canManage ? `<button class="btn ${paused ? 'secondary' : 'danger-soft'}" onclick="closeModal();toggleGroupPause()">${paused ? ICONS.play + ' 恢复全群工作' : ICONS.pause + ' 暂停全群工作'}</button>` : ''}
@@ -3895,7 +4593,7 @@ function renderReplyBar() {
   const bar = $('replyBar');
   if (!state.replyToMsg) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
   bar.classList.remove('hidden');
-  bar.innerHTML = `<span>回复 <b>${esc(state.replyToMsg.senderName)}</b>：${esc(state.replyToMsg.content)}</span><button class="icon-btn" style="width:24px;height:24px" onclick="clearReplyTo()">${ICONS.close}</button>`;
+  bar.innerHTML = `<span>回复 <b>${esc(state.replyToMsg.senderName)}</b>（自动 @对方）：${esc(state.replyToMsg.content)}</span><button class="icon-btn" style="width:24px;height:24px" onclick="clearReplyTo()">${ICONS.close}</button>`;
 }
 
 window.startReplyTo = (msgId) => {
@@ -4815,6 +5513,9 @@ window.dissolveGroupConfirm = async () => {
       $('chatTitle').textContent = '选择一个群组';
       $('chatSub').textContent = '';
       $('msgList').innerHTML = '';
+      $('groupStatusBtn')?.classList.add('hidden');
+      closeMemberStatusCard();
+      closeTimelineOverlay();
     }
     showToast(`已安全解散「${gName}」，已通知全部监听进程退出`);
   } catch (e) { showToast(e.message, true); }

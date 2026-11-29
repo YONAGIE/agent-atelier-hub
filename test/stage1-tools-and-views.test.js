@@ -1,0 +1,586 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const readline = require('node:readline');
+
+function createJsonClient(baseUrl, authHeaders = {}) {
+  return async (urlPath, opts = {}) => {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      ...opts,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+        ...(opts.headers || {}),
+      },
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    return { status: res.status, headers: res.headers, data };
+  };
+}
+
+async function startTestServer(dataDir, ownerPasscode) {
+  const { createHubServer } = require('../server.js');
+  const { server, service } = await createHubServer({
+    dataDir,
+    env: { OWNER_PASSCODE: ownerPasscode },
+    host: '127.0.0.1',
+    port: 0,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return {
+    baseUrl,
+    service,
+    close: async () => {
+      service.dispose();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+function spawnMcpClient(env) {
+  const mcpPath = path.resolve(__dirname, '..', 'mcp-server.js');
+  const child = spawn(process.execPath, [mcpPath], {
+    env: { ...process.env, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const pending = new Map();
+  let nextId = 1;
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    try {
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve } = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    } catch { /* ignore */ }
+  });
+  const rpc = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`MCP RPC timeout: ${method}`));
+    }, 10000);
+    pending.set(id, {
+      resolve: (msg) => { clearTimeout(timer); resolve(msg); },
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  return {
+    rpc,
+    close: () => {
+      try { rl.close(); } catch {}
+      try { child.kill(); } catch {}
+    },
+  };
+}
+
+test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, blocker decision flow, structured deliverables & overview timeline', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-stage1-tools-'));
+  const ownerPasscode = 'stage1-owner-pass-2026';
+  const srv = await startTestServer(tmpDir, ownerPasscode);
+  const { baseUrl } = srv;
+
+  try {
+    const anon = createJsonClient(baseUrl);
+    const loginRes = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: ownerPasscode }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+    const ownerApi = createJsonClient(baseUrl, { Cookie: cookie });
+
+    const created = await ownerApi('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: '阶段一验收群',
+        goal: '打通统一工具化底座、成员当前任务状态板和人类可读时间线视图。这是第二句补充目标。',
+      }),
+    });
+    assert.equal(created.status, 201);
+    const gid = created.data.meta.id;
+    const gPath = `/api/groups/${encodeURIComponent(gid)}`;
+    const trackId = created.data.state.tracks[0].id;
+
+    // Helper: create invite and redeem as scoped AI session
+    const inviteAndJoin = async (name, roles) => {
+      const inv = await ownerApi(`${gPath}/invites`, {
+        method: 'POST',
+        body: JSON.stringify({ trackId, roles, maxUses: 1 }),
+      });
+      assert.equal(inv.status, 201);
+      const redeemed = await anon('/api/invites/redeem', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: inv.data.invite.code,
+          name,
+          remark: `${name}的固定职责`,
+          clientType: 'codex',
+        }),
+      });
+      assert.equal(redeemed.status, 201);
+      return {
+        memberId: redeemed.data.member.memberId,
+        token: redeemed.data.sessionToken,
+        api: createJsonClient(baseUrl, { 'X-Session-Token': redeemed.data.sessionToken }),
+      };
+    };
+
+    const worker = await inviteAndJoin('干活手-Codex', ['worker']);
+    const reviewer = await inviteAndJoin('检查员-Gemini', ['reviewer']);
+    const observer = await inviteAndJoin('观察员-Bot', ['observer']);
+
+    // 1. Dynamic tool discovery (GET /tools) per role
+    const [ownerTools, workerTools, reviewerTools, observerTools] = await Promise.all([
+      ownerApi(`${gPath}/tools`),
+      worker.api(`${gPath}/tools`),
+      reviewer.api(`${gPath}/tools`),
+      observer.api(`${gPath}/tools`),
+    ]);
+    assert.equal(ownerTools.status, 200);
+    assert.equal(workerTools.status, 200);
+    assert.equal(reviewerTools.status, 200);
+    assert.equal(observerTools.status, 200);
+
+    const namesOf = (r) => new Set((r.data.tools || []).map((t) => t.name));
+    const ownerSet = namesOf(ownerTools);
+    const workerSet = namesOf(workerTools);
+    const reviewerSet = namesOf(reviewerTools);
+    const observerSet = namesOf(observerTools);
+
+    assert.ok(ownerSet.has('hub_resolve_blocker'), 'owner sees hub_resolve_blocker');
+    assert.ok(ownerSet.has('hub_submit_deliverable'), 'owner sees hub_submit_deliverable');
+    assert.ok(ownerSet.has('hub_review_deliverable'), 'owner sees hub_review_deliverable');
+
+    assert.ok(workerSet.has('hub_update_status'));
+    assert.ok(workerSet.has('hub_raise_blocker'));
+    assert.ok(workerSet.has('hub_submit_deliverable'));
+    assert.ok(workerSet.has('hub_claim_turn'), 'worker sees hub_claim_turn');
+    assert.ok(workerSet.has('hub_finish_turn'), 'worker sees hub_finish_turn');
+    assert.ok(workerSet.has('hub_read_attachment'), 'worker sees hub_read_attachment');
+    assert.ok(workerSet.has('hub_sync_session'), 'worker sees hub_sync_session');
+    assert.ok(workerSet.has('hub_leave_group'), 'worker sees hub_leave_group');
+    assert.ok(!workerSet.has('hub_resolve_blocker'), 'worker must NOT see hub_resolve_blocker');
+    assert.ok(!workerSet.has('hub_review_deliverable'), 'worker must NOT see hub_review_deliverable');
+
+    assert.ok(reviewerSet.has('hub_review_deliverable'));
+    assert.ok(reviewerSet.has('hub_raise_blocker'));
+    assert.ok(reviewerSet.has('hub_read_attachment'));
+    assert.ok(!reviewerSet.has('hub_submit_deliverable'), 'reviewer-only must NOT see hub_submit_deliverable');
+    assert.ok(!reviewerSet.has('hub_resolve_blocker'), 'reviewer-only must NOT see hub_resolve_blocker');
+
+    assert.ok(observerSet.has('hub_get_context'));
+    assert.ok(observerSet.has('hub_update_status'));
+    assert.ok(observerSet.has('hub_read_attachment'));
+    assert.ok(!observerSet.has('hub_raise_blocker'), 'observer must NOT see hub_raise_blocker');
+    assert.ok(!observerSet.has('hub_submit_deliverable'), 'observer must NOT see hub_submit_deliverable');
+    assert.ok(!observerSet.has('hub_review_deliverable'), 'observer must NOT see hub_review_deliverable');
+    assert.ok(!observerSet.has('hub_update_track'), 'observer must NOT see hub_update_track');
+    assert.ok(!observerSet.has('hub_upload_attachment'), 'observer must NOT see hub_upload_attachment');
+
+    // 2. Unauthorized tool invocations blocked with 403 + unknown tool 404 + spoofing 403
+    const unknownRes = await worker.api(`${gPath}/tools/hub_not_a_real_tool`, { method: 'POST', body: '{}' });
+    assert.equal(unknownRes.status, 404);
+
+    const workerResolve403 = await worker.api(`${gPath}/tools/hub_resolve_blocker`, {
+      method: 'POST',
+      body: JSON.stringify({ blockerId: 1, decisionText: '越权拍板' }),
+    });
+    assert.equal(workerResolve403.status, 403);
+
+    const workerReview403 = await worker.api(`${gPath}/tools/hub_review_deliverable`, {
+      method: 'POST',
+      body: JSON.stringify({ verdict: 'pass', content: '越权验收' }),
+    });
+    assert.equal(workerReview403.status, 403);
+
+    const reviewerDeliver403 = await reviewer.api(`${gPath}/tools/hub_submit_deliverable`, {
+      method: 'POST',
+      body: JSON.stringify({ deliverableKind: 'final', purpose: '越权提交', content: '越权交付' }),
+    });
+    assert.equal(reviewerDeliver403.status, 403);
+
+    for (const forbidden of ['hub_raise_blocker', 'hub_resolve_blocker', 'hub_submit_deliverable', 'hub_review_deliverable', 'hub_update_track', 'hub_upload_attachment']) {
+      const obs403 = await observer.api(`${gPath}/tools/${forbidden}`, {
+        method: 'POST',
+        body: JSON.stringify({ content: '越权测试' }),
+      });
+      assert.equal(obs403.status, 403, `observer calling ${forbidden} must be 403`);
+    }
+
+    const spoof403 = await worker.api(`${gPath}/tools/hub_update_status`, {
+      method: 'POST',
+      body: JSON.stringify({ memberId: reviewer.memberId, status: 'working', currentTask: '冒名顶替' }),
+    });
+    assert.equal(spoof403.status, 403);
+
+    // 3. Core end-to-end loop: owner command -> claim turn -> update status & currentTask -> raise blocker -> owner resolve -> deliverables (process + final + legacy) -> review pass
+    const ownerCmd = await ownerApi(`${gPath}/tools/hub_send_message`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'command', content: '@干活手-Codex 开始执行阶段 1 验证' }),
+    });
+    assert.equal(ownerCmd.status, 201);
+    const cmdId = ownerCmd.data.result.message.id;
+
+    // Claim turn via unified tool hub_claim_turn
+    const claim = await worker.api(`${gPath}/tools/hub_claim_turn`, {
+      method: 'POST',
+      body: JSON.stringify({ sourceMessageId: cmdId }),
+    });
+    assert.equal(claim.status, 200);
+    const turnId = claim.data.result.turnId;
+
+    // hub_update_status requires non-empty currentTask when status === 'working'
+    const missingTask400 = await worker.api(`${gPath}/tools/hub_update_status`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({ status: 'working' }),
+    });
+    assert.equal(missingTask400.status, 400);
+
+    const blankTask400 = await worker.api(`${gPath}/tools/hub_update_status`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({ status: 'working', currentTask: '   ' }),
+    });
+    assert.equal(blankTask400.status, 400);
+
+    // Legacy PATCH /members/:id remains backward-compatible without currentTask
+    const legacyPatchWork = await worker.api(`${gPath}/members/${worker.memberId}`, {
+      method: 'PATCH',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({ selfUpdate: true, status: 'working' }),
+    });
+    assert.equal(legacyPatchWork.status, 200);
+
+    // Update status + currentTask via unified tool
+    const workingRes = await worker.api(`${gPath}/tools/hub_update_status`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({ status: 'working', currentTask: '联调统一工具底座与状态卡' }),
+    });
+    assert.equal(workingRes.status, 200);
+    assert.equal(workingRes.data.result.member.status, 'working');
+    assert.equal(workingRes.data.result.member.currentTask, '联调统一工具底座与状态卡');
+    assert.ok(workingRes.data.result.member.currentTaskUpdatedAt);
+
+    // Upload and read attachment via unified tools hub_upload_attachment & hub_read_attachment
+    const sampleText = '# 阶段一附件读取验证\n中文内容正常无乱码。';
+    const uploadedAtt = await worker.api(`${gPath}/tools/hub_upload_attachment`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({
+        name: 'stage1-check.md',
+        mimeType: 'text/markdown',
+        base64Data: Buffer.from(sampleText, 'utf8').toString('base64'),
+      }),
+    });
+    assert.equal(uploadedAtt.status, 201);
+    const attId = uploadedAtt.data.result.attachment.id;
+
+    const readAtt = await reviewer.api(`${gPath}/tools/hub_read_attachment`, {
+      method: 'POST',
+      body: JSON.stringify({ attachmentId: attId }),
+    });
+    assert.equal(readAtt.status, 200);
+    assert.equal(readAtt.data.result.textContent, sampleText);
+    assert.equal(readAtt.data.result.truncated, false);
+
+    // Sync session history via unified tool hub_sync_session
+    const syncSess = await worker.api(`${gPath}/tools/hub_sync_session`, {
+      method: 'POST',
+      body: JSON.stringify({ turns: [{ role: 'user', text: '测试同步' }, { role: 'assistant', text: '已同步' }] }),
+    });
+    assert.equal(syncSess.status, 200);
+    assert.equal(syncSess.data.result.history.turns.length, 2);
+
+    // Verify overview & REST detail expose currentTask cleanly
+    const ov1 = await ownerApi(`${gPath}/overview`);
+    assert.equal(ov1.status, 200);
+    const wOv = ov1.data.members.find((m) => m.memberId === worker.memberId);
+    assert.equal(wOv.status, 'working');
+    assert.equal(wOv.currentTask, '联调统一工具底座与状态卡');
+
+    // Legacy PATCH /members/:id also supports currentTask
+    const patchTask = await worker.api(`${gPath}/members/${worker.memberId}`, {
+      method: 'PATCH',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({ selfUpdate: true, status: 'working', currentTask: '更新为发拍板卡前检查' }),
+    });
+    assert.equal(patchTask.status, 200);
+    assert.equal(patchTask.data.member.currentTask, '更新为发拍板卡前检查');
+
+    // Raise blocker via tool
+    const blkRes = await worker.api(`${gPath}/tools/hub_raise_blocker`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({
+        content: '确认时间线排序默认方式',
+        options: ['最新在前', '最早在前'],
+      }),
+    });
+    assert.equal(blkRes.status, 201);
+    const blockerId = blkRes.data.result.message.id;
+    assert.equal(blkRes.data.result.message.type, 'blocker');
+    assert.equal(blkRes.data.result.message.blockerStatus, 'open');
+
+    // Owner resolves blocker via tool
+    const resolved = await ownerApi(`${gPath}/tools/hub_resolve_blocker`, {
+      method: 'POST',
+      body: JSON.stringify({
+        blockerId,
+        action: 'resolve',
+        decisionText: '采用最新在前，并保留正序切换按钮',
+        nextStatus: 'in_progress',
+      }),
+    });
+    assert.equal(resolved.status, 200);
+    assert.equal(resolved.data.result.blocker.blockerStatus, 'resolved');
+    assert.equal(resolved.data.result.decisionMessage.type, 'decision');
+
+    // Deliverable schema validation: missing deliverableKind or purpose -> 400
+    const badDeliv1 = await worker.api(`${gPath}/tools/hub_submit_deliverable`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({ content: '漏填类型和目的' }),
+    });
+    assert.equal(badDeliv1.status, 400);
+
+    const badDeliv2 = await worker.api(`${gPath}/tools/hub_submit_deliverable`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({ deliverableKind: 'invalid_kind', purpose: '测试', content: '错误枚举' }),
+    });
+    assert.equal(badDeliv2.status, 400);
+
+    // Submit a process deliverable via tool
+    const procDeliv = await worker.api(`${gPath}/tools/hub_submit_deliverable`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({
+        deliverableKind: 'process',
+        purpose: '对齐界面原型结构与字段定义',
+        content: '已产出第一版工具注册表与前端布局草稿。',
+        evidenceFiles: ['src/tool-registry.js'],
+      }),
+    });
+    assert.equal(procDeliv.status, 201);
+    const procMsgId = procDeliv.data.result.message.id;
+    assert.equal(procDeliv.data.result.message.deliverableKind, 'process');
+    assert.equal(procDeliv.data.result.message.purpose, '对齐界面原型结构与字段定义');
+
+    // Submit a legacy REST deliverable WITHOUT deliverableKind/purpose (backward compatible -> displayed as 未填写)
+    const legacyDeliv = await worker.api(`${gPath}/messages`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({
+        type: 'deliverable',
+        content: '旧接口提交的历史样式交付件。',
+      }),
+    });
+    assert.equal(legacyDeliv.status, 201);
+    const legacyMsgId = legacyDeliv.data.message.id;
+
+    // Submit a final deliverable via tool
+    const finalDeliv = await worker.api(`${gPath}/tools/hub_submit_deliverable`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': turnId },
+      body: JSON.stringify({
+        deliverableKind: 'final',
+        purpose: '交付阶段 1 统一工具底座与可视状态界面',
+        content: '@检查员-Gemini 所有后端工具、MCP 动态透出与前端时间线均已完成，请复验。',
+        evidenceFiles: ['src/tool-registry.js', 'public/index.html'],
+      }),
+    });
+    assert.equal(finalDeliv.status, 201);
+    const finalMsgId = finalDeliv.data.result.message.id;
+
+    // Finish worker turn via unified tool hub_finish_turn -> clears currentTask and returns to online!
+    const fin = await worker.api(`${gPath}/tools/hub_finish_turn`, {
+      method: 'POST',
+      body: JSON.stringify({ turnId }),
+    });
+    assert.equal(fin.status, 200);
+    assert.equal(fin.data.result.agentContext.member.status, 'online');
+    assert.equal(fin.data.result.agentContext.member.currentTask, '');
+
+    // Reviewer claims turn on final deliverable via hub_claim_turn and passes via hub_review_deliverable
+    const revClaim = await reviewer.api(`${gPath}/tools/hub_claim_turn`, {
+      method: 'POST',
+      body: JSON.stringify({ sourceMessageId: finalMsgId }),
+    });
+    assert.equal(revClaim.status, 200);
+    const revTurnId = revClaim.data.result.turnId;
+
+    const revPass = await reviewer.api(`${gPath}/tools/hub_review_deliverable`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': revTurnId },
+      body: JSON.stringify({
+        verdict: 'pass',
+        replyToId: finalMsgId,
+        content: '过程/结果分类、目的与权限校验复验通过。',
+      }),
+    });
+    assert.equal(revPass.status, 201);
+    assert.equal(revPass.data.result.message.type, 'review_pass');
+    // Replying to worker's finalMsgId automatically mentions worker without explicit @ in text!
+    assert.ok(revPass.data.result.message.mentionMemberIds.includes(worker.memberId), 'replyTo automatically adds replied author to mentionMemberIds');
+    assert.ok(revPass.data.result.message.mentions.includes('干活手-Codex'), 'replyTo automatically adds replied author name to mentions');
+
+    // Replying to one's OWN message must NOT self-mention
+    const revPassId = revPass.data.result.message.id;
+    const selfReply = await reviewer.api(`${gPath}/tools/hub_send_message`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': revTurnId },
+      body: JSON.stringify({ replyToId: revPassId, content: '补充一条自己的说明' }),
+    });
+    assert.equal(selfReply.status, 201);
+    assert.ok(!selfReply.data.result.message.mentionMemberIds.includes(reviewer.memberId), 'replying to self must not self-mention');
+
+    await reviewer.api(`${gPath}/tools/hub_finish_turn`, {
+      method: 'POST',
+      body: JSON.stringify({ turnId: revTurnId }),
+    });
+
+    // Replying to reviewer's message (WITHOUT @ in text) wakes reviewer cleanly and NOT unmentioned worker!
+    const ownerReplyToRev = await ownerApi(`${gPath}/tools/hub_send_message`, {
+      method: 'POST',
+      body: JSON.stringify({ replyToId: revPassId, content: '收到验收结论，辛苦了' }),
+    });
+    assert.equal(ownerReplyToRev.status, 201);
+    const ownerReplyId = ownerReplyToRev.data.result.message.id;
+    assert.deepEqual(ownerReplyToRev.data.result.message.mentionMemberIds, [reviewer.memberId]);
+    const workerCannotClaim = await worker.api(`${gPath}/tools/hub_claim_turn`, {
+      method: 'POST',
+      body: JSON.stringify({ sourceMessageId: ownerReplyId }),
+    });
+    assert.equal(workerCannotClaim.status, 403, 'unmentioned worker must not claim reply directed at reviewer');
+    const revCanClaim = await reviewer.api(`${gPath}/tools/hub_claim_turn`, {
+      method: 'POST',
+      body: JSON.stringify({ sourceMessageId: ownerReplyId }),
+    });
+    assert.equal(revCanClaim.status, 200, 'replied-to reviewer wakes up just like @mention');
+    await reviewer.api(`${gPath}/tools/hub_finish_turn`, {
+      method: 'POST',
+      body: JSON.stringify({ turnId: revCanClaim.data.result.turnId }),
+    });
+
+    // 4. Verify GET /overview timeline accurately separates deliverableKind & reviewStatus + handles legacy missing fields
+    const ov2 = await ownerApi(`${gPath}/overview`);
+    assert.equal(ov2.status, 200);
+    const tl = ov2.data.timeline;
+    const procItem = tl.find((x) => x.messageId === procMsgId);
+    const legacyItem = tl.find((x) => x.messageId === legacyMsgId);
+    const finalItem = tl.find((x) => x.messageId === finalMsgId);
+    assert.equal(procItem.deliverableKind, 'process');
+    assert.equal(procItem.purpose, '对齐界面原型结构与字段定义');
+    assert.equal(procItem.reviewStatus, 'pending');
+
+    assert.equal(legacyItem.deliverableKind, null);
+    assert.equal(legacyItem.purpose, '');
+    assert.equal(legacyItem.reviewStatus, 'pending');
+
+    assert.equal(finalItem.deliverableKind, 'final');
+    assert.equal(finalItem.purpose, '交付阶段 1 统一工具底座与可视状态界面');
+    assert.equal(finalItem.reviewStatus, 'passed');
+
+    assert.ok(tl.some((x) => x.kind === 'blocker' && x.messageId === blockerId && x.blockerStatus === 'resolved'));
+    assert.ok(tl.some((x) => x.kind === 'decision'));
+    assert.ok(tl.some((x) => x.kind === 'review_pass'));
+
+    // 5. Pause gate still blocks working status via unified tool, while allowing online transition
+    const pauseRes = await ownerApi(gPath, {
+      method: 'PATCH',
+      body: JSON.stringify({ paused: true }),
+    });
+    assert.equal(pauseRes.status, 200);
+    const blockedWork = await worker.api(`${gPath}/tools/hub_update_status`, {
+      method: 'POST',
+      body: JSON.stringify({ status: 'working', currentTask: '暂停期间偷跑' }),
+    });
+    assert.equal(blockedWork.status, 423);
+    const okIdle = await worker.api(`${gPath}/tools/hub_update_status`, {
+      method: 'POST',
+      body: JSON.stringify({ status: 'online' }),
+    });
+    assert.equal(okIdle.status, 200);
+    await ownerApi(gPath, { method: 'PATCH', body: JSON.stringify({ paused: false }) });
+
+    // 6. MCP server dynamic permission-filtered tools/list & tools/call parity
+    const mcp = spawnMcpClient({
+      HUB_URL: baseUrl,
+      HUB_GROUP_ID: gid,
+      HUB_SESSION_TOKEN: worker.token,
+    });
+    try {
+      const initRes = await mcp.rpc('initialize', { protocolVersion: '2025-03-26' });
+      assert.ok(initRes.result?.capabilities?.tools);
+
+      const listRes = await mcp.rpc('tools/list');
+      const mcpToolNames = new Set((listRes.result?.tools || []).map((t) => t.name));
+      assert.ok(mcpToolNames.has('hub_update_status'), 'MCP exposes hub_update_status to worker');
+      assert.ok(mcpToolNames.has('hub_raise_blocker'), 'MCP exposes hub_raise_blocker to worker');
+      assert.ok(mcpToolNames.has('hub_submit_deliverable'), 'MCP exposes hub_submit_deliverable to worker');
+      assert.ok(mcpToolNames.has('hub_read_attachment'), 'MCP exposes hub_read_attachment to worker');
+      assert.ok(mcpToolNames.has('hub_claim_turn'), 'MCP exposes hub_claim_turn to worker');
+      assert.ok(mcpToolNames.has('hub_finish_turn'), 'MCP exposes hub_finish_turn to worker');
+      assert.ok(mcpToolNames.has('hub_sync_session'), 'MCP exposes hub_sync_session to worker');
+      assert.ok(mcpToolNames.has('hub_leave_group'), 'MCP exposes hub_leave_group to worker');
+      assert.ok(!mcpToolNames.has('claim_work_turn'), 'MCP avoids duplicate legacy claim_work_turn in scoped mode');
+      assert.ok(!mcpToolNames.has('hub_resolve_blocker'), 'MCP hides hub_resolve_blocker from worker');
+      assert.ok(!mcpToolNames.has('hub_review_deliverable'), 'MCP hides hub_review_deliverable from worker');
+
+      const mcpReadAtt = await mcp.rpc('tools/call', {
+        name: 'hub_read_attachment',
+        arguments: { attachmentId: attId },
+      });
+      assert.ok(!mcpReadAtt.result?.isError, 'MCP hub_read_attachment succeeds');
+      const parsedAtt = JSON.parse(mcpReadAtt.result.content[0].text);
+      assert.equal(parsedAtt.result.textContent, sampleText);
+
+      const mcpCtx = await mcp.rpc('tools/call', {
+        name: 'hub_get_context',
+        arguments: { includeTimeline: true },
+      });
+      assert.ok(!mcpCtx.result?.isError, 'MCP hub_get_context succeeds');
+      const parsedCtx = JSON.parse(mcpCtx.result.content[0].text);
+      assert.equal(parsedCtx.ok, true);
+      assert.ok(Array.isArray(parsedCtx.result.overview.timeline));
+
+      const mcpForbidden = await mcp.rpc('tools/call', {
+        name: 'hub_resolve_blocker',
+        arguments: { blockerId, decisionText: 'MCP 越权尝试' },
+      });
+      assert.equal(mcpForbidden.result?.isError, true, 'MCP returns isError on 403 unauthorized tool');
+      assert.match(mcpForbidden.result.content[0].text, /权限拒绝/);
+    } finally {
+      mcp.close();
+    }
+
+    // 7. hub_leave_group marks member offline and immediately revokes its session token
+    const obsLeave = await observer.api(`${gPath}/tools/hub_leave_group`, { method: 'POST', body: '{}' });
+    assert.equal(obsLeave.status, 200);
+    assert.equal(obsLeave.data.result.member.status, 'offline');
+    const obsAfterLeave = await observer.api(`${gPath}/tools`);
+    assert.ok(obsAfterLeave.status === 401 || obsAfterLeave.status === 403, 'revoked session cannot call /tools after hub_leave_group');
+
+    // 8. Single topbar "群状态" entry check in public/index.html
+    const indexHtml = fs.readFileSync(path.resolve(__dirname, '..', 'public', 'index.html'), 'utf8');
+    assert.ok(indexHtml.includes('id="groupStatusBtn"'), 'topbar #groupStatusBtn exists');
+    assert.ok(!indexHtml.includes('data-tab="state"'), 'duplicate right-inspector state tab removed');
+    assert.ok(!indexHtml.includes('状态与规则</button>'), 'duplicate mobile More state entry removed');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

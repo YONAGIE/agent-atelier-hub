@@ -982,7 +982,7 @@ function createHub({
     } else {
       lines.push('  （暂无额外主线红线）');
     }
-    lines.push(`- 本主线成员：${trackMembers.map((m) => `${m.name}${m.remark ? `(${m.remark})` : ''}[${m.roles.map((r) => ROLES[r]?.label || r).join('+')}|${m.status}${m.memberId !== 'owner' && m.persona ? `|说话风格:${String(m.persona).slice(0, 36)}` : ''}]`).join('、')}`);
+    lines.push(`- 本主线成员：${trackMembers.map((m) => `${m.name}${m.remark ? `(${m.remark})` : ''}[${m.roles.map((r) => ROLES[r]?.label || r).join('+')}|${m.status}${m.status === 'working' && m.currentTask ? `:${String(m.currentTask).slice(0, 48)}` : ''}${m.memberId !== 'owner' && m.persona ? `|说话风格:${String(m.persona).slice(0, 36)}` : ''}]`).join('、')}`);
     if (trackBlockers.length > 0) {
       lines.push(`- 待群主拍板卡点（${trackBlockers.length}）：`);
       for (const b of trackBlockers) lines.push(`  * #${b.id} (${b.senderName}): ${b.content}`);
@@ -1014,6 +1014,162 @@ function createHub({
     return [header, ...tracks.map((t) => buildTrackSummaryText(meta, t, members, state.attachments, openBlockers))].join('\n\n');
   }
 
+  const DELIVERABLE_KINDS = Object.freeze({
+    process: { id: 'process', label: '过程交付件' },
+    final: { id: 'final', label: '结果交付件' },
+  });
+
+  function summarizeBriefText(raw, maxLen = 96) {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (clean.length <= maxLen) return clean;
+    const firstBreak = clean.search(/[。！？\n]/);
+    if (firstBreak > 12 && firstBreak <= maxLen) return clean.slice(0, firstBreak + 1);
+    return `${clean.slice(0, maxLen - 1)}…`;
+  }
+
+  function buildGroupOverview(group, liveMembers = null) {
+    const meta = group.meta;
+    const state = group.state;
+    const members = Array.isArray(liveMembers) ? liveMembers : (group.members || []);
+    const messages = group.messages || [];
+    const memberById = new Map(members.map((m) => [m.memberId, m]));
+    const trackById = new Map((state.tracks || []).map((t) => [t.id, t]));
+    const evidenceByMsgId = new Map();
+    for (const trk of (state.tracks || [])) {
+      for (const ev of (trk.evidences || [])) {
+        const mid = Number(ev.messageId || String(ev.id || '').replace(/^ev_/, ''));
+        if (Number.isInteger(mid) && mid > 0) evidenceByMsgId.set(mid, ev);
+      }
+    }
+
+    const overviewMembers = members.map((m) => ({
+      memberId: m.memberId,
+      name: m.name,
+      avatar: m.avatar,
+      status: m.status || 'offline',
+      currentTask: m.status === 'working' ? String(m.currentTask || '') : '',
+      currentTaskUpdatedAt: m.status === 'working' ? (m.currentTaskUpdatedAt || null) : null,
+      remark: m.remark || '',
+      roles: [...(m.roles || [])],
+      trackId: m.trackId || null,
+      trackTitle: m.trackId ? (trackById.get(m.trackId)?.title || '') : '',
+      isHuman: Boolean(m.isHuman || m.clientType === 'human'),
+      isGroupAdmin: Boolean(m.isGroupAdmin),
+      clientType: m.clientType || 'agent',
+      lastSeenAt: m.lastSeenAt || null,
+    }));
+
+    const tracks = (state.tracks || []).map((t) => {
+      const openBlockers = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === t.id));
+      const trackMembers = overviewMembers.filter((m) => m.trackId === t.id || (m.memberId === 'owner' && state.tracks.length === 1));
+      return {
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        statusLabel: TASK_STATES[t.status]?.label || t.status,
+        goal: t.goal || '',
+        briefGoal: summarizeBriefText(t.goal || meta.description || '', 96),
+        nextStep: t.nextStep || '',
+        scope: t.scope || [],
+        nonScope: t.nonScope || [],
+        rules: t.rules || [],
+        currentTopicRound: t.currentTopicRound || 0,
+        maxTopicRounds: t.maxTopicRounds || 3,
+        currentTotalRound: t.currentTotalRound || 0,
+        totalRoundBudget: t.totalRoundBudget || t.maxTotalRounds || 20,
+        openBlockerCount: openBlockers.length,
+        members: trackMembers,
+      };
+    });
+
+    const timelineTypes = new Set(['deliverable', 'review_pass', 'review_reject', 'blocker', 'decision']);
+    const relevantMsgs = messages.filter((m) => timelineTypes.has(m.type));
+
+    const timeline = relevantMsgs.map((m, idx) => {
+      const liveMem = memberById.get(m.memberId);
+      const ev = evidenceByMsgId.get(m.id);
+      const deliverableKind = m.type === 'deliverable'
+        ? (m.deliverableKind === 'process' || m.deliverableKind === 'final'
+            ? m.deliverableKind
+            : (ev?.deliverableKind === 'process' || ev?.deliverableKind === 'final' ? ev.deliverableKind : null))
+        : null;
+      const purpose = m.type === 'deliverable'
+        ? String(m.purpose || ev?.purpose || '').trim()
+        : '';
+
+      let reviewStatus = null;
+      let reviewMessageId = null;
+      if (m.type === 'deliverable') {
+        reviewStatus = 'pending';
+        for (let j = idx + 1; j < relevantMsgs.length; j++) {
+          const next = relevantMsgs[j];
+          if (next.trackId && m.trackId && next.trackId !== m.trackId) continue;
+          if (next.type === 'deliverable' && (!next.replyTo || next.replyTo.id !== m.id)) break;
+          if (next.type === 'review_pass' || next.type === 'review_reject') {
+            if (!next.replyTo || next.replyTo.id === m.id || reviewStatus === 'pending') {
+              reviewStatus = next.type === 'review_pass' ? 'passed' : 'rejected';
+              reviewMessageId = next.id;
+              if (next.replyTo?.id === m.id) break;
+            }
+          }
+        }
+      }
+
+      const rawTs = String(m.createdAt || '');
+      const dateKey = /^\d{4}-\d{2}-\d{2}/.test(rawTs) ? rawTs.slice(0, 10) : '未知日期';
+      return {
+        id: `msg_${m.id}`,
+        messageId: m.id,
+        ts: rawTs,
+        dateKey,
+        trackId: m.trackId || null,
+        trackTitle: m.trackTitle || (m.trackId ? (trackById.get(m.trackId)?.title || '') : ''),
+        kind: m.type,
+        actorName: liveMem?.name || m.senderName || m.memberId,
+        actorMemberId: m.memberId,
+        actorAvatar: liveMem?.avatar || m.senderAvatar || null,
+        deliverableKind,
+        purpose,
+        reviewStatus,
+        reviewMessageId,
+        blockerStatus: m.type === 'blocker' ? (m.blockerStatus || 'open') : null,
+        blockerOptions: m.type === 'blocker' && Array.isArray(m.blockerOptions) ? m.blockerOptions : [],
+        resolutionNote: m.type === 'blocker' ? (m.resolutionNote || '') : '',
+        replyToId: m.replyTo?.id || null,
+        summary: summarizeBriefText(m.content || '', 140),
+        content: String(m.content || ''),
+        attachments: Array.isArray(m.attachments) ? m.attachments : [],
+        files: Array.isArray(ev?.files) ? ev.files : [],
+      };
+    });
+
+    const workingCount = overviewMembers.filter((m) => m.status === 'working').length;
+    const onlineCount = workingCount + overviewMembers.filter((m) => m.status === 'online').length;
+    return {
+      group: {
+        id: meta.id,
+        name: meta.name,
+        description: meta.description || '',
+        briefDescription: summarizeBriefText(meta.description || tracks[0]?.goal || '', 96),
+        paused: Boolean(meta.paused),
+        groupMode: meta.groupMode || 'open',
+      },
+      counts: {
+        members: overviewMembers.length,
+        online: onlineCount,
+        working: workingCount,
+        deliverables: timeline.filter((x) => x.kind === 'deliverable').length,
+        finalDeliverables: timeline.filter((x) => x.kind === 'deliverable' && x.deliverableKind === 'final').length,
+        processDeliverables: timeline.filter((x) => x.kind === 'deliverable' && x.deliverableKind === 'process').length,
+        openBlockers: messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open').length,
+      },
+      tracks,
+      members: overviewMembers,
+      timeline,
+    };
+  }
+
   function publicState(state) {
     const { agentTurns, ...visible } = state;
     return visible;
@@ -1033,7 +1189,11 @@ function createHub({
     const current = state.agentTurns?.[member.memberId];
     if (!current?.active) return false;
     current.active = false;
-    if (member.status === 'working') member.status = 'online';
+    if (member.status === 'working') {
+      member.status = 'online';
+      member.currentTask = '';
+      member.currentTaskUpdatedAt = null;
+    }
     return true;
   }
 
@@ -1074,6 +1234,8 @@ function createHub({
       group: { id: group.meta.id, name: group.meta.name, description: group.meta.description || '', groupMode: group.meta.groupMode, paused: Boolean(group.meta.paused) },
       member: {
         memberId: member.memberId, name: member.name, trackId: track?.id || null, status: member.status,
+        currentTask: member.status === 'working' ? String(member.currentTask || '') : '',
+        currentTaskUpdatedAt: member.status === 'working' ? (member.currentTaskUpdatedAt || null) : null,
         roles: [...member.roles], permissions: computePermissions(member.roles), remark: member.remark || '',
         persona: member.persona || '', replyMode: member.replyMode || 'auto',
       },
@@ -1490,6 +1652,8 @@ function createHub({
       replyMode: validateReplyMode(replyMode),
       sessionLabel: String(sessionLabel || '').trim(),
       status: initialStatus === 'offline' ? 'offline' : 'online',
+      currentTask: '',
+      currentTaskUpdatedAt: null,
       joinedAt: ts,
       lastSeenAt: ts,
     };
@@ -1628,12 +1792,27 @@ function createHub({
         changes.push(nextAdmin ? `将「${m.name}」设为本群管理员` : `取消了「${m.name}」的本群管理员身份`);
       }
     }
-    if (patch.status === 'working' && !isOwnerActor) checkWorkAccess(g, memberId, { turnId });
+    const hasTaskUpdate = patch.currentTask !== undefined;
+    const cleanTask = hasTaskUpdate
+      ? String(patch.currentTask || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200)
+      : undefined;
+    if ((patch.status === 'working' || (hasTaskUpdate && cleanTask)) && !isOwnerActor) {
+      checkWorkAccess(g, memberId, { turnId });
+    }
+    const ts = nowIso();
     if (['online', 'offline', 'working'].includes(patch.status)) {
       m.status = patch.status;
     }
+    if (m.status === 'working') {
+      if (hasTaskUpdate) {
+        m.currentTask = cleanTask;
+        m.currentTaskUpdatedAt = cleanTask ? ts : null;
+      }
+    } else if (hasTaskUpdate || patch.status === 'online' || patch.status === 'offline') {
+      m.currentTask = '';
+      m.currentTaskUpdatedAt = null;
+    }
 
-    const ts = nowIso();
     m.lastSeenAt = ts;
     members[idx] = m;
     writeJsonAtomic(membersPath(groupId), members);
@@ -1843,8 +2022,11 @@ function createHub({
       blockerOptions = null,
       attachmentIds = [],
       evidenceFiles = [],
+      deliverableKind = null,
+      purpose = '',
       nextStep = null,
       replyToId = null,
+      replyTo = null,
       turnId = null,
     }
   ) {
@@ -1865,6 +2047,17 @@ function createHub({
     const isGroupMgr = sender.memberId === 'owner' || Boolean(sender.isGroupAdmin);
     const allowedTypes = ['chat', 'command', 'deliverable', 'review_pass', 'review_reject', 'blocker', 'decision'];
     const msgType = allowedTypes.includes(type) ? type : 'chat';
+    let cleanDeliverableKind = null;
+    if (deliverableKind !== null && deliverableKind !== undefined && String(deliverableKind).trim() !== '') {
+      const normalizedKind = String(deliverableKind).trim().toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(DELIVERABLE_KINDS, normalizedKind)) {
+        throw Object.assign(new Error('deliverableKind 无效，仅支持 process（过程交付件）或 final（结果交付件）'), { status: 400 });
+      }
+      if (msgType === 'deliverable') cleanDeliverableKind = normalizedKind;
+    }
+    const cleanPurpose = msgType === 'deliverable'
+      ? String(purpose || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 240)
+      : '';
 
     // 解析消息所属主线 + 单人单主线互斥（禁止跨主线做活/验收，但允许跨主线沟通提问 chat！）
     const targetTrack = trackId
@@ -1959,15 +2152,28 @@ function createHub({
       }
     }
 
-    let replyTo = null;
-    if (replyToId != null && replyToId !== '') {
-      const orig = messages.find((m) => m.id === Number(replyToId));
+    let resolvedReplyTo = null;
+    const rawReplyId = replyToId != null && replyToId !== '' ? replyToId : (replyTo && typeof replyTo === 'object' ? replyTo.id : replyTo);
+    if (rawReplyId != null && rawReplyId !== '') {
+      const orig = messages.find((m) => m.id === Number(rawReplyId));
       if (orig) {
-        replyTo = {
+        resolvedReplyTo = {
           id: orig.id,
+          memberId: orig.memberId || null,
           senderName: orig.senderName,
           content: String(orig.content || '').replace(/\s+/g, ' ').trim().slice(0, 100),
         };
+        if (!Array.isArray(mentionMemberIds) && orig.memberId && orig.memberId !== 'system' && orig.memberId !== sender.memberId) {
+          const repliedMember = members.find((m) => m.memberId === orig.memberId);
+          if (repliedMember) {
+            if (!parsedMentionIds.includes(repliedMember.memberId)) {
+              parsedMentionIds.push(repliedMember.memberId);
+            }
+            if (repliedMember.name && !parsedMentions.includes(repliedMember.name)) {
+              parsedMentions.push(repliedMember.name);
+            }
+          }
+        }
       }
     }
 
@@ -1985,11 +2191,13 @@ function createHub({
       crossTrack: isCrossTrack,
       senderTrackTitle: isCrossTrack ? (state.tracks.find((t) => t.id === sender.trackId)?.title || '') : '',
       type: msgType,
+      ...(cleanDeliverableKind ? { deliverableKind: cleanDeliverableKind } : {}),
+      ...(cleanPurpose ? { purpose: cleanPurpose } : {}),
       contentFormat: format,
       content: text ? rawContent : (attachedRecords.length > 0 ? `[发送了 ${attachedRecords.length} 个附件]` : ''),
       mentions: parsedMentions,
       mentionMemberIds: parsedMentionIds,
-      replyTo,
+      replyTo: resolvedReplyTo,
       attachments: attachedRecords.map((a) => ({ id: a.id, name: a.name, isImage: a.isImage, size: a.size, mimeType: a.mimeType })),
       topicRound: targetTrack.currentTopicRound,
       maxTopicRounds: targetTrack.maxTopicRounds,
@@ -2013,22 +2221,42 @@ function createHub({
     const prevNextStep = targetTrack.nextStep;
     if (msgType === 'deliverable') {
       targetTrack.status = 'reviewing';
-      targetTrack.evidences.push({ id: `ev_${msg.id}`, ts, actor: sender.name, summary: text.slice(0, 200), files: evFiles, attachmentIds: attIds });
-      targetTrack.timeline.push({ ts, actor: sender.name, action: 'deliverable', detail: '提交交付物，进入「验收中」' });
+      targetTrack.evidences.push({
+        id: `ev_${msg.id}`,
+        messageId: msg.id,
+        ts,
+        actor: sender.name,
+        actorMemberId: sender.memberId,
+        deliverableKind: cleanDeliverableKind,
+        purpose: cleanPurpose,
+        summary: text.slice(0, 200),
+        files: evFiles,
+        attachmentIds: attIds,
+      });
+      const kindTag = cleanDeliverableKind ? DELIVERABLE_KINDS[cleanDeliverableKind].label : '交付物';
+      targetTrack.timeline.push({
+        ts,
+        messageId: msg.id,
+        actor: sender.name,
+        action: 'deliverable',
+        deliverableKind: cleanDeliverableKind,
+        purpose: cleanPurpose,
+        detail: `提交${kindTag}${cleanPurpose ? `（${cleanPurpose.slice(0, 60)}）` : ''}，进入「验收中」`,
+      });
       targetTrack.nextStep = nextStep ? String(nextStep) : '等待检查员核查交付物、主线规则与证据后给结论。';
     } else if (msgType === 'review_reject') {
       targetTrack.status = 'in_progress';
-      targetTrack.timeline.push({ ts, actor: sender.name, action: 'review_reject', detail: `检查打回：${text.slice(0, 120)}` });
+      targetTrack.timeline.push({ ts, messageId: msg.id, actor: sender.name, action: 'review_reject', detail: `检查打回：${text.slice(0, 120)}` });
       targetTrack.nextStep = nextStep ? String(nextStep) : '干活成员按检查意见与主线规则修复后重提。';
     } else if (msgType === 'review_pass') {
       targetTrack.status = 'awaiting_owner_accept';
-      targetTrack.evidences.push({ id: `ev_${msg.id}`, ts, actor: sender.name, summary: `验收通过：${text.slice(0, 200)}`, files: evFiles, attachmentIds: attIds });
-      targetTrack.timeline.push({ ts, actor: sender.name, action: 'review_pass', detail: '检查验收通过，进入「待群主终验」' });
+      targetTrack.evidences.push({ id: `ev_${msg.id}`, messageId: msg.id, ts, actor: sender.name, actorMemberId: sender.memberId, kind: 'review_pass', summary: `验收通过：${text.slice(0, 200)}`, files: evFiles, attachmentIds: attIds });
+      targetTrack.timeline.push({ ts, messageId: msg.id, actor: sender.name, action: 'review_pass', detail: '检查验收通过，进入「待群主终验」' });
       targetTrack.nextStep = nextStep ? String(nextStep) : '等待群主最终确认收尾。';
     } else if (msgType === 'blocker') {
       targetTrack.status = 'blocked';
       targetTrack.nextStep = nextStep ? String(nextStep) : blockerNextStep(msg.id);
-      targetTrack.timeline.push({ ts, actor: sender.name, action: 'blocker', detail: `触发卡点 #${msg.id}：${text.slice(0, 120)}` });
+      targetTrack.timeline.push({ ts, messageId: msg.id, actor: sender.name, action: 'blocker', detail: `触发卡点 #${msg.id}：${text.slice(0, 120)}` });
     } else if (nextStep) {
       targetTrack.nextStep = String(nextStep);
     }
@@ -2463,6 +2691,7 @@ function createHub({
     PERSONA_PRESETS,
     ROLES,
     TASK_STATES,
+    DELIVERABLE_KINDS,
     STOP_CONDITIONS,
     STYLE_GUIDE,
     normalizeRoles,
@@ -2477,6 +2706,7 @@ function createHub({
     updateGroupMeta,
     deleteGroup,
     buildStateSummaryText,
+    buildGroupOverview,
     publicState,
     getAgentContext,
     getWakeCutoff,

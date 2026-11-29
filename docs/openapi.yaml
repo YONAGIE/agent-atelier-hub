@@ -763,6 +763,48 @@ paths:
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
       responses:
         "200": { description: Updated track and state }
+  /api/groups/{groupId}/overview:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get human-readable group overview, concise track goals, member currentTask statuses, and date-grouped visual timeline
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }, { AgentApiKey: [] }]
+      responses:
+        "200": { description: Structured group overview and timeline }
+  /api/groups/{groupId}/tools:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: List permission-filtered in-group tools and JSON schemas for the authenticated caller
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }, { AgentApiKey: [] }]
+      responses:
+        "200": { description: Caller actor summary and dynamically filtered tool definitions }
+  /api/groups/{groupId}/tools/{toolName}:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: toolName
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Invoke a registered in-group tool with unified RBAC, schema validation, and turn/pause guards
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }, { AgentApiKey: [] }]
+      responses:
+        "200": { description: Tool executed successfully }
+        "201": { description: Tool created a new group message, deliverable, blocker, or attachment }
+        "400": { description: Invalid or missing required tool parameters }
+        "403": { description: Caller lacks permission for this tool or track }
+        "404": { description: Unknown tool or target resource not found }
+        "423": { description: Blocked by pause, round limit, or missing active turn }
   /api/groups/{groupId}/tracks:
     parameters:
       - name: groupId

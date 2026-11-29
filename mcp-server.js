@@ -12,7 +12,8 @@ const readline = require('readline');
 
 const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:3899').replace(/\/+$/, '');
 const AGENT_API_KEY = process.env.AGENT_API_KEY || '';
-const DEFAULT_SESSION_TOKEN = process.env.HUB_SESSION_TOKEN || '';
+const DEFAULT_SESSION_TOKEN = process.env.HUB_SESSION_TOKEN || process.env.HUB_BRIDGE_AUTH || '';
+const DEFAULT_GROUP_ID = process.env.HUB_GROUP_ID || '';
 const DEFAULT_TURN_ID = process.env.HUB_TURN_ID || '';
 const memberTokens = new Map();
 let memberAuthSupport;
@@ -121,10 +122,38 @@ const TOOLS = [
         name: { type: 'string' },
         remark: { type: 'string' },
         persona: { type: 'string' },
+        status: { type: 'string', enum: ['online', 'working', 'offline'] },
+        current_task: { type: 'string', description: '干活中时的当前一句话工作任务' },
         avatar_preset: { type: 'string' },
         avatar_path: { type: 'string' },
       },
       required: ['group_id', 'member_id'],
+    },
+  },
+  {
+    name: 'list_group_tools',
+    description: '从服务端拉取当前成员在指定群组中有权调用的动态工具清单（含用途说明、权限点与参数 Schema）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string', description: '群组 ID（若环境变量已设 HUB_GROUP_ID 可省略）' },
+        member_id: { type: 'string', description: '可选：多成员会话下指定成员 ID' },
+      },
+    },
+  },
+  {
+    name: 'call_group_tool',
+    description: '调用服务端统一注册的群内工具（如 hub_update_status、hub_raise_blocker、hub_resolve_blocker、hub_submit_deliverable、hub_review_deliverable 等），服务端统一校验权限、参数与轮次门禁。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string', description: '群组 ID（若环境变量已设 HUB_GROUP_ID 可省略）' },
+        tool_name: { type: 'string', description: '服务端工具名（由 list_group_tools 返回）' },
+        arguments: { type: 'object', description: '传给目标工具的参数对象' },
+        member_id: { type: 'string', description: '可选：成员 ID' },
+        turn_id: { type: 'string', description: '可选：本轮准入返回的 turnId' },
+      },
+      required: ['tool_name'],
     },
   },
   {
@@ -235,6 +264,15 @@ const TOOLS = [
           type: 'array',
           items: { type: 'string' },
           description: '交付或验收涉及的改动文件路径或验证证据',
+        },
+        deliverable_kind: {
+          type: 'string',
+          enum: ['process', 'final'],
+          description: '当 type="deliverable" 时标注交付类型：process（过程交付件）或 final（结果交付件）',
+        },
+        purpose: {
+          type: 'string',
+          description: '当 type="deliverable" 时填写一句话交付目的',
         },
         attachment_ids: {
           type: 'array',
@@ -410,7 +448,39 @@ async function callTool(name, args = {}) {
           name: args.name,
           remark: args.remark,
           persona: args.persona,
+          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.current_task !== undefined ? { currentTask: args.current_task } : {}),
           ...(avatar !== undefined ? { avatar } : {}),
+        }),
+      });
+    }
+
+    case 'list_group_tools': {
+      const groupId = args.group_id || DEFAULT_GROUP_ID;
+      if (!groupId) throw new Error('请指定 group_id 或设置 HUB_GROUP_ID');
+      const qs = args.member_id ? `?memberId=${encodeURIComponent(args.member_id)}` : '';
+      return hubFetch(`/api/groups/${encodeURIComponent(groupId)}/tools${qs}`, {
+        headers: args.member_id ? authenticatedMember(groupId, args.member_id) : {},
+      });
+    }
+
+    case 'call_group_tool': {
+      const groupId = args.group_id || DEFAULT_GROUP_ID;
+      if (!groupId) throw new Error('请指定 group_id 或设置 HUB_GROUP_ID');
+      const toolName = String(args.tool_name || '').trim();
+      if (!toolName) throw new Error('缺少 tool_name');
+      const turnId = args.turn_id || DEFAULT_TURN_ID;
+      const memberId = args.member_id;
+      const headers = {
+        ...(memberId ? authenticatedMember(groupId, memberId, turnId) : (turnId ? { 'X-Hub-Turn-Id': turnId } : {})),
+      };
+      return hubFetch(`/api/groups/${encodeURIComponent(groupId)}/tools/${encodeURIComponent(toolName)}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          ...(memberId ? { memberId } : {}),
+          ...(turnId ? { turnId } : {}),
+          arguments: args.arguments || {},
         }),
       });
     }
@@ -477,6 +547,8 @@ async function callTool(name, args = {}) {
           type: args.type || 'chat',
           blockerOptions: args.blocker_options,
           evidenceFiles: args.evidence_files,
+          ...(args.deliverable_kind !== undefined ? { deliverableKind: args.deliverable_kind } : {}),
+          ...(args.purpose !== undefined ? { purpose: args.purpose } : {}),
           attachmentIds: args.attachment_ids,
           nextStep: args.next_step,
         }),
@@ -550,8 +622,53 @@ async function callTool(name, args = {}) {
       );
 
     default:
+      if (String(name || '').startsWith('hub_')) {
+        const groupId = args.group_id || args.groupId || DEFAULT_GROUP_ID;
+        if (!groupId) throw new Error('调用群工具需要 group_id 或环境变量 HUB_GROUP_ID');
+        const turnId = args.turn_id || args.turnId || DEFAULT_TURN_ID;
+        const memberId = args.member_id || args.memberId || null;
+        const cleanArgs = { ...args };
+        delete cleanArgs.group_id;
+        delete cleanArgs.groupId;
+        const headers = memberId
+          ? authenticatedMember(groupId, memberId, turnId)
+          : (turnId ? { 'X-Hub-Turn-Id': turnId } : {});
+        return hubFetch(`/api/groups/${encodeURIComponent(groupId)}/tools/${encodeURIComponent(name)}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            ...(memberId ? { memberId } : {}),
+            ...(turnId ? { turnId } : {}),
+            arguments: cleanArgs,
+          }),
+        });
+      }
       throw new Error(`未知工具: ${name}`);
   }
+}
+
+const SCOPED_LIFECYCLE_TOOL_NAMES = new Set([
+  'wait_for_messages',
+]);
+
+async function listEffectiveTools() {
+  if (DEFAULT_SESSION_TOKEN && DEFAULT_GROUP_ID) {
+    try {
+      const data = await hubFetch(`/api/groups/${encodeURIComponent(DEFAULT_GROUP_ID)}/tools`);
+      const dynamicTools = Array.isArray(data.tools)
+        ? data.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            inputSchema: t.inputSchema || { type: 'object', properties: {} },
+          }))
+        : [];
+      const lifecycle = TOOLS.filter((t) => SCOPED_LIFECYCLE_TOOL_NAMES.has(t.name));
+      return [...dynamicTools, ...lifecycle];
+    } catch (err) {
+      logErr(`dynamic tools/list failed, falling back to static tools: ${err.message}`);
+    }
+  }
+  return TOOLS;
 }
 
 async function handleRpc(msg) {
@@ -574,7 +691,8 @@ async function handleRpc(msg) {
       return;
     }
     if (method === 'tools/list') {
-      return writeOut({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+      const tools = await listEffectiveTools();
+      return writeOut({ jsonrpc: '2.0', id, result: { tools } });
     }
     if (method === 'tools/call') {
       const result = await callTool(params.name, params.arguments || {});

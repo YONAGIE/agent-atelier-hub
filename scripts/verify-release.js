@@ -47,6 +47,7 @@ const REQUIRED_FILES = [
   'public/vendor/highlight-11.12.0.LICENSE.txt',
   'src/worker.js',
   'src/routes.js',
+  'src/tool-registry.js',
   'src/storage.js',
   'src/auth-crypto.js',
   'src/github-sync.js',

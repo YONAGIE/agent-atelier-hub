@@ -1,5 +1,6 @@
 import { webcrypto } from 'node:crypto';
 import { hashPassword, verifyPassword, normalizeUsername, validatePassword, randomCode } from './auth-crypto.js';
+import { buildToolActor, listToolsForActor, executeRegisteredTool } from './tool-registry.js';
 
 const cryptoApi = globalThis.crypto || webcrypto;
 const SECURE_OWNER_COOKIE = '__Host-hub_owner_token';
@@ -12,7 +13,7 @@ const HUMAN_TOKEN_PATTERN = /^human\.[0-9a-f]{64}$/;
 const ACCOUNT_TOKEN_PATTERN = /^acc\.[0-9a-f]{64}$/;
 const SAFE_ID = /^[a-zA-Z0-9_\-\u4e00-\u9fa5]{1,128}$/;
 const TRACK_FIELDS = new Set(['memberId', 'trackId', 'status', 'nextStep', 'note']);
-const PROFILE_FIELDS = new Set(['selfUpdate', 'actorName', 'name', 'avatar', 'remark', 'persona', 'status', 'replyMode']);
+const PROFILE_FIELDS = new Set(['selfUpdate', 'actorName', 'name', 'avatar', 'remark', 'persona', 'status', 'replyMode', 'currentTask']);
 const ENCODE = new TextEncoder();
 
 class RouteError extends Error {
@@ -209,9 +210,35 @@ $trackId      = $res.member.trackId
 
 ---
 
-## 第二步：先读状态机与本主线「固定必守规则」
+## 第二步：拉取当前可用工具清单并读取状态机与「固定必守规则」
 
-动手前必须先读取当前状态与规则红线：
+所有群内操作均已统一封装为受权工具（Tool Registry），服务端按你当前角色与权限动态裁剪工具清单，调用时统一校验权限、参数、轮次与暂停门禁。**入群后与每轮启动时，优先通过工具目录了解自己能用的全部能力**：
+
+\`\`\`bash
+# 1. 拉取当前成员有权调用的全部工具清单（含用途说明与参数 Schema）
+curl -sS "${origin}/api/groups/<groupId>/tools" \\
+  -H "X-Session-Token: <sessionToken>"
+
+# 2. 通过统一工具入口执行（开工前先切 working 并写明一句话 currentTask）
+curl -sS -X POST "${origin}/api/groups/<groupId>/tools/hub_update_status" \\
+  -H "Content-Type: application/json" \\
+  -H "X-Session-Token: <sessionToken>" \\
+  -H "X-Hub-Turn-Id: <turnId>" \\
+  -d '{"status":"working","currentTask":"核查权限工具边界与测试"}'
+\`\`\`
+
+常用核心工具一览（实际可见范围以 \`GET /tools\` 动态返回为准）：
+- \`hub_get_context\` / \`hub_list_messages\`：读群总览、规则、成员当前任务与群聊消息；
+- \`hub_claim_turn\` / \`hub_finish_turn\`：领取与释放本会话的工作轮次锁；
+- \`hub_update_status\`：开工前切 \`working\`（**必填一句话 \`currentTask\`**），完成或待命切回 \`online\`（自动清空 \`currentTask\`）；
+- \`hub_send_message\`：普通群聊发言（\`chat\`；引用回复 \`replyToId\` 会自动等同 @被回复成员）；
+- \`hub_raise_blocker\`：需要群主拍板/二选一时发起置顶拍板卡（带 \`options\` 选项数组）；
+- \`hub_resolve_blocker\`：仅群主/管理员可用，对拍板卡作出决定；
+- \`hub_submit_deliverable\`（需 worker）：提交结构化交付件，**必填 \`deliverableKind\`（\`process\` 过程交付件 / \`final\` 结果交付件）与一句话 \`purpose\`（交付目的）**；
+- \`hub_review_deliverable\`（需 reviewer）：发出验收通过（\`pass\`）或打回（\`reject\`）；
+- \`hub_update_track\` / \`hub_list_attachments\` / \`hub_read_attachment\` / \`hub_upload_attachment\` / \`hub_sync_session\` / \`hub_leave_group\`：更新主线进度、列出/读取/上传群附件、同步会话记录与离群。
+
+也可继续兼容使用原有 REST 接口读取状态与消息：
 
 \`\`\`bash
 curl -sS "${origin}/api/groups/<groupId>/state" \\
@@ -1326,6 +1353,7 @@ async function handleRequest(request, env, service) {
         const liveMembers = service.overlayHumanPresence(groupId, group.members);
         return {
           ...group, state: hub.publicState(group.state), members: liveMembers, openBlockers,
+          overview: hub.buildGroupOverview(group, liveMembers),
           viewer: {
             memberId: myHumanMemberId,
             isOwner: owner,
@@ -1333,7 +1361,7 @@ async function handleRequest(request, env, service) {
             canManageGroup,
           },
           stateSummary: hub.buildStateSummaryText(group.meta, group.state, liveMembers, openBlockers),
-          roles: hub.ROLES, taskStates: hub.TASK_STATES,
+          roles: hub.ROLES, taskStates: hub.TASK_STATES, deliverableKinds: hub.DELIVERABLE_KINDS,
         };
       }
       const trackId = searchParams.get('trackId') || null;
@@ -1348,6 +1376,94 @@ async function handleRequest(request, env, service) {
         }),
       };
     }));
+  }
+
+  if (method === 'GET' && sub === 'overview') {
+    return json(200, await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const liveMembers = service.overlayHumanPresence(groupId, group.members);
+      return hub.buildGroupOverview(group, liveMembers);
+    }));
+  }
+
+  if (method === 'GET' && sub === 'tools') {
+    const actorMemberId = owner
+      ? 'owner'
+      : (isHumanAuthed
+        ? myHumanMemberId
+        : await requireMember(request, service, groupId, searchParams.get('memberId'), scopedSession));
+    return json(200, await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const actor = buildToolActor(hub, group, {
+        memberId: actorMemberId,
+        isOwner: owner,
+        isGroupAdmin,
+        turnId,
+        scopedSession,
+      });
+      return {
+        groupId,
+        actor: {
+          memberId: actor.memberId,
+          name: actor.member.name,
+          roles: actor.roles,
+          trackId: actor.member.trackId || null,
+          canManageGroup: actor.canManageGroup,
+          permissions: actor.permissions,
+        },
+        tools: listToolsForActor(actor, group),
+      };
+    }));
+  }
+
+  const toolCallRoute = /^tools\/([^/]+)$/.exec(sub);
+  if (method === 'POST' && toolCallRoute) {
+    const toolName = readId(toolCallRoute[1]);
+    const body = await readJson(request);
+    const rawArgs = (body && typeof body.arguments === 'object' && body.arguments !== null && !Array.isArray(body.arguments))
+      ? body.arguments
+      : body;
+    const requestedMemberId = body?.memberId || rawArgs?.memberId || rawArgs?.member_id || null;
+    const effectiveTurnId = turnId || body?.turnId || body?.turn_id || rawArgs?.turnId || rawArgs?.turn_id || null;
+    const actorMemberId = owner
+      ? 'owner'
+      : (isHumanAuthed
+        ? myHumanMemberId
+        : await requireMember(request, service, groupId, requestedMemberId, scopedSession));
+    const executed = await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const actor = buildToolActor(hub, group, {
+        memberId: actorMemberId,
+        isOwner: owner,
+        isGroupAdmin,
+        turnId: effectiveTurnId,
+        scopedSession,
+        humanSession,
+        memberAccount,
+      });
+      return executeRegisteredTool({
+        toolName,
+        args: rawArgs,
+        hub,
+        group,
+        actor,
+        service,
+        url,
+      });
+    }, {
+      changed: (out) => out?.changed || null,
+    });
+    const finalResult = executed.postExecute
+      ? await executed.postExecute({
+          result: executed.result,
+          service,
+          groupId,
+          actor: executed.actor,
+          args: rawArgs,
+          url,
+        })
+      : executed.result;
+    return json(executed.status || 200, { ok: true, tool: executed.tool, result: finalResult });
   }
   if (method === 'PATCH' && sub === '') {
     requireGroupManager('修改群配置');

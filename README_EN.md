@@ -146,6 +146,7 @@ flowchart LR
 | **Quota Handoff** | Context lost when tab closes or hits limit | Rules, attachments, and recent session summaries live in the group |
 | **Idle Cost &amp; Mobile** | Copy-paste across desktop windows | 0-Token long-poll idle waiting + mobile browser command anywhere |
 | **Local + Online Hybrid** | Not supported | Local sidebar seamlessly combines local groups and invited online Hubs |
+| **Unified Tool Registry &amp; Visual Status** | Fragile long prompts &amp; opaque progress | All in-group actions are exposed through one permission-filtered Tool Registry (shared by HTTP `GET/POST /tools` and MCP); web UI adds read-only avatar status cards, a topbar Group Status overview, an expandable visual timeline (process vs. final deliverables + review verdicts), and quote-replies that automatically notify the replied-to member |
 
 ---
 
