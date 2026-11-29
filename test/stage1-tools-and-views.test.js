@@ -232,13 +232,15 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
     assert.equal(ownerCmd.status, 201);
     const cmdId = ownerCmd.data.result.message.id;
 
-    // Claim turn via unified tool hub_claim_turn
+    // Claim turn via unified tool hub_claim_turn -> immediately populates readable initial currentTask!
     const claim = await worker.api(`${gPath}/tools/hub_claim_turn`, {
       method: 'POST',
       body: JSON.stringify({ sourceMessageId: cmdId }),
     });
     assert.equal(claim.status, 200);
     const turnId = claim.data.result.turnId;
+    assert.equal(claim.data.result.agentContext.member.status, 'working');
+    assert.match(claim.data.result.agentContext.member.currentTask, new RegExp(`#${cmdId}`), 'claimTurn initializes readable currentTask immediately');
 
     // hub_update_status requires non-empty currentTask when status === 'working'
     const missingTask400 = await worker.api(`${gPath}/tools/hub_update_status`, {
@@ -574,7 +576,77 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
     const obsAfterLeave = await observer.api(`${gPath}/tools`);
     assert.ok(obsAfterLeave.status === 401 || obsAfterLeave.status === 403, 'revoked session cannot call /tools after hub_leave_group');
 
-    // 8. Single topbar "群状态" entry check in public/index.html
+    // 8. hub-bridge --control-stdio supports tools, status (with currentTask via hub_update_status), and generic tool calls
+    const bridgeCmdMsg = await ownerApi(`${gPath}/tools/hub_send_message`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'command', content: '@干活手-Codex 验证控制端写 currentTask' }),
+    });
+    assert.equal(bridgeCmdMsg.status, 201);
+    const bridgeCmdId = bridgeCmdMsg.data.result.message.id;
+
+    const bridgePath = path.resolve(__dirname, '..', 'hub-bridge.js');
+    const ctrlChild = spawn(process.execPath, [
+      bridgePath,
+      '--hub', baseUrl,
+      '--group', gid,
+      '--control-stdio',
+    ], {
+      env: { ...process.env, HUB_SESSION_TOKEN: worker.token },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const ctrlRl = readline.createInterface({ input: ctrlChild.stdout });
+    const nextEvent = () => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('control-stdio timeout')), 10000);
+      ctrlRl.once('line', (line) => { clearTimeout(timer); resolve(JSON.parse(line)); });
+    });
+    try {
+      const readyEv = await nextEvent();
+      assert.equal(readyEv.phase, 'control-ready');
+      assert.ok(readyEv.actions.includes('tools'));
+      assert.ok(readyEv.actions.includes('tool'));
+
+      ctrlChild.stdin.write(JSON.stringify({ action: 'tools' }) + '\n');
+      const toolsEv = await nextEvent();
+      assert.equal(toolsEv.phase, 'tools');
+      assert.ok(toolsEv.tools.some((t) => t.name === 'hub_update_status'));
+      assert.ok(!toolsEv.tools.some((t) => t.name === 'hub_resolve_blocker'));
+
+      ctrlChild.stdin.write(JSON.stringify({ action: 'claim', sourceMessageId: bridgeCmdId }) + '\n');
+      const claimEv = await nextEvent();
+      assert.equal(claimEv.phase, 'claim');
+      assert.ok(claimEv.turnId);
+
+      ctrlChild.stdin.write(JSON.stringify({
+        action: 'status',
+        status: 'working',
+        currentTask: '桌面控制端已写入本轮具体任务',
+      }) + '\n');
+      const statusEv = await nextEvent();
+      assert.equal(statusEv.phase, 'profile');
+      assert.equal(statusEv.tool, 'hub_update_status');
+      assert.equal(statusEv.member.status, 'working');
+      assert.equal(statusEv.member.currentTask, '桌面控制端已写入本轮具体任务');
+
+      ctrlChild.stdin.write(JSON.stringify({
+        action: 'tool',
+        tool: 'hub_get_context',
+        arguments: {},
+      }) + '\n');
+      const ctxEv = await nextEvent();
+      assert.equal(ctxEv.phase, 'tool');
+      assert.equal(ctxEv.tool, 'hub_get_context');
+      assert.equal(ctxEv.result.agentContext.member.currentTask, '桌面控制端已写入本轮具体任务');
+
+      ctrlChild.stdin.write(JSON.stringify({ action: 'finish' }) + '\n');
+      const finEv = await nextEvent();
+      assert.equal(finEv.phase, 'finish');
+      assert.equal(finEv.finished, true);
+    } finally {
+      try { ctrlRl.close(); } catch {}
+      try { ctrlChild.kill(); } catch {}
+    }
+
+    // 9. Single topbar "群状态" entry check in public/index.html
     const indexHtml = fs.readFileSync(path.resolve(__dirname, '..', 'public', 'index.html'), 'utf8');
     assert.ok(indexHtml.includes('id="groupStatusBtn"'), 'topbar #groupStatusBtn exists');
     assert.ok(!indexHtml.includes('data-tab="state"'), 'duplicate right-inspector state tab removed');

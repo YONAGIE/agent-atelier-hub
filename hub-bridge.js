@@ -472,12 +472,12 @@ function resolveWakeArgs(opts, turn, promptText) {
 function buildWakePrompt(groupId, messages, turn) {
   const lines = [
     `[Agent Atelier Hub 自动唤醒] 协作群「${groupId}」收到新消息，请严格按 /skill.md 纪律处理：`,
-    '1. 先调用 GET /messages（会自动标记已读）和 GET /state 核对全群最新上下文、固定必守规则与暂停状态；',
+    '1. 先调用 GET /tools（核对当前受权工具清单）、GET /messages（自动标已读）和 GET /state 核对全群最新上下文、固定必守规则与暂停状态；',
     '2. 使用本进程环境的 HUB_SESSION_TOKEN（若被客户端默认敏感词过滤则改读 HUB_BRIDGE_AUTH）作为 X-Session-Token，同时将 HUB_TURN_ID 作为 X-Hub-Turn-Id 随写请求发送。严禁显示凭证。',
-    '3. 在当前主线处理并汇报；下一步需要群主决定时提交 blocker 拍板卡，已有卡片就复用。',
+    '3. 开工前先调 POST /tools/hub_update_status 传入 {"status":"working","currentTask":"一句话当前工作任务"} 更新状态卡；提交交付优先用 POST /tools/hub_submit_deliverable（必填 deliverableKind: "process"|"final" 与一句话 purpose）；需要群主决定时调 POST /tools/hub_raise_blocker（已有卡片就复用）。',
     '4. 【Windows 发中文防乱码】在 PowerShell 执行 `@\'...\'@ | node` 前，命令首行必须加 `$OutputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);`（或 `Invoke-RestMethod` 传 `-Body ([Text.Encoding]::UTF8.GetBytes($json))`），严禁省略导致中文变 ???。',
     `5. 本轮只处理消息 #${turn.sourceMessageId} 触发的工作。较早消息仅供参考。canStart 表示是否可以领取新一轮。`,
-    '6. 汇报及同步精简会话记录后直接结束本轮。桥接会等前台进程退出后释放回合并继续静默监听。',
+    '6. 汇报及同步精简会话记录后直接结束本轮。桥接会等前台进程退出后释放回合并自动切回在线待命、清空当前任务并继续静默监听。',
     '',
     '服务端签发回合时的群设置与主线状态（以随后 GET /state 为准）：',
     JSON.stringify(turn.agentContext),
@@ -571,13 +571,14 @@ function startStdioControl(opts, token, runtime) {
     console.log(JSON.stringify(value).split(token).join('[redacted]'));
   }
 
-  async function request(suffix, { accept = 'application/json', body, method } = {}) {
+  async function request(suffix, { accept = 'application/json', body, method, turnId } = {}) {
     const rawMethod = (method || (body ? 'POST' : 'GET')).toUpperCase();
     const tunnel = rawMethod === 'PATCH' || rawMethod === 'DELETE';
     const headers = { Accept: accept, 'X-Session-Token': token };
     if (body) headers['Content-Type'] = 'application/json';
     if (tunnel) headers['X-HTTP-Method-Override'] = rawMethod;
-    if (rawMethod !== 'GET' && runtime.turnId) headers['X-Hub-Turn-Id'] = runtime.turnId;
+    const effectiveTurnId = (typeof turnId === 'string' && turnId) ? turnId : runtime.turnId;
+    if (rawMethod !== 'GET' && effectiveTurnId) headers['X-Hub-Turn-Id'] = effectiveTurnId;
     const response = await fetch(base + suffix, {
       method: tunnel ? 'POST' : rawMethod,
       headers,
@@ -773,9 +774,11 @@ function startStdioControl(opts, token, runtime) {
     if (attachmentIds.length > 0) body.attachmentIds = attachmentIds;
     if (Array.isArray(command.evidenceFiles) && command.evidenceFiles.length) body.evidenceFiles = command.evidenceFiles.map(String);
     if (Array.isArray(command.blockerOptions) && command.blockerOptions.length) body.blockerOptions = command.blockerOptions.map(String);
+    if (typeof command.deliverableKind === 'string' && command.deliverableKind.trim()) body.deliverableKind = command.deliverableKind.trim();
+    if (typeof command.purpose === 'string' && command.purpose.trim()) body.purpose = command.purpose.trim();
     if (Number.isSafeInteger(command.replyToId) && command.replyToId > 0) body.replyToId = command.replyToId;
     if (typeof command.trackId === 'string' && command.trackId) body.trackId = command.trackId;
-    const response = await request('/messages', { body });
+    const response = await request('/messages', { body, turnId: command.turnId });
     const result = await response.json();
     emit({ phase: 'report', status: response.status, type: msgType, messageId: result.message?.id, attachmentIds });
   }
@@ -790,16 +793,55 @@ function startStdioControl(opts, token, runtime) {
   }
 
   async function updateProfile(command) {
+    const hasProfileEdit = (typeof command.name === 'string' && command.name.trim())
+      || typeof command.remark === 'string'
+      || (typeof command.persona === 'string' && command.persona.trim())
+      || command.avatar !== undefined;
+    const statusArgs = {};
+    if (typeof command.status === 'string' && ['working', 'online', 'offline'].includes(command.status)) statusArgs.status = command.status;
+    if (typeof command.currentTask === 'string') statusArgs.currentTask = command.currentTask;
+    if (typeof command.replyMode === 'string' && command.replyMode) statusArgs.replyMode = command.replyMode;
+
+    if (command.action === 'status' && !hasProfileEdit) {
+      try {
+        const response = await request('/tools/hub_update_status', { body: statusArgs, turnId: command.turnId });
+        const result = await response.json();
+        emit({ phase: 'profile', tool: 'hub_update_status', member: result.result?.member || result.member });
+        return;
+      } catch (err) {
+        if (!/HTTP 404/.test(String(err?.message || ''))) throw err;
+      }
+    }
+
     const memberId = await resolveSelfId();
-    const body = { selfUpdate: true };
-    if (typeof command.status === 'string' && ['working', 'online', 'offline'].includes(command.status)) body.status = command.status;
+    const body = { selfUpdate: true, ...statusArgs };
     if (typeof command.name === 'string' && command.name.trim()) body.name = command.name.trim();
     if (typeof command.remark === 'string') body.remark = command.remark;
     if (typeof command.persona === 'string' && command.persona.trim()) body.persona = command.persona.trim();
     if (command.avatar !== undefined) body.avatar = command.avatar;
-    const response = await request('/members/' + encodeURIComponent(memberId), { method: 'PATCH', body });
+    const response = await request('/members/' + encodeURIComponent(memberId), { method: 'PATCH', body, turnId: command.turnId });
     const result = await response.json();
     emit({ phase: 'profile', member: result.member });
+  }
+
+  async function listTools() {
+    const response = await request('/tools');
+    const result = await response.json();
+    emit({ phase: 'tools', actor: result.actor || null, tools: result.tools || [] });
+  }
+
+  async function callRegisteredTool(command) {
+    const toolName = String(command.tool || command.toolName || '').trim();
+    if (!toolName || !/^[a-zA-Z0-9_-]{1,128}$/.test(toolName)) throw new Error('请提供有效的 tool 名称');
+    const toolArgs = (command.arguments && typeof command.arguments === 'object' && !Array.isArray(command.arguments))
+      ? command.arguments
+      : (command.args && typeof command.args === 'object' && !Array.isArray(command.args) ? command.args : {});
+    const response = await request('/tools/' + encodeURIComponent(toolName), {
+      body: { arguments: toolArgs },
+      turnId: command.turnId,
+    });
+    const result = await response.json();
+    emit({ phase: 'tool', tool: toolName, status: response.status, result: result.result ?? result });
   }
 
   async function updateTrackProgress(command) {
@@ -865,6 +907,12 @@ function startStdioControl(opts, token, runtime) {
         case 'profile':
           await updateProfile(command);
           break;
+        case 'tools':
+          await listTools();
+          break;
+        case 'tool':
+          await callRegisteredTool(command);
+          break;
         case 'track':
           await updateTrackProgress(command);
           break;
@@ -875,11 +923,11 @@ function startStdioControl(opts, token, runtime) {
           await leaveGroupNow();
           break;
         default:
-          throw new Error('未知桥接命令，支持：read / claim / finish / download / upload / report / status / profile / track / session / leave');
+          throw new Error('未知桥接命令，支持：read / claim / finish / download / upload / report / status / profile / tools / tool / track / session / leave');
       }
     }).catch(error => emit({ phase: 'control-error', reason: error.message }));
   });
-  emit({ phase: 'control-ready', autoWake: false, actions: ['attach', 'read', 'claim', 'finish', 'download', 'upload', 'report', 'status', 'profile', 'track', 'session', 'leave'] });
+  emit({ phase: 'control-ready', autoWake: false, actions: ['attach', 'read', 'claim', 'finish', 'download', 'upload', 'report', 'status', 'profile', 'tools', 'tool', 'track', 'session', 'leave'] });
   return new Promise(resolve => input.once('close', () => queue.then(resolve)));
 }
 

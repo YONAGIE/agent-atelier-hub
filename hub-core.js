@@ -1368,6 +1368,13 @@ function createHub({
     if (runsWork) {
       const member = group.members.find((item) => item.memberId === memberId);
       member.status = 'working';
+      if (!member.currentTask) {
+        const preview = String(source.content || '').replace(/\s+/g, ' ').trim();
+        member.currentTask = preview
+          ? `响应 #${sourceMessageId}：${preview.slice(0, 56)}${preview.length > 56 ? '…' : ''}`
+          : `处理群消息 #${sourceMessageId}`;
+        member.currentTaskUpdatedAt = ts;
+      }
       member.lastSeenAt = ts;
       writeJsonAtomic(membersPath(groupId), group.members);
     }
