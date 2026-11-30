@@ -191,7 +191,7 @@ function servePublicFile(pathname, res, extraHeaders = {}) {
   const contentType = MIME_TYPES[ext] || 'application/octet-stream';
   res.writeHead(200, {
     'Content-Type': contentType,
-    'Cache-Control': rel.startsWith('vendor/') ? 'public, max-age=86400' : 'no-cache',
+    'Cache-Control': rel.startsWith('vendor/') ? 'public, max-age=86400' : (rel === 'hub-bridge.js' ? 'no-store' : 'no-cache'),
     'X-Content-Type-Options': 'nosniff',
     ...extraHeaders,
   });
@@ -205,11 +205,13 @@ async function createHubServer(options = {}) {
   if (options.agentApiKey !== undefined) env.AGENT_API_KEY = options.agentApiKey;
 
   const dataDir = options.dataDir || env.HUB_DATA_DIR || path.join(__dirname, 'data');
+  const bridgeScriptPath = options.bridgeScriptPath ? path.resolve(options.bridgeScriptPath) : null;
   const service = new NodeHubService({
     dataDir,
     env,
     githubOptions: options.githubOptions || {},
     localBootstrap: Boolean(options.localBootstrap),
+    bridgeScriptPath,
   });
 
   const server = http.createServer(async (req, res) => {
@@ -264,6 +266,19 @@ async function createHubServer(options = {}) {
         extraHeaders['Set-Cookie'] = `hub_local_bootstrap=${bootTok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=900`;
         extraHeaders['Cache-Control'] = 'no-store';
       }
+    }
+    if (urlObj.pathname === '/hub-bridge.js' && bridgeScriptPath && fs.existsSync(bridgeScriptPath)) {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      if (method === 'HEAD') {
+        res.end();
+      } else {
+        fs.createReadStream(bridgeScriptPath).pipe(res);
+      }
+      return;
     }
     servePublicFile(urlObj.pathname, res, extraHeaders);
   });

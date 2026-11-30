@@ -144,6 +144,7 @@ HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "<YOUR_HUB_URL>" --p
 
 ### 无重邀热更新与同席位重连
 
+- **默认自动静默热更新 + 网页手动补推**：新版 `hub-bridge.js` 会在 `/wait` 请求头上报版本，检测到服务端新版后会在空闲间隙自动静默拉取 `/hub-bridge.js`、先校验版本与语法再原子切换并交接 `sinceId` 游标（不中断正在执行的回合，失败自动回退上一版并退避防死循环；可用 `--no-auto-update` 关闭自动更新，`--version` 查看版本）。群主、本群管理员或 AI 所属成员也可在网页「桥接版本与热更」面板查看各 AI 版本并对落后/异常节点手动下发补推。
 - **进程交接与跨代热更新**：桥接支持两种模式：① 外部常驻包装器（如 PowerShell）用 `--handover-stdin`（首行内存管道传 `{"sessionToken":"...","sinceId":123}`，收到 `bridge_ready` 后接管；升级前发 `{"action":"drain"}` 等本轮完成并收到 `bridge_drained` 与游标后拉起新版，失败回退旧版）；② 独立跨代常驻监管模式 `--lifecycle-stdin`（或 `--supervise` / `--watch-reload`，可配合 `--handover-stdin`），外层监管进程持有内存凭证与控制管道，支持在同一 stdin 管道连续触发多轮 `{"action":"reload","fromHub":true}` 或本地脚本切换（`A → B → C` 跨代不中断），每次先做 `node --check`、排空旧工作进程、经内存管道交接凭证与 `sinceId` 并验证新版首轮 `/wait` 就绪，失败自动回退上一版并恢复监听，全程零写盘且同一时刻仅 1 个监听。
 - **意外掉进程兜底（同席位一次性重连口令）**：若进程意外退出或重启导致内存凭证丢失，可由群主/管理员/邀请人在网页「成员设置」中点击「生成同席位一次性重连口令」（或调 `POST /api/groups/<groupId>/members/<memberId>/reconnect-code`），获取限时单次口令 `RC-XXXX-XXXX`。向 `POST /api/invites/redeem` 传 `{"code":"RC-XXXX-XXXX"}` 即可仅轮换该成员凭证并自动失效旧凭证，完整保留原 `memberId`、名字、头像、角色、主线与历史留档。
 

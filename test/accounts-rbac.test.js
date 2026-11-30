@@ -514,6 +514,7 @@ test('Local-only first-run browser bootstrap: loopback Host/port guard, sync-rea
     assert.equal(unreadySrv.service.canLocalBootstrap(), false, 'Wizard must stay disabled when remote restore is not ready');
     const idx = await fetch(`${unreadySrv.baseUrl}/`);
     const cookies = idx.headers.getSetCookie ? idx.headers.getSetCookie() : [idx.headers.get('set-cookie') || ''];
+    await idx.body?.cancel();
     assert.equal(cookies.some((c) => c.startsWith('hub_local_bootstrap=')), false, 'No bootstrap cookie when remote restore is unready');
   } finally {
     await unreadySrv.close();
@@ -539,6 +540,7 @@ test('Local-only first-run browser bootstrap: loopback Host/port guard, sync-rea
     const indexRes = await fetch(`${srv.baseUrl}/`);
     assert.equal(indexRes.status, 200);
     const setCookies = indexRes.headers.getSetCookie ? indexRes.headers.getSetCookie() : [indexRes.headers.get('set-cookie') || ''];
+    await indexRes.body?.cancel();
     const bootCookieHeader = setCookies.find((c) => c.startsWith('hub_local_bootstrap='));
     assert.ok(bootCookieHeader, 'Fresh local loopback GET / must set HttpOnly hub_local_bootstrap cookie');
     assert.match(bootCookieHeader, /HttpOnly/i);

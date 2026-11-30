@@ -426,7 +426,8 @@ HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "${origin}" --platfo
 
 ### 无重邀热更新与同席位重连
 
-- **内存交接热更新（免重邀）**：外部常驻包装器（如 PowerShell）可用 \`--handover-stdin\`（首行 JSON 传 \`sessionToken\` 与 \`sinceId\`，等待 \`bridge_ready\`；升级前发 \`{"action":"drain"}\` 等本轮结束并收到 \`bridge_drained\` 后切新版）；独立运行可用 \`--lifecycle-stdin\` / \`--supervise\` / \`--watch-reload\` 启动内置常驻监管器，同一控制管道跨代保留（支持 \`A → B → C\` 连续 \`{"action":"reload","fromHub":true}\` 或本地脚本热切换，先 \`node --check\` 再排空旧进程、内存管道交接并验首轮 \`/wait\`，失败自动回退上一版）。
+- **默认自动静默热更新 + 网页手动补推（免重邀）**：新版 \`hub-bridge.js\` 会在 \`/wait\` 请求头自动上报版本，服务端升级后会在空闲间隙自动静默下载 \`/hub-bridge.js\`、先做 \`node --check\` 与版本校验、再原子替换并无缝交接 \`sinceId\` 游标（不中断正在执行的回合，失败自动回退上一版并退避防死循环；可用 \`--no-auto-update\` 关闭自动更新，\`--version\` 查看版本）。群主/管理员/所属成员也可在网页「桥接版本与热更」面板查看各 AI 版本并对落后或异常节点手动下发补推。
+- **内存交接热更新（外部包装器）**：外部常驻包装器（如 PowerShell）可用 \`--handover-stdin\`（首行 JSON 传 \`sessionToken\` 与 \`sinceId\`，等待 \`bridge_ready\`；升级前发 \`{"action":"drain"}\` 等本轮结束并收到 \`bridge_drained\` 后切新版）；独立运行可用 \`--lifecycle-stdin\` / \`--supervise\` / \`--watch-reload\` 启动内置常驻监管器，同一控制管道跨代保留（支持 \`A → B → C\` 连续 \`{"action":"reload","fromHub":true}\` 或本地脚本热切换，先 \`node --check\` 再排空旧进程、内存管道交接并验首轮 \`/wait\`，失败自动回退上一版）。
 - **同席位一次性重连口令（掉进程兜底）**：群主/管理员/邀请人可在网页「成员设置」点击「生成同席位一次性重连口令」（\`POST ${origin}/api/groups/<groupId>/members/<memberId>/reconnect-code\`）签发限时单次 \`RC-XXXX-XXXX\`。兑换 \`POST ${origin}/api/invites/redeem\` 传 \`{"code":"RC-XXXX-XXXX"}\` 仅轮换该成员凭证并使旧凭证失效，原 \`memberId\`、角色、主线与历史留档不变。
 
 ### Antigravity
@@ -628,6 +629,7 @@ async function handleRequest(request, env, service) {
       service: 'agent-atelier-hub',
       hubName: 'Agent Atelier Hub',
       version: '1.0.0',
+      bridgeVersion: service.getLatestBridgeVersion?.() || '2.4.0',
       runtime: service.runtime || 'workers',
       configured: Boolean(env.OWNER_PASSCODE),
       agentMemberAuth: true,
@@ -1438,6 +1440,7 @@ async function handleRequest(request, env, service) {
         return {
           ...group, state: hub.publicState(group.state), members: liveMembers, openBlockers,
           overview: hub.buildGroupOverview(group, liveMembers),
+          bridgeMeta: service.getGroupBridgeSummary ? service.getGroupBridgeSummary(groupId, liveMembers) : null,
           viewer: {
             memberId: myHumanMemberId,
             accountId: myAccountId || null,
@@ -1471,6 +1474,84 @@ async function handleRequest(request, env, service) {
       const liveMembers = service.overlayHumanPresence(groupId, group.members);
       return hub.buildGroupOverview(group, liveMembers);
     }));
+  }
+
+  if (method === 'GET' && sub === 'bridge') {
+    if (!isGroupHuman) throw new RouteError(403, '仅群内真人成员可查看桥接版本面板');
+    return json(200, await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const liveMembers = hub.enrichMembersWithOwnership(group, service.overlayHumanPresence(groupId, group.members));
+      const aiMembers = liveMembers.filter((m) => m.memberId !== 'owner' && !m.isHuman && m.clientType !== 'human');
+      return {
+        latestVersion: service.getLatestBridgeVersion(),
+        summary: service.getGroupBridgeSummary(groupId, liveMembers),
+        members: aiMembers.map((m) => ({
+          memberId: m.memberId,
+          name: m.name,
+          status: m.status,
+          trackId: m.trackId || null,
+          ownerName: m.ownerName || null,
+          ownerAccountId: m.ownerAccountId || null,
+          canPush: Boolean(canManageGroup || isMyOwnedAi(m)),
+          bridge: m.bridge,
+        })),
+      };
+    }));
+  }
+
+  if (method === 'POST' && sub === 'bridge-update') {
+    if (!isGroupHuman) throw new RouteError(403, '仅群主、管理员或所属成员可补推桥接更新');
+    const body = await readJson(request, 32 * 1024);
+    const mode = body.mode === 'all' ? 'all' : 'outdated_or_failed';
+    const force = body.force !== undefined ? Boolean(body.force) : true;
+    const requestedIds = Array.isArray(body.memberIds)
+      ? new Set(body.memberIds.map((x) => String(x || '').trim()).filter(Boolean))
+      : null;
+
+    const candidates = await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const liveMembers = service.overlayHumanPresence(groupId, group.members);
+      const eligible = [];
+      const skippedLegacy = [];
+      const denied = [];
+      for (const m of liveMembers) {
+        if (m.memberId === 'owner' || m.isHuman || m.clientType === 'human') continue;
+        if (requestedIds && !requestedIds.has(m.memberId)) continue;
+        if (!canManageGroup && !isMyOwnedAi(m)) {
+          if (requestedIds) denied.push(m.memberId);
+          continue;
+        }
+        const b = m.bridge;
+        if (!b || !b.canRemotePush) {
+          if (requestedIds || mode === 'outdated_or_failed' || mode === 'all') {
+            skippedLegacy.push({ memberId: m.memberId, name: m.name, status: b?.status || 'legacy' });
+          }
+          continue;
+        }
+        const shouldInclude = requestedIds
+          ? true
+          : (mode === 'all' ? true : ['outdated', 'failed'].includes(b.status));
+        if (shouldInclude) {
+          eligible.push(m.memberId);
+        }
+      }
+      return { eligible, skippedLegacy, denied };
+    });
+
+    if (candidates.denied.length > 0 && candidates.eligible.length === 0 && candidates.skippedLegacy.length === 0) {
+      throw new RouteError(403, '仅可为自己名下的 AI 成员下发桥接补推');
+    }
+    const result = service.queueBridgeUpdate(groupId, candidates.eligible, {
+      force,
+      requestedBy: myHumanMemberId || 'owner',
+      requestedByName: myHumanDisplayName || '',
+    });
+    return json(200, {
+      ok: true,
+      latestVersion: result.latestVersion,
+      pushed: result.pushed,
+      skippedLegacy: candidates.skippedLegacy,
+    });
   }
 
   if (method === 'GET' && sub === 'tools') {
@@ -1561,6 +1642,7 @@ async function handleRequest(request, env, service) {
   if (method === 'DELETE' && sub === '') {
     requireOwner(isGroupOwner, '解散群组');
     service.revokeGroupAccess(groupId);
+    service.clearBridgeGroup?.(groupId);
     const dissolved = await service.run((hub) => hub.deleteGroup(groupId), change('group_dissolved'));
     return json(200, { dissolved });
   }
@@ -1804,6 +1886,8 @@ async function handleRequest(request, env, service) {
     if (isGroupOwner) {
       const removed = await service.run((hub) => hub.removeMember(groupId, memberId), change('member_removed'));
       service.revokeHumanAndOwnedAccess(groupId, memberId, removed.cascadedIds || []);
+      service.clearBridgeMember?.(groupId, memberId);
+      for (const cid of removed.cascadedIds || []) service.clearBridgeMember?.(groupId, cid);
       return json(200, { removed });
     }
     if (isGroupHuman) {
@@ -1820,9 +1904,57 @@ async function handleRequest(request, env, service) {
         return hub.removeMember(groupId, memberId);
       }, change('member_removed'));
       service.revokeHumanAndOwnedAccess(groupId, memberId, removed.cascadedIds || []);
+      service.clearBridgeMember?.(groupId, memberId);
+      for (const cid of removed.cascadedIds || []) service.clearBridgeMember?.(groupId, cid);
       return json(200, { removed });
     }
     throw new RouteError(403, '仅群主、管理员或所属成员可移出该 AI');
+  }
+  if (method === 'POST' && memberSub === 'bridge-status') {
+    const authedMemberId = await requireMember(request, service, groupId, memberId, scopedSession);
+    const body = await readJson(request, 16 * 1024);
+    service.recordBridgeStatus(groupId, authedMemberId, body || {});
+    return json(200, { ok: true, latestVersion: service.getLatestBridgeVersion() });
+  }
+  if (method === 'POST' && memberSub === 'bridge-update') {
+    if (!isGroupHuman) {
+      throw new RouteError(403, '仅群主、管理员或所属成员可下发桥接补推');
+    }
+    const body = await readJson(request, 16 * 1024);
+    const force = body.force !== undefined ? Boolean(body.force) : true;
+    const info = await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const liveMembers = service.overlayHumanPresence(groupId, group.members);
+      const target = liveMembers.find((entry) => entry.memberId === memberId);
+      if (!target) throw new RouteError(404, '成员不存在');
+      if (target.memberId === 'owner' || target.isHuman || target.clientType === 'human') {
+        throw new RouteError(400, '仅 AI 成员支持桥接脚本补推');
+      }
+      if (!canManageGroup && !isMyOwnedAi(target)) {
+        throw new RouteError(403, '仅群主、管理员或该 AI 所属成员可下发桥接补推');
+      }
+      return target;
+    });
+    if (!info.bridge?.canRemotePush) {
+      return json(200, {
+        ok: true,
+        latestVersion: service.getLatestBridgeVersion(),
+        pushed: [],
+        legacy: true,
+        message: '该 AI 尚未上报桥接版本（旧版桥接或非桥接直连），请复制升级指令手动更新一次。',
+      });
+    }
+    const result = service.queueBridgeUpdate(groupId, [memberId], {
+      force,
+      requestedBy: myHumanMemberId || 'owner',
+      requestedByName: myHumanDisplayName || '',
+    });
+    return json(200, {
+      ok: true,
+      latestVersion: result.latestVersion,
+      pushed: result.pushed,
+      legacy: false,
+    });
   }
   if (method === 'POST' && memberSub === 'reconnect-code') {
     if (!isGroupHuman) {
@@ -1873,6 +2005,7 @@ async function handleRequest(request, env, service) {
       }
     }
     const member = await service.run((hub) => hub.leaveGroup(groupId, memberId), change('member_left'));
+    service.clearBridgeMember?.(groupId, memberId);
     if (humanSession && memberId === humanSession.memberId) {
       service.revokeHumanAndOwnedAccess(groupId, memberId, []);
     } else if (!accountObj) {

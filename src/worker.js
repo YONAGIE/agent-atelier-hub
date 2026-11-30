@@ -21,6 +21,7 @@ export class HubRoomDO extends DurableObject {
     this.clients = new Set();
     this.waiters = new Set();
     this.humanPresence = new Map();
+    this.bridgeRegistry = new core.BridgeTelemetryRegistry();
     this.github = new GitHubSync(env);
     this.local = env.HUB_LOCAL_TEST === '1';
     createSchema(this.sql);
@@ -916,7 +917,7 @@ export class HubRoomDO extends DurableObject {
       'message', 'blocker', 'blocker_resolved',
       'member_removed', 'member_joined', 'member_updated', 'member_left',
       'meta_updated', 'track_created', 'track_updated', 'track_deleted', 'state_updated',
-      'group_dissolved', 'turn_finished',
+      'group_dissolved', 'turn_finished', 'bridge_push',
     ];
     if (this.waiters.size > 0 && change && wakeKinds.includes(change.kind)) {
       for (const waiter of [...this.waiters]) {
@@ -927,13 +928,72 @@ export class HubRoomDO extends DurableObject {
     }
   }
 
+  getLatestBridgeVersion() {
+    return core.sanitizeBridgeVersion(this.env?.HUB_BRIDGE_VERSION) || core.BRIDGE_VERSION;
+  }
+
+  recordBridgeWait(groupId, memberId, meta) {
+    const res = this.bridgeRegistry.recordWait(groupId, memberId, meta);
+    if (res.changed) {
+      this.broadcast({ groupId, kind: 'bridge_updated' });
+    }
+    return res;
+  }
+
+  recordBridgeStatus(groupId, memberId, payload) {
+    const res = this.bridgeRegistry.recordStatus(groupId, memberId, payload);
+    if (res.changed) {
+      this.broadcast({ groupId, kind: 'bridge_updated' });
+    }
+    return res;
+  }
+
+  queueBridgeUpdate(groupId, memberIds, { force = true, requestedBy = 'owner', requestedByName = '' } = {}) {
+    const latestVersion = this.getLatestBridgeVersion();
+    const pushed = [];
+    for (const memberId of memberIds || []) {
+      const queued = this.bridgeRegistry.queueManualPush(groupId, memberId, {
+        targetVersion: latestVersion,
+        force,
+        requestedBy,
+        requestedByName,
+      });
+      pushed.push({
+        memberId,
+        requestId: queued.requestId,
+        targetVersion: latestVersion,
+        force: Boolean(force),
+      });
+    }
+    if (pushed.length > 0) {
+      this.broadcast({ groupId, kind: 'bridge_push' });
+    }
+    return { latestVersion, pushed };
+  }
+
+  getGroupBridgeSummary(groupId, members) {
+    return this.bridgeRegistry.buildGroupBridgeSummary(groupId, members, {
+      latestVersion: this.getLatestBridgeVersion(),
+    });
+  }
+
+  clearBridgeMember(groupId, memberId) {
+    this.bridgeRegistry.clearMember(groupId, memberId);
+  }
+
+  clearBridgeGroup(groupId) {
+    this.bridgeRegistry.clearGroup(groupId);
+  }
+
   async waitForMessages(groupId, { sinceId = 0, memberId = null, trackId = null, timeoutMs = 25_000, request } = {}) {
     let cursor = Math.max(0, Number(sinceId) || 0);
+    const bridgeHeaders = request ? this.bridgeRegistry.extractHeaders(request) : { hasAny: false };
     const GLOBAL_SYSTEM_EVENTS = new Set([
       'profile_change', 'member_joined', 'member_removed', 'member_left',
       'group_meta_updated', 'group_paused', 'group_resumed',
       'track_created', 'track_updated', 'track_deleted',
     ]);
+    let recordedBridgeWait = false;
     const readNew = async () => this.run((hub) => {
       const g = hub.getGroup(groupId);
       if (!g) {
@@ -944,6 +1004,16 @@ export class HubRoomDO extends DurableObject {
         return { revoked: true, hasNew: false, messages: [], lastMessageId: sinceId };
       }
       const isAgent = self && self.memberId !== 'owner' && !self.isHuman && self.clientType !== 'human';
+      let bridgeDirective = null;
+      if (isAgent) {
+        if (!recordedBridgeWait && bridgeHeaders.hasAny) {
+          recordedBridgeWait = true;
+          this.recordBridgeWait(groupId, memberId, bridgeHeaders);
+        }
+        bridgeDirective = this.bridgeRegistry.getDirective(groupId, memberId, {
+          latestVersion: this.getLatestBridgeVersion(),
+        });
+      }
       const agentContext = isAgent ? hub.getAgentContext(g, memberId) : null;
       const wakeAfter = isAgent ? hub.getWakeCutoff(g, memberId) : 0;
       const available = cursor > 0 ? g.messages : g.messages.slice(-50);
@@ -966,6 +1036,8 @@ export class HubRoomDO extends DurableObject {
         lastMessageId: latest,
         latestId: latest,
         ...(agentContext ? { agentContext } : {}),
+        ...(bridgeDirective ? { bridgeInfo: bridgeDirective.bridgeInfo } : {}),
+        ...(bridgeDirective?.bridgeUpdate ? { bridgeUpdate: bridgeDirective.bridgeUpdate } : {}),
         selfMember: self ? {
           memberId: self.memberId,
           name: self.name,
@@ -978,7 +1050,7 @@ export class HubRoomDO extends DurableObject {
     });
 
     const firstCheck = await readNew();
-    if (firstCheck.hasNew || firstCheck.revoked) return firstCheck;
+    if (firstCheck.hasNew || firstCheck.revoked || Boolean(firstCheck.bridgeUpdate)) return firstCheck;
     cursor = firstCheck.lastMessageId;
 
     const clamped = Math.max(1000, Math.min(25_000, Number(timeoutMs) || 25_000));
@@ -1041,13 +1113,17 @@ export class HubRoomDO extends DurableObject {
   }
 
   overlayHumanPresence(groupId, members) {
+    const latestVersion = this.getLatestBridgeVersion();
     return (members || []).map((m) => {
       if (m.memberId === 'owner' || m.isHuman || m.clientType === 'human') {
         const live = this.isHumanLive(groupId, m.memberId)
           || (m.accountId ? this.isHumanLive('*', m.accountId) : false);
         return { ...m, status: live ? 'online' : 'offline' };
       }
-      return m;
+      return {
+        ...m,
+        bridge: this.bridgeRegistry.getMemberBridgeView(groupId, m, { latestVersion }),
+      };
     });
   }
 

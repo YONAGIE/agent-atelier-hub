@@ -1007,3 +1007,262 @@ test('hub-bridge.js Codex desktop_writer_lock upgrades to visible codex-desktop 
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
+
+test('#471 auto silent hot-update upgrades older hub-bridge.js seamlessly without losing cursor or supervisor pipe', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-bridge-autoupdate-'));
+  const passcode = 'auto-upd-pass-2026';
+  const srv = await startTestServer(tmpDir, passcode);
+  let sup = null;
+
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const health = await anon('/api/health');
+    assert.equal(health.status, 200);
+    const serverVer = health.data.bridgeVersion;
+    assert.ok(/^\d+\.\d+\.\d+$/.test(serverVer), 'health should expose canonical bridgeVersion');
+
+    const login = await anon('/api/auth/login', { method: 'POST', body: JSON.stringify({ passcode }) });
+    const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    const grp = await owner('/api/groups', { method: 'POST', body: JSON.stringify({ name: '自动热更验证群', trackTitle: '主线一' }) });
+    const gid = grp.data.meta.id;
+    const gPath = `/api/groups/${encodeURIComponent(gid)}`;
+    const trackId = grp.data.state.tracks[0].id;
+
+    const inv = await owner(`${gPath}/invites`, { method: 'POST', body: JSON.stringify({ trackId, roles: ['worker'], maxUses: 1 }) });
+    const redeemed = await anon('/api/invites/redeem', { method: 'POST', body: JSON.stringify({ code: inv.data.invite.code, name: '自动升级-GPT', clientType: 'codex' }) });
+    const token = redeemed.data.sessionToken;
+    const memberId = redeemed.data.member.memberId;
+
+    // Create a local copy pretending to be older v2.3.0
+    const srcBridge = fs.readFileSync(path.resolve(__dirname, '../hub-bridge.js'), 'utf8');
+    const oldBridgePath = path.join(tmpDir, 'hub-bridge-old.js');
+    fs.writeFileSync(oldBridgePath, srcBridge.replace(/const BRIDGE_VERSION = '[^']+';/, "const BRIDGE_VERSION = '2.3.0';"), 'utf8');
+
+    const wakeLog = path.join(tmpDir, 'wake.log');
+    const wakeHelper = path.join(tmpDir, 'wake.js');
+    fs.writeFileSync(wakeHelper, `
+      const fs = require('fs');
+      fs.appendFileSync(${JSON.stringify(wakeLog)}, process.env.HUB_SOURCE_MESSAGE_ID + '\\n');
+    `);
+
+    const initSince = (await owner(gPath)).data.messages.at(-1)?.id || 0;
+    sup = createBridgeHarness(oldBridgePath, [
+      '--hub', srv.baseUrl,
+      '--group', gid,
+      '--name', '自动升级-GPT',
+      '--since', String(initSince),
+      '--cwd', tmpDir,
+      '--wake-cmd', process.execPath,
+      '--wake-arg', wakeHelper,
+      '--supervise',
+      '--handover-stdin',
+    ]);
+    sup.sendLine({ sessionToken: token, sinceId: initSince });
+
+    // Supervisor starts gen 1 on v2.3.0, detects server latest version via /wait, and silently upgrades to gen 2!
+    const ready1 = await sup.waitForEvent((e) => e.event === 'bridge_ready' && e.generation === 1, 12_000, 'gen 1 ready');
+    assert.equal(ready1.version, '2.3.0');
+    const reloaded = await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 2, 15_000, 'auto silent reload gen 2');
+    assert.equal(reloaded.mode, 'auto');
+    assert.equal(reloaded.version, serverVer);
+
+    // Confirm Hub bridge panel now reflects up_to_date on the latest version
+    const bridgePanel = await owner(`${gPath}/bridge`);
+    assert.equal(bridgePanel.status, 200);
+    assert.equal(bridgePanel.data.latestVersion, serverVer);
+    const node = bridgePanel.data.members.find((m) => m.memberId === memberId);
+    assert.ok(node);
+    assert.equal(node.bridge.version, serverVer);
+    assert.equal(node.bridge.status, 'up_to_date');
+    assert.equal(node.bridge.mode, 'supervised');
+    assert.equal(node.bridge.autoUpdate, true);
+    assert.equal(node.bridge.connected, true);
+
+    // Verify upgraded bridge still wakes cleanly on new @mention message
+    const msg = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@自动升级-GPT 升级后验活' }),
+    });
+    const wakeOut = await waitForFileContent(wakeLog, (txt) => txt.trim().length > 0, 12_000);
+    assert.equal(wakeOut.trim(), String(msg.data.message.id));
+
+    sup.sendLine({ action: 'drain' });
+    await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain after auto upgrade');
+    assert.equal((await sup.exitPromise).code, 0);
+  } finally {
+    sup?.kill();
+    await new Promise((r) => setTimeout(r, 150));
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
+
+test('#471 web version panel, RBAC, manual push, legacy fallback, and failure reporting without retry loop', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-bridge-manualpush-'));
+  const passcode = 'manual-push-pass-2026';
+  const servedBridgePath = path.join(tmpDir, 'served-hub-bridge.js');
+  const realBridgeSrc = fs.readFileSync(path.resolve(__dirname, '../hub-bridge.js'), 'utf8');
+  fs.writeFileSync(servedBridgePath, realBridgeSrc, 'utf8');
+
+  const { createHubServer } = require('../server.js');
+  const { server, service } = await createHubServer({
+    dataDir: tmpDir,
+    env: { OWNER_PASSCODE: passcode },
+    bridgeScriptPath: servedBridgePath,
+    host: '127.0.0.1',
+    port: 0,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  let sup = null;
+
+  try {
+    const anon = createJsonClient(baseUrl);
+    const login = await anon('/api/auth/login', { method: 'POST', body: JSON.stringify({ passcode }) });
+    const owner = createJsonClient(baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    await owner('/api/auth/setup-owner', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'push_owner', password: 'PushOwner#2026', name: '群主' }),
+    });
+
+    const grp = await owner('/api/groups', { method: 'POST', body: JSON.stringify({ name: '手动补推验证群', trackTitle: '主线一' }) });
+    const gid = grp.data.meta.id;
+    const gPath = `/api/groups/${encodeURIComponent(gid)}`;
+    const trackId = grp.data.state.tracks[0].id;
+
+    // Invite two regular humans (Alice owns AgentOld; Bob owns nothing)
+    const cardRes = await owner(`${gPath}/human-invite-cards`, { method: 'POST', body: JSON.stringify({ isGroupAdmin: false, maxUses: 2 }) });
+    const aliceRedeem = await anon('/api/human-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: cardRes.data.card.code, mode: 'register', username: 'alice_push', password: 'AlicePush#2026', name: '爱丽丝' }),
+    });
+    const bobRedeem = await anon('/api/human-invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: cardRes.data.card.code, mode: 'register', username: 'bob_push', password: 'BobPush#2026', name: '鲍勃' }),
+    });
+    const alice = createJsonClient(baseUrl, { Authorization: `Bearer ${aliceRedeem.data.token}` });
+    const bob = createJsonClient(baseUrl, { Authorization: `Bearer ${bobRedeem.data.token}` });
+
+    // Alice invites AgentOld (runs v2.3.0 with --no-auto-update); Owner invites AgentLegacy (never reports version)
+    const aliceInv = await alice(`${gPath}/invites`, { method: 'POST', body: JSON.stringify({ trackId, roles: ['worker'], maxUses: 1 }) });
+    const oldAi = await anon('/api/invites/redeem', { method: 'POST', body: JSON.stringify({ code: aliceInv.data.invite.code, name: '旧版待补推-GPT', clientType: 'codex' }) });
+    const oldAiId = oldAi.data.member.memberId;
+
+    const ownerInv = await owner(`${gPath}/invites`, { method: 'POST', body: JSON.stringify({ trackId, roles: ['observer'], maxUses: 1 }) });
+    const legacyAi = await anon('/api/invites/redeem', { method: 'POST', body: JSON.stringify({ code: ownerInv.data.invite.code, name: '古早未上报-GPT', clientType: 'codex' }) });
+    const legacyAiId = legacyAi.data.member.memberId;
+
+    const oldBridgePath = path.join(tmpDir, 'old-no-auto.js');
+    fs.writeFileSync(oldBridgePath, realBridgeSrc.replace(/const BRIDGE_VERSION = '[^']+';/, "const BRIDGE_VERSION = '2.3.0';"), 'utf8');
+    const wakeHelper = path.join(tmpDir, 'noop.js');
+    fs.writeFileSync(wakeHelper, 'process.exit(0);');
+
+    const initSince = (await owner(gPath)).data.messages.at(-1)?.id || 0;
+    sup = createBridgeHarness(oldBridgePath, [
+      '--hub', baseUrl,
+      '--group', gid,
+      '--name', '旧版待补推-GPT',
+      '--since', String(initSince),
+      '--cwd', tmpDir,
+      '--wake-cmd', process.execPath,
+      '--wake-arg', wakeHelper,
+      '--no-auto-update',
+      '--supervise',
+      '--handover-stdin',
+    ]);
+    sup.sendLine({ sessionToken: oldAi.data.sessionToken, sinceId: initSince });
+    await sup.waitForEvent((e) => e.event === 'bridge_ready' && e.generation === 1, 12_000, 'old no-auto ready');
+    await new Promise((r) => setTimeout(r, 400));
+
+    // 1. With --no-auto-update, AgentOld stays at v2.3.0 (outdated); AgentLegacy is legacy
+    const panel1 = await owner(`${gPath}/bridge`);
+    assert.equal(panel1.status, 200);
+    const serverVer = panel1.data.latestVersion;
+    const oldEntry1 = panel1.data.members.find((m) => m.memberId === oldAiId);
+    const legacyEntry1 = panel1.data.members.find((m) => m.memberId === legacyAiId);
+    assert.equal(oldEntry1.bridge.version, '2.3.0');
+    assert.equal(oldEntry1.bridge.status, 'outdated');
+    assert.equal(oldEntry1.bridge.autoUpdate, false);
+    assert.equal(oldEntry1.bridge.canRemotePush, true);
+    assert.equal(legacyEntry1.bridge.status, 'legacy');
+    assert.equal(legacyEntry1.bridge.canRemotePush, false);
+
+    // 2. RBAC: Bob cannot push Alice's AI; AI token cannot push either
+    const bobDeny = await bob(`${gPath}/members/${encodeURIComponent(oldAiId)}/bridge-update`, { method: 'POST', body: '{}' });
+    assert.equal(bobDeny.status, 403);
+    const aiClient = createJsonClient(baseUrl, { 'X-Session-Token': oldAi.data.sessionToken });
+    const aiDeny = await aiClient(`${gPath}/members/${encodeURIComponent(oldAiId)}/bridge-update`, { method: 'POST', body: '{}' });
+    assert.equal(aiDeny.status, 403);
+    const humanTargetErr = await owner(`${gPath}/members/owner/bridge-update`, { method: 'POST', body: '{}' });
+    assert.equal(humanTargetErr.status, 400);
+
+    // 3. Owner bulk push pushes AgentOld and truthfully reports AgentLegacy in skippedLegacy
+    const bulkRes = await owner(`${gPath}/bridge-update`, {
+      method: 'POST',
+      body: JSON.stringify({ mode: 'outdated_or_failed', force: true }),
+    });
+    assert.equal(bulkRes.status, 200);
+    assert.equal(bulkRes.data.pushed.length, 1);
+    assert.equal(bulkRes.data.pushed[0].memberId, oldAiId);
+    assert.equal(bulkRes.data.skippedLegacy.length, 1);
+    assert.equal(bulkRes.data.skippedLegacy[0].memberId, legacyAiId);
+
+    // AgentOld wakes immediately from /wait and upgrades to serverVer!
+    const manualReloaded = await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 2, 15_000, 'manual push reload');
+    assert.equal(manualReloaded.mode, 'manual');
+    assert.equal(manualReloaded.requestId, bulkRes.data.pushed[0].requestId);
+    assert.equal(manualReloaded.version, serverVer);
+
+    const panel2 = await owner(`${gPath}/bridge`);
+    const oldEntry2 = panel2.data.members.find((m) => m.memberId === oldAiId);
+    assert.equal(oldEntry2.bridge.version, serverVer);
+    assert.equal(oldEntry2.bridge.status, 'up_to_date');
+    assert.equal(oldEntry2.bridge.pendingRequestId, null);
+
+    // 4. Alice (AI owner) triggers a manual force push while server's served script is broken -> fails safely, reports reason, stays alive!
+    fs.writeFileSync(servedBridgePath, `// broken waitForTurn script ${'x'.repeat(240)}\nfunction broken( { return 1; }\n`, 'utf8');
+    const alicePush = await alice(`${gPath}/members/${encodeURIComponent(oldAiId)}/bridge-update`, {
+      method: 'POST',
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(alicePush.status, 200);
+    assert.equal(alicePush.data.pushed.length, 1);
+
+    const failEv = await sup.waitForEvent((e) => e.event === 'bridge_reload_failed', 12_000, 'manual push syntax fail');
+    assert.equal(failEv.listening, true);
+    assert.match(failEv.reason, /语法校验失败/);
+
+    // Verify Hub recorded failed status + cleared pendingRequestId (no retry loop)
+    let oldEntry3 = null;
+    for (let i = 0; i < 20; i++) {
+      const p3 = await owner(`${gPath}/bridge`);
+      oldEntry3 = p3.data.members.find((m) => m.memberId === oldAiId);
+      if (oldEntry3?.bridge?.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(oldEntry3.bridge.status, 'failed');
+    assert.match(oldEntry3.bridge.updateError || '', /语法校验失败/);
+    assert.equal(oldEntry3.bridge.pendingRequestId, null);
+
+    // Listener must still respond to ping cleanly
+    sup.sendLine({ action: 'ping' });
+    const pong = await sup.waitForEvent((e) => e.event === 'bridge_pong', 8_000, 'pong after failed manual push');
+    assert.equal(pong.listening, true);
+
+    // 5. Verify Web UI markers are present in index.html
+    const html = fs.readFileSync(path.resolve(__dirname, '../public/index.html'), 'utf8');
+    for (const marker of ['openBridgeVersionsModal', 'pushSingleBridgeUpdate', 'pushBulkBridgeUpdates', 'copyLegacyBridgeUpgrade', 'bridgeSummaryBar']) {
+      assert.ok(html.includes(marker), `public/index.html missing marker: ${marker}`);
+    }
+
+    sup.sendLine({ action: 'drain' });
+    await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain manual push supervisor');
+    assert.equal((await sup.exitPromise).code, 0);
+  } finally {
+    sup?.kill();
+    await new Promise((r) => setTimeout(r, 150));
+    service.dispose();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});

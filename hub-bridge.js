@@ -18,6 +18,57 @@ const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 const { StringDecoder } = require('string_decoder');
 
+const BRIDGE_VERSION = '2.4.0';
+const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const AUTO_UPDATE_BACKOFF_MS = [60_000, 300_000, 900_000];
+const AUTO_UPDATE_MAX_FAILURES = 3;
+
+function parseBridgeVersion(value) {
+  if (typeof value !== 'string') return null;
+  const clean = value.trim();
+  if (!clean || clean.length > 32 || !BRIDGE_VERSION_RE.test(clean)) return null;
+  const m = clean.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [],
+  };
+}
+
+function compareBridgeVersions(a, b) {
+  const va = parseBridgeVersion(a);
+  const vb = parseBridgeVersion(b);
+  if (!va || !vb) return null;
+  if (va.major !== vb.major) return va.major > vb.major ? 1 : -1;
+  if (va.minor !== vb.minor) return va.minor > vb.minor ? 1 : -1;
+  if (va.patch !== vb.patch) return va.patch > vb.patch ? 1 : -1;
+  const aPre = va.pre.length > 0;
+  const bPre = vb.pre.length > 0;
+  if (!aPre && !bPre) return 0;
+  if (!aPre) return 1;
+  if (!bPre) return -1;
+  const len = Math.max(va.pre.length, vb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const x = va.pre[i];
+    const y = vb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    if (typeof x === 'number' && typeof y === 'number') return x > y ? 1 : -1;
+    return String(x) > String(y) ? 1 : -1;
+  }
+  return 0;
+}
+
+function extractBridgeVersion(sourceText) {
+  if (typeof sourceText !== 'string' || !sourceText) return null;
+  const head = sourceText.slice(0, 6000);
+  const match = head.match(/\bconst\s+BRIDGE_VERSION\s*=\s*['"]([^'"]{1,32})['"]/);
+  return match && parseBridgeVersion(match[1]) ? match[1].trim() : null;
+}
+
 function normalizeSecrets(secrets) {
   const list = Array.isArray(secrets) ? secrets : [secrets];
   return [...new Set(list.filter((s) => typeof s === 'string' && s.length > 0))]
@@ -99,6 +150,8 @@ function parseArgs(argv) {
     readyLine: false,
     watchReload: false,
     reloadTimeoutMs: 15_000,
+    autoUpdate: true,
+    showVersion: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
@@ -149,6 +202,9 @@ function parseArgs(argv) {
       if (Number.isFinite(parsed)) out.reloadTimeoutMs = Math.max(2_000, Math.min(60_000, Math.trunc(parsed)));
       i++;
     }
+    else if (k === '--no-auto-update') { out.autoUpdate = false; }
+    else if (k === '--auto-update') { out.autoUpdate = true; }
+    else if (k === '--version' || k === '-v') { out.showVersion = true; }
     else if (k === '--dry-run') { out.dryRun = true; }
   }
   if (out.wakeCmd && !argv.includes('--platform')) out.platform = 'custom';
@@ -354,8 +410,8 @@ function combineAbortSignals(timeoutMs, externalSignal) {
   return controller.signal;
 }
 
-async function lifecycleRequest(opts, token, route, body, { signal = null, timeoutMs = 35_000 } = {}) {
-  const headers = { Accept: 'application/json', 'X-Session-Token': token };
+async function lifecycleRequest(opts, token, route, body, { signal = null, timeoutMs = 35_000, headers: extraHeaders = null } = {}) {
+  const headers = { Accept: 'application/json', 'X-Session-Token': token, ...(extraHeaders || {}) };
   if (body) headers['Content-Type'] = 'application/json';
   const response = await fetch(hubApiBase(opts) + route, {
     method: body ? 'POST' : 'GET',
@@ -369,6 +425,49 @@ async function lifecycleRequest(opts, token, route, body, { signal = null, timeo
     throw new Error('Hub 没有返回有效的 JSON 状态');
   }
   return { status: response.status, ok: response.ok, data };
+}
+
+async function reportBridgeStatus(opts, token, memberId, payload = {}) {
+  if (!opts?.hub || !opts?.group || !token || !memberId) return false;
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  const body = {
+    version: BRIDGE_VERSION,
+    platform: opts.platform || 'codex',
+    mode: opts.workerInternal ? 'supervised' : 'standalone',
+    autoUpdate: opts.autoUpdate !== false,
+    ...payload,
+  };
+  if (body.error) body.error = redactText(String(body.error), secrets).slice(0, 240);
+  try {
+    const res = await lifecycleRequest(
+      opts,
+      token,
+      `/members/${encodeURIComponent(memberId)}/bridge-status`,
+      body,
+      { timeoutMs: 5_000 },
+    );
+    return Boolean(res.ok);
+  } catch {
+    return false;
+  }
+}
+
+function recordAutoUpdateFailure(runtime, targetVersion) {
+  if (!targetVersion) return;
+  if (runtime.skipAutoVersion === targetVersion) {
+    runtime.autoFailCount = (runtime.autoFailCount || 0) + 1;
+  } else {
+    runtime.skipAutoVersion = targetVersion;
+    runtime.autoFailCount = 1;
+  }
+  const idx = Math.min(AUTO_UPDATE_BACKOFF_MS.length - 1, Math.max(0, runtime.autoFailCount - 1));
+  runtime.autoNextRetryAt = Date.now() + AUTO_UPDATE_BACKOFF_MS[idx];
+}
+
+function shouldSkipAutoVersion(runtime, targetVersion) {
+  if (!targetVersion || runtime.skipAutoVersion !== targetVersion) return false;
+  if ((runtime.autoFailCount || 0) >= AUTO_UPDATE_MAX_FAILURES) return true;
+  return Date.now() < (runtime.autoNextRetryAt || 0);
 }
 
 function isAbortLikeError(error) {
@@ -386,12 +485,29 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
     runtime.waitAbort = ac;
     try {
       const waitTimeoutSec = runtime.listening ? 25 : 1;
+      const waitHeaders = {
+        'X-Bridge-Version': BRIDGE_VERSION,
+        'X-Bridge-Platform': opts.platform || 'codex',
+        'X-Bridge-Mode': opts.workerInternal ? 'supervised' : 'standalone',
+        'X-Bridge-Auto-Update': opts.autoUpdate === false ? '0' : '1',
+      };
+      const sentAckRequestId = runtime.ackRequestId || null;
+      if (sentAckRequestId) {
+        waitHeaders['X-Bridge-Ack-Request'] = sentAckRequestId;
+      }
+      if (runtime.skipAutoVersion && shouldSkipAutoVersion(runtime, runtime.skipAutoVersion)) {
+        waitHeaders['X-Bridge-Skip-Auto-Version'] = runtime.skipAutoVersion;
+      }
       const wait = await lifecycleRequest(opts, token, '/wait?sinceId=' + runtime.sinceId + '&timeout=' + waitTimeoutSec, null, {
         signal: ac.signal,
         timeoutMs: (waitTimeoutSec + 10) * 1000,
+        headers: waitHeaders,
       });
       if (STOPPED_STATUSES.has(wait.status) || wait.data?.revoked || wait.data?.dissolved) return null;
       if (!wait.ok) throw new Error('Hub 等待请求失败（HTTP ' + wait.status + '）');
+      if (sentAckRequestId && runtime.ackRequestId === sentAckRequestId) {
+        runtime.ackRequestId = null;
+      }
       const { data } = wait;
       runtime.agentContext = data.agentContext || null;
       runtime.self = runtime.agentContext?.member || data.selfMember || runtime.self;
@@ -402,11 +518,41 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
 
       if (!runtime.listening) {
         if (opts.platform) {
-          console.log('[hub-bridge] authenticated /wait succeeded; background listener ready');
+          console.log(`[hub-bridge] authenticated /wait succeeded (v${BRIDGE_VERSION}); background listener ready`);
         }
         runtime.listening = true;
         if (typeof onReady === 'function') {
-          try { onReady({ sinceId: runtime.sinceId, memberId: runtime.self?.memberId || null }); } catch { /* ignore */ }
+          try { onReady({ sinceId: runtime.sinceId, memberId: runtime.self?.memberId || null, version: BRIDGE_VERSION }); } catch { /* ignore */ }
+        }
+      }
+
+      const bu = data.bridgeUpdate;
+      if (bu && typeof bu === 'object' && bu.action === 'reload') {
+        const mode = bu.mode === 'manual' ? 'manual' : 'auto';
+        const reqId = typeof bu.requestId === 'string' && bu.requestId.trim() ? bu.requestId.trim() : null;
+        const targetVersion = typeof bu.targetVersion === 'string' && bu.targetVersion.trim() ? bu.targetVersion.trim() : null;
+        if (!runtime.handledRequestIds) runtime.handledRequestIds = new Set();
+        const shouldManual = mode === 'manual' && (!reqId || !runtime.handledRequestIds.has(reqId));
+        const shouldAuto = mode === 'auto'
+          && opts.autoUpdate !== false
+          && targetVersion
+          && compareBridgeVersions(targetVersion, BRIDGE_VERSION) === 1
+          && !shouldSkipAutoVersion(runtime, targetVersion);
+        if (shouldManual || shouldAuto) {
+          if (reqId) runtime.handledRequestIds.add(reqId);
+          runtime.pendingReload = {
+            scriptPath: null,
+            fromHub: true,
+            mode,
+            requestId: reqId,
+            targetVersion,
+            force: Boolean(bu.force),
+          };
+          // Keep unclaimed actionable messages in cursor so the upgraded bridge picks them up immediately.
+          if (messages.length === 0) {
+            runtime.sinceId = nextId;
+          }
+          return { controlInterrupt: true };
         }
       }
 
@@ -1777,6 +1923,7 @@ function buildReloadChildArgs(opts, runtime) {
   if (opts.attachmentDir) args.push('--attachment-dir', opts.attachmentDir);
   if (opts.watchReload) args.push('--watch-reload');
   if (opts.readyLine) args.push('--ready-line');
+  if (opts.autoUpdate === false) args.push('--no-auto-update');
   if (opts.reloadTimeoutMs && opts.reloadTimeoutMs !== 15_000) {
     args.push('--reload-timeout-ms', String(opts.reloadTimeoutMs));
   }
@@ -1821,9 +1968,11 @@ async function performSelfReload(opts, token, runtime, request = {}) {
 
   try {
     if (request.fromHub) {
-      const downloadUrl = `${opts.hub}/hub-bridge.js`;
+      const verTag = encodeURIComponent(request.targetVersion || 'latest');
+      const downloadUrl = `${opts.hub}/hub-bridge.js?v=${verTag}&_=${Date.now()}`;
       const res = await fetch(downloadUrl, {
         method: 'GET',
+        headers: { 'Cache-Control': 'no-cache' },
         redirect: 'error',
         signal: AbortSignal.timeout(20_000),
       });
@@ -1833,6 +1982,17 @@ async function performSelfReload(opts, token, runtime, request = {}) {
       const scriptText = await res.text();
       if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
         return { reloaded: false, reason: '下载的远端脚本内容无效，已取消热更新' };
+      }
+      const downloadedVersion = extractBridgeVersion(scriptText);
+      if (request.mode === 'auto' && !request.force) {
+        const currentVer = request.currentVersion || BRIDGE_VERSION;
+        if (!downloadedVersion || compareBridgeVersions(downloadedVersion, currentVer) !== 1) {
+          return {
+            reloaded: false,
+            staleDownload: true,
+            reason: `远端 /hub-bridge.js 版本（${downloadedVersion || '未知'}）尚未高于当前版本（${currentVer}），已跳过本次自动热更`,
+          };
+        }
       }
       tempPath = `${targetScript}.reload.${process.pid}.${Date.now()}.tmp.js`;
       fs.writeFileSync(tempPath, scriptText, 'utf8');
@@ -1909,6 +2069,8 @@ async function performSelfReload(opts, token, runtime, request = {}) {
           sinceId: runtime.sinceId,
           group: opts.group,
           hub: opts.hub,
+          ackRequestId: request.requestId || null,
+          previousVersion: BRIDGE_VERSION,
         });
       } catch (err) {
         done({ reloaded: false, reason: redactText(err.message || '通过 IPC 传递交接凭证失败', secrets) });
@@ -1960,6 +2122,7 @@ function buildWorkerChildArgs(opts, sinceId) {
   if (opts.wakeCmd) args.push('--wake-cmd', opts.wakeCmd);
   for (const a of opts.wakeArgs || []) args.push('--wake-arg', a);
   if (opts.attachmentDir) args.push('--attachment-dir', opts.attachmentDir);
+  if (opts.autoUpdate === false) args.push('--no-auto-update');
   if (opts.reloadTimeoutMs && opts.reloadTimeoutMs !== 15_000) {
     args.push('--reload-timeout-ms', String(opts.reloadTimeoutMs));
   }
@@ -1975,9 +2138,12 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   let generation = 0;
   let activeWorker = null;
   let lastMemberId = null;
+  let lastWorkerVersion = BRIDGE_VERSION;
   let shuttingDown = false;
   let reloading = false;
-  let commandQueue = Promise.resolve();
+  let resolveInitialReady;
+  const initialReadyPromise = new Promise((resolve) => { resolveInitialReady = resolve; });
+  let commandQueue = initialReadyPromise;
   let watcher = null;
   let watchDebounce = null;
   let resolveDone;
@@ -2023,7 +2189,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     } catch { /* ignore fs.watch unsupported */ }
   };
 
-  const spawnWorker = (scriptPath, cursorSinceId) => new Promise((resolve) => {
+  const spawnWorker = (scriptPath, cursorSinceId, handoverExtra = {}) => new Promise((resolve) => {
     const workerArgs = buildWorkerChildArgs(opts, cursorSinceId);
     const workerEnv = { ...process.env };
     delete workerEnv.HUB_SESSION_TOKEN;
@@ -2150,7 +2316,21 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       }
 
       if (parsed.event === 'bridge_ready') {
+        if (typeof parsed.version === 'string' && parsed.version) lastWorkerVersion = parsed.version;
         finishReady({ ok: true, worker, readyEvent: parsed });
+        return;
+      }
+      if (parsed.event === 'bridge_request_reload') {
+        if (typeof parsed.version === 'string' && parsed.version) lastWorkerVersion = parsed.version;
+        enqueueCommand(() => handleReload({
+          scriptPath: null,
+          fromHub: parsed.fromHub !== false,
+          mode: parsed.mode === 'manual' ? 'manual' : 'auto',
+          requestId: typeof parsed.requestId === 'string' ? parsed.requestId : null,
+          targetVersion: typeof parsed.targetVersion === 'string' ? parsed.targetVersion : null,
+          force: Boolean(parsed.force),
+          currentVersion: typeof parsed.currentVersion === 'string' ? parsed.currentVersion : lastWorkerVersion,
+        }));
         return;
       }
       if (parsed.event === 'bridge_drained') {
@@ -2195,6 +2375,9 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         sinceId: cursorSinceId,
         hub: opts.hub,
         group: opts.group,
+        ...(handoverExtra.ackRequestId ? { ackRequestId: handoverExtra.ackRequestId } : {}),
+        ...(handoverExtra.previousVersion ? { previousVersion: handoverExtra.previousVersion } : {}),
+        ...(handoverExtra.skipAutoVersion ? { skipAutoVersion: handoverExtra.skipAutoVersion } : {}),
       }) + '\n');
     } catch (err) {
       if (!exited) worker.kill();
@@ -2251,29 +2434,71 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       }
     };
 
+    const failBeforeDrain = async (reason) => {
+      emitSup({
+        event: 'bridge_reload_failed',
+        pid: activeWorker?.pid || null,
+        listening: Boolean(activeWorker && !activeWorker.exited),
+        supervisorPid: process.pid,
+        generation,
+        sinceId,
+        rolledBack: false,
+        reason,
+      });
+      if (activeWorker && !activeWorker.exited) {
+        activeWorker.sendLine({
+          action: 'reload_failed',
+          mode: req.mode || null,
+          targetVersion: req.targetVersion || null,
+          requestId: req.requestId || null,
+          reason,
+        });
+      }
+      if (lastMemberId && (req.mode === 'auto' || req.mode === 'manual')) {
+        await reportBridgeStatus(opts, token, lastMemberId, {
+          version: lastWorkerVersion || BRIDGE_VERSION,
+          mode: 'supervised',
+          state: 'failed',
+          targetVersion: req.targetVersion || null,
+          requestId: req.requestId || null,
+          error: reason,
+        });
+      }
+    };
+
     try {
       if (req.fromHub) {
-        const downloadUrl = `${opts.hub}/hub-bridge.js`;
+        const verTag = encodeURIComponent(req.targetVersion || 'latest');
+        const downloadUrl = `${opts.hub}/hub-bridge.js?v=${verTag}&_=${Date.now()}`;
         const res = await fetch(downloadUrl, {
           method: 'GET',
+          headers: { 'Cache-Control': 'no-cache' },
           redirect: 'error',
           signal: AbortSignal.timeout(20_000),
         });
         if (!res.ok) {
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `拉取新版脚本失败（HTTP ${res.status}）` });
+          await failBeforeDrain(`拉取新版脚本失败（HTTP ${res.status}）`);
           return;
         }
         const scriptText = await res.text();
         if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: '下载的远端脚本内容无效，已取消热更新' });
+          await failBeforeDrain('下载的远端脚本内容无效，已取消热更新');
           return;
+        }
+        const downloadedVersion = extractBridgeVersion(scriptText);
+        if (req.mode === 'auto' && !req.force) {
+          const currentVer = req.currentVersion || lastWorkerVersion || BRIDGE_VERSION;
+          if (!downloadedVersion || compareBridgeVersions(downloadedVersion, currentVer) !== 1) {
+            await failBeforeDrain(`远端 /hub-bridge.js 版本（${downloadedVersion || '未知'}）尚未高于当前版本（${currentVer}），已跳过本次自动热更`);
+            return;
+          }
         }
         tempPath = `${targetScript}.reload.${process.pid}.${Date.now()}.tmp.js`;
         fs.writeFileSync(tempPath, scriptText, 'utf8');
         const check = verifyBridgeScriptSyntax(tempPath);
         if (!check.ok) {
           restoreBackup();
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `新版脚本语法校验失败：${check.error}` });
+          await failBeforeDrain(`新版脚本语法校验失败：${check.error}`);
           return;
         }
         candidateSource = scriptText;
@@ -2286,13 +2511,13 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         swappedTarget = targetScript;
       } else {
         if (!fs.existsSync(targetScript)) {
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `目标桥接脚本不存在：${targetScript}` });
+          await failBeforeDrain(`目标桥接脚本不存在：${targetScript}`);
           return;
         }
         candidateSource = fs.readFileSync(targetScript, 'utf8');
         const check = verifyBridgeScriptSyntax(targetScript);
         if (!check.ok) {
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `目标脚本语法校验失败：${check.error}` });
+          await failBeforeDrain(`目标脚本语法校验失败：${check.error}`);
           return;
         }
       }
@@ -2303,7 +2528,10 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       const drainedSinceId = await drainWorker(oldWorker);
       activeWorker = null;
 
-      const next = await spawnWorker(targetScript, drainedSinceId);
+      const next = await spawnWorker(targetScript, drainedSinceId, {
+        ackRequestId: req.requestId || null,
+        previousVersion: lastWorkerVersion || BRIDGE_VERSION,
+      });
       if (next.ok) {
         if (backupPath) {
           try { fs.rmSync(backupPath, { force: true }); } catch { /* ignore */ }
@@ -2318,6 +2546,8 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         startWatcher(currentScript);
         const nextSince = Number.isSafeInteger(next.readyEvent?.sinceId) ? next.readyEvent.sinceId : drainedSinceId;
         sinceId = Math.max(sinceId, nextSince);
+        const nextVersion = next.readyEvent?.version || extractBridgeVersion(candidateSource || '') || lastWorkerVersion;
+        if (nextVersion) lastWorkerVersion = nextVersion;
         emitSup({
           event: 'bridge_ready',
           pid: activeWorker.pid,
@@ -2325,6 +2555,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
           generation,
           sinceId,
           memberId: lastMemberId,
+          version: lastWorkerVersion,
           group: opts.group,
         });
         emitSup({
@@ -2335,8 +2566,11 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
           generation,
           sinceId,
           memberId: lastMemberId,
+          version: lastWorkerVersion,
+          mode: req.mode || 'manual',
+          requestId: req.requestId || null,
         });
-        console.log(`[hub-bridge] hot-reload handover succeeded (gen=${generation}, old pid=${oldPid} -> new pid=${activeWorker.pid}, since=${sinceId})`);
+        console.log(`[hub-bridge] hot-reload handover succeeded (gen=${generation}, v${lastWorkerVersion}, old pid=${oldPid} -> new pid=${activeWorker.pid}, since=${sinceId})`);
         return;
       }
 
@@ -2349,10 +2583,22 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         try {
           fs.writeFileSync(snapPath, lastGoodSource, 'utf8');
           rollbackSnapshotPath = snapPath;
-          rollback = await spawnWorker(snapPath, drainedSinceId);
+          rollback = await spawnWorker(snapPath, drainedSinceId, {
+            skipAutoVersion: req.mode === 'auto' ? (req.targetVersion || null) : null,
+          });
         } catch (err) {
           rollback = { ok: false, reason: redactText(err.message || '写入回退快照失败', secrets) };
         }
+      }
+      if (lastMemberId && (req.mode === 'auto' || req.mode === 'manual')) {
+        await reportBridgeStatus(opts, token, lastMemberId, {
+          version: lastWorkerVersion || BRIDGE_VERSION,
+          mode: 'supervised',
+          state: 'failed',
+          targetVersion: req.targetVersion || null,
+          requestId: req.requestId || null,
+          error: next.reason,
+        });
       }
       if (rollback.ok) {
         activeWorker = rollback.worker;
@@ -2389,7 +2635,27 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     } catch (error) {
       restoreBackup();
       reloading = false;
+      const errMsg = redactText(error.message || '热更新异常', secrets);
       const alive = Boolean(activeWorker && !activeWorker.exited);
+      if (alive) {
+        activeWorker.sendLine({
+          action: 'reload_failed',
+          mode: req.mode || null,
+          targetVersion: req.targetVersion || null,
+          requestId: req.requestId || null,
+          reason: errMsg,
+        });
+      }
+      if (lastMemberId && (req.mode === 'auto' || req.mode === 'manual')) {
+        await reportBridgeStatus(opts, token, lastMemberId, {
+          version: lastWorkerVersion || BRIDGE_VERSION,
+          mode: 'supervised',
+          state: 'failed',
+          targetVersion: req.targetVersion || null,
+          requestId: req.requestId || null,
+          error: errMsg,
+        });
+      }
       emitSup({
         event: 'bridge_reload_failed',
         pid: alive ? activeWorker.pid : null,
@@ -2398,7 +2664,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         generation,
         sinceId,
         rolledBack: false,
-        reason: redactText(error.message || '热更新异常', secrets),
+        reason: errMsg,
       });
     }
   };
@@ -2430,11 +2696,13 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   const initialSource = fs.existsSync(currentScript) ? fs.readFileSync(currentScript, 'utf8') : null;
   const first = await spawnWorker(currentScript, sinceId);
   if (!first.ok) {
+    resolveInitialReady();
     if (stdinBroker) stdinBroker.close();
     throw new Error(first.reason || '桥接工作进程启动失败');
   }
   generation = 1;
   lastGoodSource = initialSource;
+  if (first.readyEvent?.version) lastWorkerVersion = first.readyEvent.version;
   activeWorker = first.worker;
   attachUnexpectedExitHandler(activeWorker);
   startWatcher(currentScript);
@@ -2445,8 +2713,10 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     generation,
     sinceId,
     memberId: lastMemberId,
+    version: lastWorkerVersion,
     group: opts.group,
   });
+  resolveInitialReady();
 
   if (stdinBroker) {
     stdinBroker.onLine((line) => {
@@ -2475,6 +2745,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
             draining: shuttingDown,
             reloading,
             memberId: lastMemberId,
+            version: pong?.version || lastWorkerVersion,
           });
         });
         return;
@@ -2523,12 +2794,19 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
 
 async function main() {
   const opts = parseArgs(process.argv);
+  if (opts.showVersion) {
+    console.log(BRIDGE_VERSION);
+    return;
+  }
   if (opts.desktopRpc) {
     await runDesktopRpcClient(opts);
     return;
   }
   let token = process.env.HUB_SESSION_TOKEN || '';
   let stdinBroker = null;
+  let handoverAckRequestId = null;
+  let handoverPreviousVersion = null;
+  let handoverSkipAutoVersion = null;
 
   if (opts.handoverIpc) {
     const payload = await readHandoverFromIpc(10_000);
@@ -2536,6 +2814,9 @@ async function main() {
     if (typeof payload.hub === 'string' && payload.hub) opts.hub = payload.hub.replace(/\/+$/, '');
     if (typeof payload.group === 'string' && payload.group) opts.group = payload.group;
     if (Number.isSafeInteger(payload.sinceId) && payload.sinceId >= 0) opts.since = payload.sinceId;
+    if (typeof payload.ackRequestId === 'string' && payload.ackRequestId) handoverAckRequestId = payload.ackRequestId;
+    if (typeof payload.previousVersion === 'string' && payload.previousVersion) handoverPreviousVersion = payload.previousVersion;
+    if (typeof payload.skipAutoVersion === 'string' && payload.skipAutoVersion) handoverSkipAutoVersion = payload.skipAutoVersion;
   } else if (opts.handoverStdin && !opts.stdioControl) {
     stdinBroker = createStdinLineBroker();
     const firstLine = await stdinBroker.readFirstLine(10_000);
@@ -2549,6 +2830,9 @@ async function main() {
     if (typeof payload.hub === 'string' && payload.hub) opts.hub = payload.hub.replace(/\/+$/, '');
     if (typeof payload.group === 'string' && payload.group) opts.group = payload.group;
     if (Number.isSafeInteger(payload.sinceId) && payload.sinceId >= 0) opts.since = payload.sinceId;
+    if (typeof payload.ackRequestId === 'string' && payload.ackRequestId) handoverAckRequestId = payload.ackRequestId;
+    if (typeof payload.previousVersion === 'string' && payload.previousVersion) handoverPreviousVersion = payload.previousVersion;
+    if (typeof payload.skipAutoVersion === 'string' && payload.skipAutoVersion) handoverSkipAutoVersion = payload.skipAutoVersion;
   } else if ((opts.lifecycleStdin || opts.supervise) && !opts.stdioControl) {
     stdinBroker = createStdinLineBroker();
   }
@@ -2579,6 +2863,13 @@ async function main() {
     drainRequested: false,
     pendingReload: null,
     waitAbort: null,
+    ackRequestId: handoverAckRequestId,
+    previousVersion: handoverPreviousVersion,
+    skipAutoVersion: handoverSkipAutoVersion,
+    autoFailCount: handoverSkipAutoVersion ? AUTO_UPDATE_MAX_FAILURES : 0,
+    autoNextRetryAt: 0,
+    handledRequestIds: new Set(handoverAckRequestId ? [handoverAckRequestId] : []),
+    supervisorReloadWaiter: null,
   };
   const usesCustomWake = Boolean(opts.wakeCmd);
   if (!opts.stdioControl && !usesCustomWake && !['codex', 'codex-desktop', 'claude'].includes(opts.platform)) {
@@ -2648,12 +2939,29 @@ async function main() {
           reloading: Boolean(runtime.pendingReload),
           memberId: runtime.self?.memberId || null,
           session: opts.session || null,
+          version: BRIDGE_VERSION,
         });
         return;
       }
       if (cmd.action === 'drain') {
         runtime.drainRequested = true;
+        if (runtime.supervisorReloadWaiter) {
+          const w = runtime.supervisorReloadWaiter;
+          runtime.supervisorReloadWaiter = null;
+          w({ drained: true });
+        }
         abortIdleWait();
+        return;
+      }
+      if (cmd.action === 'reload_failed') {
+        if (cmd.mode === 'auto' && cmd.targetVersion) {
+          recordAutoUpdateFailure(runtime, cmd.targetVersion);
+        }
+        if (runtime.supervisorReloadWaiter) {
+          const w = runtime.supervisorReloadWaiter;
+          runtime.supervisorReloadWaiter = null;
+          w({ failed: true, reason: cmd.reason || '' });
+        }
         return;
       }
       if (cmd.action === 'reload') {
@@ -2707,11 +3015,14 @@ async function main() {
   }
 
   let ipcReadySent = false;
-  const handleFirstReady = ({ sinceId, memberId }) => {
+  const handleFirstReady = ({ sinceId, memberId, version = BRIDGE_VERSION }) => {
+    if (runtime.previousVersion && runtime.previousVersion !== version) {
+      console.log(`[hub-bridge] 已完成平滑升级：v${runtime.previousVersion} -> v${version}（since=${sinceId}）`);
+    }
     if (opts.handoverIpc && !ipcReadySent && process.connected) {
       ipcReadySent = true;
       try {
-        process.send({ type: 'ready', pid: process.pid, sinceId, memberId });
+        process.send({ type: 'ready', pid: process.pid, sinceId, memberId, version });
         process.disconnect();
       } catch { /* ignore */ }
     }
@@ -2720,6 +3031,7 @@ async function main() {
       pid: process.pid,
       sinceId,
       memberId,
+      version,
       group: opts.group,
     });
   };
@@ -2759,6 +3071,48 @@ async function main() {
         if (runtime.pendingReload) {
           const req = runtime.pendingReload;
           runtime.pendingReload = null;
+          const memberId = runtime.self?.memberId || null;
+          if (memberId && req.fromHub) {
+            await reportBridgeStatus(opts, token, memberId, {
+              state: 'updating',
+              targetVersion: req.targetVersion || null,
+              requestId: req.requestId || null,
+            });
+          }
+          if (opts.workerInternal && req.fromHub) {
+            // Delegate hot-reload to parent runSupervisor so supervisor PID and control pipe stay intact.
+            emitLifecycleEvent(opts, token, {
+              event: 'bridge_request_reload',
+              fromHub: true,
+              mode: req.mode || 'auto',
+              requestId: req.requestId || null,
+              targetVersion: req.targetVersion || null,
+              force: Boolean(req.force),
+              currentVersion: BRIDGE_VERSION,
+              version: BRIDGE_VERSION,
+              sinceId: runtime.sinceId,
+              memberId,
+              group: opts.group,
+            });
+            const supWait = await new Promise((resolve) => {
+              const timer = setTimeout(() => {
+                if (runtime.supervisorReloadWaiter === done) runtime.supervisorReloadWaiter = null;
+                resolve({ timeout: true });
+              }, (opts.reloadTimeoutMs || 15_000) + 5_000);
+              const done = (outcome) => {
+                clearTimeout(timer);
+                resolve(outcome);
+              };
+              runtime.supervisorReloadWaiter = done;
+            });
+            if (runtime.drainRequested || supWait?.drained) {
+              continue;
+            }
+            if (supWait?.timeout && req.mode === 'auto' && req.targetVersion) {
+              recordAutoUpdateFailure(runtime, req.targetVersion);
+            }
+            continue;
+          }
           if (desktopRpc) {
             desktopRpc.close();
             desktopRpc = null;
@@ -2770,13 +3124,27 @@ async function main() {
               oldPid: process.pid,
               newPid: res.newPid,
               sinceId: res.sinceId,
-              memberId: runtime.self?.memberId || null,
+              memberId,
+              mode: req.mode || 'manual',
+              requestId: req.requestId || null,
+              targetVersion: req.targetVersion || null,
             });
             console.log(`[hub-bridge] hot-reload handover succeeded (new pid=${res.newPid}, since=${res.sinceId})`);
             return;
           }
           if (opts.platform === 'codex-desktop' && !desktopRpc) {
             try { desktopRpc = await startDesktopRpcServer(opts, token, runtime); } catch { /* ignore */ }
+          }
+          if (req.mode === 'auto' && req.targetVersion) {
+            recordAutoUpdateFailure(runtime, req.targetVersion);
+          }
+          if (memberId && req.fromHub) {
+            await reportBridgeStatus(opts, token, memberId, {
+              state: 'failed',
+              targetVersion: req.targetVersion || null,
+              requestId: req.requestId || null,
+              error: res.reason,
+            });
           }
           emitLifecycleEvent(opts, token, {
             event: 'bridge_reload_failed',
@@ -2918,6 +3286,10 @@ if (require.main === module) {
 }
 
 module.exports = {
+  BRIDGE_VERSION,
+  parseBridgeVersion,
+  compareBridgeVersions,
+  extractBridgeVersion,
   parseArgs,
   waitForTurn,
   finishTurn,

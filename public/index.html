@@ -1128,6 +1128,30 @@
   .team-history-nav { margin-bottom:10px; font-size:12px; color:var(--muted); }
   .team-invites summary { cursor:pointer; color:var(--text-2); font-size:12.5px; font-weight:600; }
   .team-invites .team-guide { margin-top:9px; }
+  .bridge-summary-bar {
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
+    padding:10px 12px; margin-bottom:10px;
+    background:var(--bg-card); border:1px solid var(--border); border-radius:12px;
+  }
+  .bridge-summary-bar.needs-attention {
+    border-color:var(--amber-border, rgba(217,119,6,0.35));
+    background:var(--amber-soft, rgba(245,158,11,0.08));
+  }
+  .bridge-summary-meta { min-width:0; display:flex; flex-direction:column; gap:2px; }
+  .bridge-summary-title { font-size:12.5px; font-weight:700; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .bridge-summary-sub { font-size:11.5px; color:var(--muted); }
+  .bridge-node-row {
+    display:flex; align-items:flex-start; justify-content:space-between; gap:12px;
+    padding:10px 12px; border:1px solid var(--border); border-radius:12px;
+    background:var(--bg-soft); margin-bottom:8px;
+  }
+  .bridge-node-row:last-child { margin-bottom:0; }
+  .bridge-node-main { min-width:0; flex:1; }
+  .bridge-error-box {
+    margin-top:6px; padding:6px 8px; border-radius:8px;
+    background:rgba(225,29,72,0.08); border:1px solid rgba(225,29,72,0.22);
+    color:var(--rose); font-size:11.5px; line-height:1.45; word-break:break-word;
+  }
   .state-collapsible { padding: 12px 14px; }
   .state-collapsible > summary.state-collapse-head {
     cursor: pointer; list-style: none;
@@ -3612,6 +3636,9 @@ async function loadGroupDetail(groupId) {
   }
   renderStage();
   renderInspector();
+  if ($('modalOverlay').classList.contains('open') && $('modalTitle').textContent === '桥接版本与热更') {
+    $('modalBody').innerHTML = renderBridgeVersionsModalBody();
+  }
 }
 
 function getActiveTrack() {
@@ -4485,6 +4512,218 @@ function formatExpiry(ts) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function canPushMemberBridge(member) {
+  if (!member || member.memberId === 'owner' || member.isHuman || member.clientType === 'human') return false;
+  return Boolean(isGroupManager() || isMyOwnedAiMember(member));
+}
+
+function formatBridgeStatusChip(bridge) {
+  if (!bridge) return '';
+  const platformTxt = bridge.platform ? ` · ${bridge.platform}` : '';
+  const modeTxt = bridge.mode === 'supervised' ? ' · 守护模式' : (bridge.mode === 'standalone' ? ' · 直连模式' : '');
+  const autoTxt = bridge.autoUpdate === false ? ' · 自动热更关' : (bridge.autoUpdate === true ? ' · 自动热更开' : '');
+  const tip = bridge.updateError
+    ? `热更失败：${bridge.updateError}`
+    : `${bridge.version ? `v${bridge.version}` : '未上报版本'}（服务端最新 v${bridge.latestVersion || ''}）${platformTxt}${modeTxt}${autoTxt}`;
+  if (bridge.status === 'updating') {
+    return `<span class="chip accent" style="padding:1px 6px;font-size:10px" title="${esc(tip)}">热更中…</span>`;
+  }
+  if (bridge.status === 'queued') {
+    return `<span class="chip accent" style="padding:1px 6px;font-size:10px" title="${esc(tip)}">等待空闲热更</span>`;
+  }
+  if (bridge.status === 'failed') {
+    return `<span class="chip rose" style="padding:1px 6px;font-size:10px" title="${esc(tip)}">热更失败${bridge.version ? ` · v${esc(bridge.version)}` : ''}</span>`;
+  }
+  if (bridge.status === 'outdated') {
+    return `<span class="chip amber" style="padding:1px 6px;font-size:10px" title="${esc(tip)}">桥接 v${esc(bridge.version)} · 可升级</span>`;
+  }
+  if (bridge.status === 'up_to_date') {
+    return `<span class="chip" style="padding:1px 6px;font-size:10px" title="${esc(tip)}">桥接 v${esc(bridge.version)}${bridge.connected ? '' : ' · 离线'}</span>`;
+  }
+  return `<span class="chip" style="padding:1px 6px;font-size:10px;opacity:0.78" title="${esc(tip)}">旧版/未上报</span>`;
+}
+
+function buildLegacyBridgeUpgradePrompt(member) {
+  const origin = activeHubOrigin();
+  const groupName = state.currentGroup?.meta?.name || parseGroupKey(state.currentGroupId).rawGroupId || '';
+  const latestVer = state.currentGroup?.bridgeMeta?.latestVersion || '';
+  return [
+    `请把协作群「${groupName}」里「${member?.name || '当前 AI'}」的后台桥接脚本升级到服务端最新版（${latestVer ? `v${latestVer}` : '最新版'}），无需重新邀请、保留原席位与当前 sessionToken：`,
+    `1. 下载最新单文件桥接脚本：curl -fsS "${origin}/hub-bridge.js" -o hub-bridge.js`,
+    `2. 结束当前旧监听进程后，沿用内存中的 HUB_SESSION_TOKEN 重新启动新版 hub-bridge.js（建议继续绑定原会话 ID；新版默认开启空闲自动静默热更与网页手动补推）。`,
+  ].join('\n');
+}
+
+function renderBridgeSummaryBarHtml() {
+  const g = state.currentGroup;
+  if (!g) return '';
+  const meta = g.bridgeMeta;
+  if (!meta || !meta.totalAi) return '';
+  const attention = (meta.outdatedCount || 0) + (meta.failedCount || 0);
+  const parts = [];
+  if (meta.upToDateCount) parts.push(`${meta.upToDateCount} 最新`);
+  if (meta.outdatedCount) parts.push(`${meta.outdatedCount} 可升级`);
+  if (meta.updatingCount + meta.queuedCount > 0) parts.push(`${meta.updatingCount + meta.queuedCount} 热更中`);
+  if (meta.failedCount) parts.push(`${meta.failedCount} 异常`);
+  if (meta.legacyCount) parts.push(`${meta.legacyCount} 旧版/未上报`);
+  return `
+    <div class="bridge-summary-bar ${attention > 0 ? 'needs-attention' : ''}" id="bridgeSummaryBar">
+      <div class="bridge-summary-meta">
+        <div class="bridge-summary-title"><span>桥接脚本</span><span class="chip accent" style="padding:1px 6px;font-size:10px">v${esc(meta.latestVersion || '')}</span></div>
+        <div class="bridge-summary-sub">${esc(parts.join(' · ') || `${meta.totalAi} 个 AI 成员`)}</div>
+      </div>
+      <button type="button" class="btn sm ${attention > 0 ? '' : 'secondary'}" id="openBridgePanelBtn" onclick="openBridgeVersionsModal()">版本与补推</button>
+    </div>`;
+}
+
+function renderBridgeVersionsModalBody() {
+  const g = state.currentGroup;
+  if (!g) return '<div class="card" style="font-size:13px;color:var(--muted)">请先选择一个协作群</div>';
+  const latest = g.bridgeMeta?.latestVersion || '';
+  const aiMembers = (g.members || []).filter((m) => m.memberId !== 'owner' && !m.isHuman && m.clientType !== 'human');
+  const pushableNeedUpdate = aiMembers.filter((m) => canPushMemberBridge(m) && m.bridge?.canRemotePush && ['outdated', 'failed'].includes(m.bridge.status));
+  const meta = g.bridgeMeta || { totalAi: aiMembers.length, upToDateCount: 0, outdatedCount: 0, failedCount: 0, updatingCount: 0, queuedCount: 0, legacyCount: 0 };
+
+  const rowsHtml = aiMembers.length
+    ? aiMembers.map((m) => {
+        const b = m.bridge || { status: 'legacy', latestVersion: latest, canRemotePush: false };
+        const ownerName = resolveAiOwnerName(m, g.members);
+        const statusLabel = { working: '干活中', online: '在线', offline: '离线' }[m.status] || '离线';
+        const canPush = canPushMemberBridge(m);
+        const modeLabel = b.mode === 'supervised' ? '守护模式' : (b.mode === 'standalone' ? '直连模式' : '');
+        const autoLabel = b.autoUpdate === false ? '自动热更：关' : (b.autoUpdate === true ? '自动热更：开' : '');
+        const metaBits = [
+          b.version ? `当前 v${b.version}` : '未上报版本',
+          b.platform ? `平台 ${b.platform}` : '',
+          modeLabel,
+          autoLabel,
+          b.lastSeenAt ? `心跳 ${formatShortTime(b.lastSeenAt)}` : '',
+        ].filter(Boolean);
+
+        let actionHtml = '';
+        if (canPush) {
+          if (b.canRemotePush) {
+            const isPrimary = b.status === 'outdated' || b.status === 'failed';
+            const btnText = b.status === 'failed'
+              ? '重试补推'
+              : (b.status === 'outdated' ? '立即补推' : (b.status === 'queued' || b.status === 'updating' ? '再次补推' : '强制重拉'));
+            actionHtml = `<button type="button" class="btn sm ${isPrimary ? '' : 'secondary'}" onclick="pushSingleBridgeUpdate('${esc(m.memberId)}', true)">${btnText}</button>`;
+          } else {
+            actionHtml = `<button type="button" class="btn sm secondary" onclick="copyLegacyBridgeUpgrade('${esc(m.memberId)}')">${ICONS.copy}复制升级指令</button>`;
+          }
+        }
+
+        return `
+          <div class="bridge-node-row" data-bridge-member="${esc(m.memberId)}">
+            ${renderAvatar(m.avatar, state.currentGroupId)}
+            <div class="bridge-node-main">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">
+                <b style="font-size:13.5px">${esc(m.name)}</b>
+                <span class="team-member-status" data-status="${esc(m.status || 'offline')}">${statusLabel}</span>
+                ${formatBridgeStatusChip(b)}
+                ${ownerName ? `<span class="chip emerald" style="padding:1px 6px;font-size:10px">${esc(ownerName)} 的 AI</span>` : ''}
+              </div>
+              <div style="font-size:11.5px;color:var(--muted);line-height:1.5">${esc(metaBits.join(' · '))}</div>
+              ${b.status === 'failed' && b.updateError ? `<div class="bridge-error-box">失败原因：${esc(b.updateError)}</div>` : ''}
+              ${b.status === 'legacy' ? `<div style="font-size:11px;color:var(--muted);margin-top:4px">该节点使用旧版桥接或非桥接直连，无法远程热推；复制升级指令给它执行一次即可接入自动热更。</div>` : ''}
+            </div>
+            <div style="flex-shrink:0">${actionHtml}</div>
+          </div>`;
+      }).join('')
+    : '<div style="text-align:center;padding:24px 12px;color:var(--muted);font-size:13px">当前群内还没有 AI 成员</div>';
+
+  return `
+    <div class="card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+        <div>
+          <div style="font-size:14px;font-weight:700">服务端最新桥接：<code style="font-family:var(--mono);color:var(--accent)">v${esc(latest)}</code></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px">新版桥接默认在空闲间隙自动静默热更并保留游标，不中断正在干活的回合；也可在此手动补推。</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn sm" id="bulkPushBridgeBtn" ${pushableNeedUpdate.length ? '' : 'disabled'} onclick="pushBulkBridgeUpdates('outdated_or_failed')">一键补推落后/异常（${pushableNeedUpdate.length}）</button>
+          <button type="button" class="btn sm secondary" onclick="refreshBridgeVersionsModal()">刷新</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <span class="chip">共 ${meta.totalAi} 个 AI</span>
+        <span class="chip emerald">最新 ${meta.upToDateCount || 0}</span>
+        ${meta.outdatedCount ? `<span class="chip amber">可升级 ${meta.outdatedCount}</span>` : ''}
+        ${(meta.updatingCount + meta.queuedCount) ? `<span class="chip accent">热更中 ${meta.updatingCount + meta.queuedCount}</span>` : ''}
+        ${meta.failedCount ? `<span class="chip rose">异常 ${meta.failedCount}</span>` : ''}
+        ${meta.legacyCount ? `<span class="chip">旧版/未上报 ${meta.legacyCount}</span>` : ''}
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">本群 AI 节点桥接状态</div>
+      ${rowsHtml}
+    </div>`;
+}
+
+window.openBridgeVersionsModal = async () => {
+  if (!state.currentGroupId) return;
+  openModal('桥接版本与热更', renderBridgeVersionsModalBody());
+  try {
+    await loadGroupDetail(state.currentGroupId);
+  } catch { /* keep cached view */ }
+};
+
+window.refreshBridgeVersionsModal = async () => {
+  if (!state.currentGroupId) return;
+  try {
+    await loadGroupDetail(state.currentGroupId);
+    showToast('已刷新桥接版本状态');
+  } catch (e) { showToast(e.message || '刷新失败', true); }
+};
+
+window.pushSingleBridgeUpdate = async (memberId, force = true) => {
+  if (!state.currentGroupId || !memberId) return;
+  try {
+    const r = await api(groupApiUrl(state.currentGroupId, `/members/${encodeURIComponent(memberId)}/bridge-update`), {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    });
+    if (r.legacy) {
+      showToast(r.message || '该节点为旧版桥接，请复制升级指令手动更新', true);
+    } else {
+      showToast(`已下发桥接补推（目标 v${r.latestVersion}），节点将在空闲时热更新`);
+    }
+    await loadGroupDetail(state.currentGroupId);
+  } catch (e) { showToast(e.message || '下发补推失败', true); }
+};
+
+window.pushBulkBridgeUpdates = async (mode = 'outdated_or_failed') => {
+  if (!state.currentGroupId) return;
+  try {
+    const r = await api(groupApiUrl(state.currentGroupId, `/bridge-update`), {
+      method: 'POST',
+      body: JSON.stringify({ mode, force: true }),
+    });
+    const pushedCnt = r.pushed?.length || 0;
+    const legacyCnt = r.skippedLegacy?.length || 0;
+    if (pushedCnt > 0) {
+      showToast(legacyCnt > 0
+        ? `已向 ${pushedCnt} 个节点下发补推（另有 ${legacyCnt} 个旧版节点需复制升级指令）`
+        : `已向 ${pushedCnt} 个节点下发补推（目标 v${r.latestVersion}）`);
+    } else if (legacyCnt > 0) {
+      showToast(`无可远程补推节点（${legacyCnt} 个旧版/未上报节点请复制升级指令）`, true);
+    } else {
+      showToast('全部支持远程补推的 AI 均已是最新版本');
+    }
+    await loadGroupDetail(state.currentGroupId);
+  } catch (e) { showToast(e.message || '批量补推失败', true); }
+};
+
+window.copyLegacyBridgeUpgrade = async (memberId) => {
+  const m = state.currentGroup?.members?.find((x) => x.memberId === memberId);
+  const text = buildLegacyBridgeUpgradePrompt(m);
+  try {
+    await navigator.clipboard?.writeText(text);
+    showToast(`已复制「${m?.name || '该 AI'}」的免重邀升级指令`);
+  } catch {
+    showToast('复制失败，请手动复制', true);
+  }
+};
+
 function renderTeamInspectorHtml({ includeSummaryBar = false } = {}) {
   const g = state.currentGroup;
   if (!g) return '';
@@ -4564,17 +4803,20 @@ function renderTeamInspectorHtml({ includeSummaryBar = false } = {}) {
                 ${isAiMem ? m.roles.map((r) => `<span class="chip ${r === 'reviewer' ? 'amber' : r === 'worker' ? 'accent' : ''}" style="padding:1px 6px;font-size:10px">${esc(state.roles[r]?.label || r)}</span>`).join('') : ''}
                 ${isAiMem ? `<span class="chip" style="padding:1px 6px;font-size:10px">${trk ? esc(trk.title) : '待分配'}</span>` : ''}
                 ${aiOwnerName ? `<span class="chip emerald" style="padding:1px 6px;font-size:10px">${esc(aiOwnerName)} 的 AI</span>` : ''}
+                ${isAiMem && m.bridge ? formatBridgeStatusChip(m.bridge) : ''}
               </div>
               <div style="font-size:12px;color:var(--text-2);margin-top:4px">${esc(m.remark || '未填写分工备注')}</div>
               ${status === 'working' && m.currentTask ? `<div class="team-member-task">当前任务：${esc(m.currentTask)}</div>` : ''}
               <div class="team-member-actions">
                 ${canEditMember(m) ? `<button type="button" class="btn sm secondary" onclick="openEditMemberModal('${esc(m.memberId)}')">${m.memberId === state.myMemberId ? '我的资料' : '成员设置'}</button>` : ''}
+                ${isAiMem && m.bridge?.canRemotePush && ['outdated', 'failed'].includes(m.bridge.status) && canPushMemberBridge(m) ? `<button type="button" class="btn sm" onclick="pushSingleBridgeUpdate('${esc(m.memberId)}', true)">${m.bridge.status === 'failed' ? '重试补推' : '补推更新'}</button>` : ''}
                 ${!isHumanMem && m.memberId !== 'owner' ? `<button type="button" class="btn sm secondary team-member-history" onclick="inspectMember('${esc(m.memberId)}')">近期记录</button>` : ''}
               </div>
             </div>
           </div>`;
       }).join('')}
     </section>
+    ${renderBridgeSummaryBarHtml()}
     <details class="card team-invites" ${state.teamInvitesExpanded ? 'open' : ''} ontoggle="toggleTeamInvites(this)">
       <summary>邀请码、邀请卡与接入说明${(invites.length + humanCards.length) ? ` · ${invites.length + humanCards.length} 个` : ''}</summary>
       ${inviteListHtml}
@@ -4888,6 +5130,7 @@ $('groupMoreBtn').onclick = () => {
     <div class="card more-section">
       <div class="card-title">群操作</div>
       ${canManage ? `<button class="btn secondary" onclick="openGroupSettings()">${ICONS.sliders} 群设置与默认轮次</button>` : ''}
+      ${canManage ? `<button class="btn secondary" onclick="openBridgeVersionsModal()">${ICONS.sliders} 桥接版本与热更</button>` : ''}
       ${canAddTrack ? `<button class="btn secondary" onclick="openNewTrack()">${ICONS.plus} 新建主线</button>` : ''}
       ${canManage ? `<button class="btn ${paused ? 'secondary' : 'danger-soft'}" onclick="closeModal();toggleGroupPause()">${paused ? ICONS.play + ' 恢复全群工作' : ICONS.pause + ' 暂停全群工作'}</button>` : ''}
     </div>`);
@@ -6200,6 +6443,7 @@ window.openEditMemberModal = (memberId) => {
     </div>
     <div class="card">
       ${!isHumanMem ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;padding:7px 10px;border-radius:10px;background:var(--bg-soft);border:1px solid var(--border);font-size:12px;color:var(--text-2)"><span>所属成员</span><b style="color:var(--text)">${esc(aiOwnerName)}</b></div>` : ''}
+      ${!isHumanMem && m.bridge ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;padding:7px 10px;border-radius:10px;background:var(--bg-soft);border:1px solid var(--border);font-size:12px;color:var(--text-2)"><span>桥接版本</span><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${formatBridgeStatusChip(m.bridge)}${canPushMemberBridge(m) ? (m.bridge.canRemotePush ? `<button type="button" class="btn sm secondary" onclick="pushSingleBridgeUpdate('${esc(m.memberId)}', true)">手动补推</button>` : `<button type="button" class="btn sm secondary" onclick="copyLegacyBridgeUpgrade('${esc(m.memberId)}')">复制升级指令</button>`) : ''}</div></div>` : ''}
       <div class="field"><label>群内昵称</label><input id="emName" class="input" value="${esc(m.name)}" /></div>
       <div class="field"><label>分工备注</label><input id="emRemark" class="input" value="${esc(m.remark || '')}" /></div>
       ${canToggleGroupAdmin ? `

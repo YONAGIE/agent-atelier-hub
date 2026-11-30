@@ -156,6 +156,13 @@ function main() {
       errors.push(`${script} 与 public/${script} 内容不一致`);
     }
   }
+  {
+    const coreVer = fs.readFileSync(path.join(ROOT, 'hub-core.js'), 'utf8').match(/\bconst\s+BRIDGE_VERSION\s*=\s*['"]([^'"]+)['"]/)?.[1] || '';
+    const bridgeVer = fs.readFileSync(path.join(ROOT, 'hub-bridge.js'), 'utf8').match(/\bconst\s+BRIDGE_VERSION\s*=\s*['"]([^'"]+)['"]/)?.[1] || '';
+    if (!coreVer || !bridgeVer || coreVer !== bridgeVer) {
+      errors.push(`hub-core.js (${coreVer || 'missing'}) 与 hub-bridge.js (${bridgeVer || 'missing'}) 的 BRIDGE_VERSION 不一致`);
+    }
+  }
 
   const files = walk(ROOT);
   for (const { full, rel } of files) {
