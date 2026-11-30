@@ -72,6 +72,7 @@ function parseArgs(argv) {
     model: '',
     effort: '',
     skipGitRepoCheck: false,
+    autoFork: true,
     wakeCmd: '',
     wakeArgs: [],
     dryRun: false,
@@ -100,6 +101,8 @@ function parseArgs(argv) {
     else if (k === '--model' && v) { out.model = v.trim(); i++; }
     else if (k === '--effort' && v) { out.effort = v.trim().toLowerCase(); i++; }
     else if (k === '--skip-git-repo-check') { out.skipGitRepoCheck = true; }
+    else if (k === '--no-auto-fork') { out.autoFork = false; }
+    else if (k === '--auto-fork') { out.autoFork = true; }
     else if (k === '--wake-cmd' && v) { out.wakeCmd = v; i++; }
     else if (k === '--wake-arg' && v !== undefined) { out.wakeArgs.push(v); i++; }
     else if (k === '--control-stdio') { out.stdioControl = true; }
@@ -567,6 +570,119 @@ function buildWakePrompt(groupId, messages, turn) {
     lines.push(`- #${m.id} [${m.type}] ${m.senderName}：${excerpt}${atts}`);
   }
   return lines.join('\n');
+}
+
+function parseForkedCodexSessionId(stdout = '', stderr = '', sourceSession = '') {
+  const src = String(sourceSession || '').trim().toLowerCase();
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const pickIfNew = (candidate) => {
+    const val = String(candidate || '').trim();
+    if (!val || !uuidRe.test(val)) return null;
+    if (src && val.toLowerCase() === src) return null;
+    return val;
+  };
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(line);
+      const found = pickIfNew(obj.thread_id || obj.session_id || obj.sessionId || obj.threadId || obj.id);
+      if (found) return found;
+    } catch { /* ignore non-JSON lines */ }
+  }
+  const combined = `${stdout || ''}\n${stderr || ''}`;
+  const labeled = combined.matchAll(/(?:thread|session)[_\s-]?id["':\s=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi);
+  for (const m of labeled) {
+    const found = pickIfNew(m[1]);
+    if (found) return found;
+  }
+  return null;
+}
+
+function forkCodexSession(opts, bin, sourceSession, secrets = [], timeoutMs = 30_000) {
+  return new Promise((resolve) => {
+    const args = ['exec', 'fork', '--json'];
+    if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
+    args.push(sourceSession);
+
+    let spawnError = null;
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let settled = false;
+    const child = spawn(bin, args, {
+      cwd: opts.cwd,
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    const stdoutRedactor = createStreamRedactor(secrets, (safe) => {
+      stdoutBuf = (stdoutBuf + safe).slice(-16384);
+    });
+    const stderrRedactor = createStreamRedactor(secrets, (safe) => {
+      stderrBuf = (stderrBuf + safe).slice(-8192);
+    });
+    const flushAll = () => {
+      const outRem = stdoutDecoder.end();
+      if (outRem) stdoutRedactor.push(outRem);
+      stdoutRedactor.flush();
+      const errRem = stderrDecoder.end();
+      if (errRem) stderrRedactor.push(errRem);
+      stderrRedactor.flush();
+    };
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        stdoutRedactor.push(Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk));
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        stderrRedactor.push(Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk));
+      });
+    }
+
+    const done = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(payload);
+    };
+
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      flushAll();
+      done({
+        ok: false,
+        sessionId: null,
+        exitCode: 1,
+        signal: 'SIGTERM',
+        spawnError: null,
+        stderrTail: redactText(stderrBuf || 'codex exec fork 超时', secrets),
+      });
+    }, Math.max(3_000, Number(timeoutMs) || 30_000));
+
+    child.on('error', (err) => {
+      spawnError = err;
+    });
+    child.once('close', (code, signal) => {
+      flushAll();
+      const safeOut = redactText(stdoutBuf, secrets);
+      const safeErr = redactText(stderrBuf, secrets);
+      const sessionId = !spawnError && !signal && code === 0
+        ? parseForkedCodexSessionId(safeOut, safeErr, sourceSession)
+        : null;
+      done({
+        ok: Boolean(sessionId),
+        sessionId,
+        exitCode: code ?? 1,
+        signal: signal || null,
+        spawnError,
+        stderrTail: safeErr,
+      });
+    });
+  });
 }
 
 function runResume(opts, bin, promptText, turn, token = '') {
@@ -1121,6 +1237,7 @@ function buildReloadChildArgs(opts, runtime) {
   if (opts.model) args.push('--model', opts.model);
   if (opts.effort) args.push('--effort', opts.effort);
   if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
+  if (opts.autoFork === false) args.push('--no-auto-fork');
   if (opts.wakeCmd) args.push('--wake-cmd', opts.wakeCmd);
   for (const a of opts.wakeArgs || []) args.push('--wake-arg', a);
   if (opts.attachmentDir) args.push('--attachment-dir', opts.attachmentDir);
@@ -1301,6 +1418,7 @@ function buildWorkerChildArgs(opts, sinceId) {
   if (opts.model) args.push('--model', opts.model);
   if (opts.effort) args.push('--effort', opts.effort);
   if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
+  if (opts.autoFork === false) args.push('--no-auto-fork');
   if (opts.wakeCmd) args.push('--wake-cmd', opts.wakeCmd);
   for (const a of opts.wakeArgs || []) args.push('--wake-arg', a);
   if (opts.attachmentDir) args.push('--attachment-dir', opts.attachmentDir);
@@ -1476,6 +1594,14 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         sinceId = parsed.sinceId;
       }
       if (parsed.memberId) lastMemberId = parsed.memberId;
+      if (parsed.event === 'bridge_session_forked' && typeof parsed.toSession === 'string' && parsed.toSession.trim()) {
+        opts.session = parsed.toSession.trim();
+        emitSup(parsed);
+        return;
+      }
+      if (typeof parsed.session === 'string' && parsed.session.trim()) {
+        opts.session = parsed.session.trim();
+      }
 
       if (parsed.event === 'bridge_ready') {
         finishReady({ ok: true, worker, readyEvent: parsed });
@@ -1971,6 +2097,7 @@ async function main() {
           draining: runtime.drainRequested,
           reloading: Boolean(runtime.pendingReload),
           memberId: runtime.self?.memberId || null,
+          session: opts.session || null,
         });
         return;
       }
@@ -2066,6 +2193,7 @@ async function main() {
             pid: process.pid,
             sinceId: runtime.sinceId,
             memberId: runtime.self?.memberId || null,
+            session: opts.session || null,
             group: opts.group,
           });
           console.log(`[hub-bridge] drained cleanly (pid=${process.pid}, since=${runtime.sinceId})`);
@@ -2105,7 +2233,8 @@ async function main() {
       runtime.busy = true;
       try {
         const prompt = buildWakePrompt(opts.group, turn.messages, turn);
-        runResult = await runResume(opts, bin, redactText(prompt, secrets), turn, token);
+        const safePrompt = redactText(prompt, secrets);
+        runResult = await runResume(opts, bin, safePrompt, turn, token);
         wakeReport = classifyWakeFailure({
           exitCode: runResult.exitCode,
           signal: runResult.signal,
@@ -2113,6 +2242,43 @@ async function main() {
           stderr: redactText(runResult.stderrTail, secrets),
           durationMs: runResult.durationMs,
         });
+        if (
+          wakeReport.errorCode === 'desktop_writer_lock'
+          && opts.platform === 'codex'
+          && !opts.wakeCmd
+          && opts.session
+          && opts.autoFork !== false
+        ) {
+          const prevSession = opts.session;
+          console.log(`[hub-bridge] 检测到 Codex 桌面端会话写锁（${prevSession}），正在自动执行 codex exec fork 派生独立无锁分支…`);
+          const forkRes = await forkCodexSession(opts, bin, prevSession, secrets);
+          if (forkRes.ok && forkRes.sessionId) {
+            opts.session = forkRes.sessionId;
+            emitLifecycleEvent(opts, token, {
+              event: 'bridge_session_forked',
+              pid: process.pid,
+              fromSession: prevSession,
+              toSession: forkRes.sessionId,
+              session: forkRes.sessionId,
+              group: opts.group,
+            });
+            console.log(`[hub-bridge] 已自动分叉独立无锁分支 ${forkRes.sessionId}（原 ${prevSession}），立即重试本轮并在后续轮次持续复用。`);
+            runResult = await runResume(opts, bin, safePrompt, turn, token);
+            wakeReport = classifyWakeFailure({
+              exitCode: runResult.exitCode,
+              signal: runResult.signal,
+              spawnError: runResult.spawnError,
+              stderr: redactText(runResult.stderrTail, secrets),
+              durationMs: runResult.durationMs,
+            });
+          } else {
+            const forkReason = redactText(
+              forkRes.spawnError?.message || forkRes.stderrTail || `code=${forkRes.exitCode}`,
+              secrets,
+            ).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 90);
+            wakeReport.errorDetail = `${wakeReport.errorDetail}（自动 fork 失败：${forkReason}）`.slice(0, 260);
+          }
+        }
         if (wakeReport.errorDetail) {
           wakeReport.errorDetail = redactText(wakeReport.errorDetail, secrets);
         }
@@ -2164,6 +2330,8 @@ module.exports = {
   findCodexBinary,
   classifyWakeFailure,
   resolveWakeArgs,
+  parseForkedCodexSessionId,
+  forkCodexSession,
   redactText,
   createStreamRedactor,
   verifyBridgeScriptSyntax,

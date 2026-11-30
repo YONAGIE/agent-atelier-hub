@@ -801,3 +801,211 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
+
+test('hub-bridge.js Codex desktop_writer_lock auto-forks unlocked session, reuses across turns/reloads, and respects --no-auto-fork', async () => {
+  const {
+    parseForkedCodexSessionId,
+    parseArgs,
+    buildReloadChildArgs,
+    buildWorkerChildArgs,
+  } = require('../hub-bridge.js');
+
+  const lockedUuid = '11111111-1111-4111-8111-111111111111';
+  const forkedUuid = '22222222-2222-4222-8222-222222222222';
+
+  // Unit assertions for parser & flags
+  assert.equal(
+    parseForkedCodexSessionId(`{"type":"thread.started","thread_id":"${forkedUuid}"}\n`, '', lockedUuid),
+    forkedUuid,
+  );
+  assert.equal(
+    parseForkedCodexSessionId(`{"type":"thread.started","thread_id":"${lockedUuid}"}\n`, '', lockedUuid),
+    null,
+    'must reject returning the same locked source UUID',
+  );
+  assert.equal(
+    parseForkedCodexSessionId('', `session id: ${forkedUuid}\n`, lockedUuid),
+    forkedUuid,
+  );
+  const parsedNoAutoFork = parseArgs(['node', 'hub-bridge.js', '--no-auto-fork']);
+  assert.equal(parsedNoAutoFork.autoFork, false);
+  assert.ok(buildReloadChildArgs(parsedNoAutoFork, { sinceId: 5 }).includes('--no-auto-fork'));
+  assert.ok(buildWorkerChildArgs(parsedNoAutoFork, 5).includes('--no-auto-fork'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-codex-autofork-'));
+  const srv = await startTestServer(tmpDir, 'owner-autofork-pass-2026');
+  let sup = null;
+  let noForkBridge = null;
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const login = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: 'owner-autofork-pass-2026' }),
+    });
+    const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    const grp = await owner('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Codex自动分叉群', trackTitle: '主线一' }),
+    });
+    const gid = grp.data.meta.id;
+    const trackId = grp.data.state.tracks[0].id;
+    const gPath = `/api/groups/${encodeURIComponent(gid)}`;
+
+    const inv = await owner(`${gPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, roles: ['worker'], maxUses: 1 }),
+    });
+    const joined = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: inv.data.invite.code, name: '自动分叉Codex', clientType: 'codex' }),
+    });
+    const token = joined.data.sessionToken;
+    const sinceId = joined.data.recentMessages.at(-1)?.id || 1;
+
+    // Fake `exec` script executed via `--bin process.execPath --cwd tmpDir`:
+    // - `resume ... lockedUuid` -> fails with `already has an active writer`
+    // - `fork --json lockedUuid` -> returns JSONL thread.started with forkedUuid
+    // - `resume ... forkedUuid` -> succeeds and records invocation
+    const cliLog = path.join(tmpDir, 'codex-cli-calls.jsonl');
+    const fakeExecPath = path.join(tmpDir, 'exec');
+    fs.writeFileSync(fakeExecPath, [
+      "const fs = require('node:fs');",
+      `const logFile = ${JSON.stringify(cliLog)};`,
+      `const LOCKED = ${JSON.stringify(lockedUuid)};`,
+      `const FORKED = ${JSON.stringify(forkedUuid)};`,
+      'const args = process.argv.slice(2);',
+      'const sub = args[0] || "";',
+      'const hasLocked = args.includes(LOCKED);',
+      'const hasForked = args.includes(FORKED);',
+      'fs.appendFileSync(logFile, JSON.stringify({ sub, session: hasForked ? FORKED : (hasLocked ? LOCKED : ""), sourceMessageId: Number(process.env.HUB_SOURCE_MESSAGE_ID || 0), args }) + "\\n");',
+      'if (sub === "fork" && hasLocked) {',
+      '  process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: FORKED }) + "\\n");',
+      '  process.exit(0);',
+      '}',
+      'if (sub === "resume" && hasLocked) {',
+      '  process.stderr.write("thread-store conflict: thread " + LOCKED + " already has an active writer\\n");',
+      '  process.exit(1);',
+      '}',
+      'if (sub === "resume" && hasForked) {',
+      '  process.exit(0);',
+      '}',
+      'process.stderr.write("unexpected args: " + args.join(" ") + "\\n");',
+      'process.exit(2);',
+    ].join('\n'), 'utf8');
+
+    const bridgePath = path.join(__dirname, '..', 'hub-bridge.js');
+    sup = createBridgeHarness(bridgePath, [
+      '--hub', srv.baseUrl,
+      '--platform', 'codex',
+      '--group', gid,
+      '--name', '自动分叉Codex',
+      '--session', lockedUuid,
+      '--since', String(sinceId),
+      '--cwd', tmpDir,
+      '--bin', process.execPath,
+      '--handover-stdin',
+      '--supervise',
+    ]);
+    sup.sendLine({ sessionToken: token, sinceId });
+    await sup.waitForEvent((e) => e.event === 'bridge_ready', 12_000, 'autofork supervisor ready');
+
+    // 1. First message hits lockedUuid -> auto-forks to forkedUuid -> immediately retries & completes with 0 wake failures!
+    const msg1 = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@自动分叉Codex 报号1' }),
+    });
+    const forkedEv = await sup.waitForEvent((e) => e.event === 'bridge_session_forked', 12_000, 'bridge_session_forked');
+    assert.equal(forkedEv.fromSession, lockedUuid);
+    assert.equal(forkedEv.toSession, forkedUuid);
+
+    const logAfter1 = await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 3, 12_000);
+    const calls1 = logAfter1.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls1[0].sub, 'resume');
+    assert.equal(calls1[0].session, lockedUuid);
+    assert.equal(calls1[1].sub, 'fork');
+    assert.equal(calls1[1].session, lockedUuid);
+    assert.equal(calls1[2].sub, 'resume');
+    assert.equal(calls1[2].session, forkedUuid);
+    assert.equal(calls1[2].sourceMessageId, msg1.data.message.id);
+
+    // Wait briefly for finishTurn to land and confirm ZERO failed wakeReports on msg1
+    await new Promise((r) => setTimeout(r, 350));
+    const detail1 = (await owner(gPath)).data;
+    const savedMsg1 = detail1.messages.find((m) => m.id === msg1.data.message.id);
+    const failed1 = (savedMsg1.wakeReports || []).filter((r) => r.outcome && r.outcome !== 'completed');
+    assert.equal(failed1.length, 0, 'Auto-forked retry must complete cleanly without wake failure banner');
+
+    // 2. Second message reuses forkedUuid directly without calling fork again
+    const msg2 = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@自动分叉Codex 报号2' }),
+    });
+    const logAfter2 = await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 4, 12_000);
+    const calls2 = logAfter2.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls2[3].sub, 'resume');
+    assert.equal(calls2[3].session, forkedUuid);
+    assert.equal(calls2[3].sourceMessageId, msg2.data.message.id);
+    assert.equal(calls2.filter((c) => c.sub === 'fork').length, 1);
+
+    // 3. Hot-reload under supervisor preserves forkedUuid onto next generation worker!
+    sup.sendLine({ action: 'reload' });
+    await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 2, 12_000, 'reload keeps forked session');
+    const msg3 = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@自动分叉Codex 热更后报号3' }),
+    });
+    const logAfter3 = await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 5, 12_000);
+    const calls3 = logAfter3.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls3[4].sub, 'resume');
+    assert.equal(calls3[4].session, forkedUuid);
+    assert.equal(calls3[4].sourceMessageId, msg3.data.message.id);
+    assert.equal(calls3.filter((c) => c.sub === 'fork').length, 1, 'Reloaded worker must inherit forkedUuid without forking again');
+
+    sup.sendLine({ action: 'drain' });
+    await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain autofork supervisor');
+    assert.equal((await sup.exitPromise).code, 0);
+
+    // 4. Verify --no-auto-fork disables auto-fork and reports desktop_writer_lock cleanly
+    const curSince = msg3.data.message.id;
+    noForkBridge = createBridgeHarness(bridgePath, [
+      '--hub', srv.baseUrl,
+      '--platform', 'codex',
+      '--group', gid,
+      '--name', '自动分叉Codex',
+      '--session', lockedUuid,
+      '--since', String(curSince),
+      '--cwd', tmpDir,
+      '--bin', process.execPath,
+      '--no-auto-fork',
+      '--handover-stdin',
+    ]);
+    noForkBridge.sendLine({ sessionToken: token, sinceId: curSince });
+    await noForkBridge.waitForEvent((e) => e.event === 'bridge_ready', 12_000, 'no-auto-fork bridge ready');
+
+    const msg4 = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@自动分叉Codex 禁分叉测试4' }),
+    });
+    await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 6, 12_000);
+    await new Promise((r) => setTimeout(r, 450));
+    const calls4 = fs.readFileSync(cliLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls4.length, 6, '--no-auto-fork must not call fork');
+    assert.equal(calls4[5].sub, 'resume');
+    assert.equal(calls4[5].session, lockedUuid);
+
+    const detail4 = (await owner(gPath)).data;
+    const savedMsg4 = detail4.messages.find((m) => m.id === msg4.data.message.id);
+    assert.equal(savedMsg4.wakeReports?.[0]?.errorCode, 'desktop_writer_lock');
+    assert.equal(savedMsg4.wakeReports?.[0]?.roundRefunded, true);
+
+    noForkBridge.sendLine({ action: 'drain' });
+    await noForkBridge.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain no-auto-fork bridge');
+    assert.equal((await noForkBridge.exitPromise).code, 0);
+  } finally {
+    sup?.kill();
+    noForkBridge?.kill();
+    await new Promise((r) => setTimeout(r, 150));
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
