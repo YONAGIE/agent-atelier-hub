@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const net = require('net');
 const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 const { StringDecoder } = require('string_decoder');
@@ -72,7 +73,19 @@ function parseArgs(argv) {
     model: '',
     effort: '',
     skipGitRepoCheck: false,
-    autoFork: true,
+    autoFork: false,
+    desktopFallback: true,
+    desktopStartTimeoutMs: 180_000,
+    desktopRpc: '',
+    rpcAction: '',
+    rpcSource: 0,
+    rpcType: 'chat',
+    rpcContent: '',
+    rpcTool: '',
+    rpcJson: '',
+    rpcDeliverableKind: '',
+    rpcPurpose: '',
+    rpcStdin: false,
     wakeCmd: '',
     wakeArgs: [],
     dryRun: false,
@@ -103,6 +116,23 @@ function parseArgs(argv) {
     else if (k === '--skip-git-repo-check') { out.skipGitRepoCheck = true; }
     else if (k === '--no-auto-fork') { out.autoFork = false; }
     else if (k === '--auto-fork') { out.autoFork = true; }
+    else if (k === '--no-desktop-fallback') { out.desktopFallback = false; }
+    else if (k === '--desktop-fallback') { out.desktopFallback = true; }
+    else if (k === '--desktop-start-timeout-ms' && v) {
+      const parsed = Number(v);
+      if (Number.isFinite(parsed)) out.desktopStartTimeoutMs = Math.max(1_000, Math.min(600_000, Math.trunc(parsed)));
+      i++;
+    }
+    else if (k === '--desktop-rpc' && v) { out.desktopRpc = v.trim(); i++; }
+    else if (k === '--action' && v) { out.rpcAction = v.trim().toLowerCase(); i++; }
+    else if (k === '--source' && v) { out.rpcSource = Number(v); i++; }
+    else if (k === '--type' && v) { out.rpcType = v.trim().toLowerCase(); i++; }
+    else if (k === '--content' && v !== undefined) { out.rpcContent = v; i++; }
+    else if (k === '--tool' && v) { out.rpcTool = v.trim(); i++; }
+    else if (k === '--json' && v !== undefined) { out.rpcJson = v; i++; }
+    else if (k === '--deliverable-kind' && v) { out.rpcDeliverableKind = v.trim().toLowerCase(); i++; }
+    else if (k === '--purpose' && v !== undefined) { out.rpcPurpose = v; i++; }
+    else if (k === '--stdin') { out.rpcStdin = true; }
     else if (k === '--wake-cmd' && v) { out.wakeCmd = v; i++; }
     else if (k === '--wake-arg' && v !== undefined) { out.wakeArgs.push(v); i++; }
     else if (k === '--control-stdio') { out.stdioControl = true; }
@@ -122,8 +152,9 @@ function parseArgs(argv) {
     else if (k === '--dry-run') { out.dryRun = true; }
   }
   if (out.wakeCmd && !argv.includes('--platform')) out.platform = 'custom';
-  if (!out.session && out.platform === 'codex') out.session = process.env.CODEX_THREAD_ID || '';
-  if (!out.bin) out.bin = (out.platform === 'claude' ? process.env.CLAUDE_BIN : (out.platform === 'codex' ? process.env.CODEX_BIN : '')) || '';
+  const isCodexLike = out.platform === 'codex' || out.platform === 'codex-desktop';
+  if (!out.session && isCodexLike) out.session = process.env.CODEX_THREAD_ID || '';
+  if (!out.bin) out.bin = (out.platform === 'claude' ? process.env.CLAUDE_BIN : (isCodexLike ? process.env.CODEX_BIN : '')) || '';
   return out;
 }
 
@@ -685,6 +716,505 @@ function forkCodexSession(opts, bin, sourceSession, secrets = [], timeoutMs = 30
   });
 }
 
+function desktopPipePath(sessionId) {
+  const clean = String(sessionId || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+  if (process.platform === 'win32') {
+    return `\\\\.\\pipe\\AtelierHubDesktop-${clean}`;
+  }
+  return path.join(os.tmpdir(), `atelier-hub-desktop-${clean}.sock`);
+}
+
+function readAllStdinUtf8(maxBytes = 512 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    process.stdin.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      total += buf.length;
+      if (total > maxBytes) {
+        reject(new Error('stdin 内容超过上限（512KB）'));
+        process.stdin.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    process.stdin.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    process.stdin.once('error', reject);
+  });
+}
+
+async function runDesktopRpcClient(opts) {
+  const sessionId = String(opts.desktopRpc || '').trim();
+  if (!SESSION_ID.test(sessionId)) {
+    throw new Error('--desktop-rpc 必须为有效的会话 UUID');
+  }
+  const envThread = String(process.env.CODEX_THREAD_ID || '').trim();
+  if (envThread && envThread.toLowerCase() !== sessionId.toLowerCase()) {
+    throw new Error('Hub connection belongs to a different Codex conversation');
+  }
+  const action = String(opts.rpcAction || 'status').trim().toLowerCase();
+  const payload = {
+    action,
+    sourceMessageId: Number.isSafeInteger(opts.rpcSource) && opts.rpcSource >= 0 ? opts.rpcSource : 0,
+    type: opts.rpcType || 'chat',
+    content: opts.rpcContent || '',
+    tool: opts.rpcTool || '',
+    deliverableKind: opts.rpcDeliverableKind || '',
+    purpose: opts.rpcPurpose || '',
+  };
+  if (opts.rpcJson) {
+    try {
+      payload.body = JSON.parse(opts.rpcJson);
+    } catch {
+      throw new Error('--json 参数不是合法 JSON');
+    }
+  }
+  if (opts.rpcStdin) {
+    const stdinText = await readAllStdinUtf8();
+    if (action === 'tool') {
+      try {
+        payload.body = JSON.parse(stdinText);
+      } catch {
+        throw new Error('--action tool --stdin 输入不是合法 JSON');
+      }
+    } else {
+      payload.content = stdinText;
+    }
+  }
+
+  const pipe = desktopPipePath(sessionId);
+  const responseText = await new Promise((resolve, reject) => {
+    let settled = false;
+    let buf = '';
+    const sock = net.createConnection(pipe);
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch { /* ignore */ }
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const timer = setTimeout(() => done(new Error('连接本机桌面桥接管道超时（45s）')), 45_000);
+    sock.once('connect', () => {
+      sock.write(JSON.stringify(payload) + '\n', 'utf8');
+    });
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const idx = buf.indexOf('\n');
+      if (idx >= 0) done(null, buf.slice(0, idx).trim());
+    });
+    sock.once('end', () => {
+      if (buf.trim()) done(null, buf.trim());
+      else done(new Error('本机桌面桥接未返回响应'));
+    });
+    sock.once('error', (err) => {
+      done(new Error(`无法连接本机桌面桥接（${err.code || err.message}），请确认 hub-bridge.js 正在运行`));
+    });
+  });
+
+  process.stdout.write(responseText + '\n');
+  let parsed = null;
+  try { parsed = JSON.parse(responseText); } catch { /* ignore */ }
+  if (!parsed || parsed.ok !== true) process.exitCode = 1;
+}
+
+function buildDesktopWakePrompt(opts, turn) {
+  const scriptPath = path.resolve(process.argv[1] || __filename);
+  const rpcBase = `node "${scriptPath}" --desktop-rpc ${opts.session}`;
+  const src = turn.sourceMessageId;
+  const lines = [
+    `[Agent Atelier Hub 桌面自动唤醒] 协作群「${opts.group}」收到新消息 #${src}，已为当前可见的 Codex 桌面会话领取工作轮次。`,
+    '你当前就在用户可见的 Codex 桌面端会话里，请直接在本会话处理并回复，不要另起后台 CLI 或 fork 不可见分支。',
+    '按顺序用下方单文件桌面管道命令与 Hub 交互（凭证保存在桥接内存中，禁止读取或输出凭证）：',
+    `1. 读取最新上下文、主线规则与可用工具：${rpcBase} --action read --source ${src}`,
+    `2. 若需动手执行，先写明一句话当前任务：${rpcBase} --action task --source ${src} --content "一句话任务"`,
+    `3. 向群里回复或交成果：${rpcBase} --action reply --source ${src} --type chat --content "回复内容"（长文/多行中文可加 --stdin；交交付物用 --type deliverable --deliverable-kind process|final --purpose "目的"；调用任意工具用 --action tool --tool <工具名> --source ${src} --stdin）`,
+    `4. 看到真实群消息编号后立刻结束本轮并恢复监听：${rpcBase} --action finish --source ${src}`,
+    '',
+    '触发本次唤醒的消息摘要：',
+  ];
+  for (const m of turn.messages || []) {
+    const excerpt = String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+    const atts = Array.isArray(m.attachments) && m.attachments.length
+      ? ' ' + m.attachments.map((a) => `[附件:${a.name || a.id} id=${a.id}${a.isImage ? ' 图片' : ''}]`).join(' ')
+      : '';
+    lines.push(`- #${m.id} [${m.type}] ${m.senderName}：${excerpt}${atts}`);
+  }
+  return lines.join('\n');
+}
+
+function runCodexDesktopQueue(opts, bin, wakePrompt, secrets = [], timeoutMs = 20_000) {
+  return new Promise((resolve) => {
+    const args = ['queue', '--thread', opts.session, '--resume', '--message', wakePrompt];
+    let spawnError = null;
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let settled = false;
+    console.log(`[hub-bridge] queueing wake into Codex desktop thread ${opts.session} via: ${bin} queue`);
+    const child = spawn(bin, args, {
+      cwd: opts.cwd,
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    const stdoutRedactor = createStreamRedactor(secrets, (safe) => {
+      stdoutBuf = (stdoutBuf + safe).slice(-8192);
+    });
+    const stderrRedactor = createStreamRedactor(secrets, (safe) => {
+      stderrBuf = (stderrBuf + safe).slice(-8192);
+    });
+    const flushAll = () => {
+      const outRem = stdoutDecoder.end();
+      if (outRem) stdoutRedactor.push(outRem);
+      stdoutRedactor.flush();
+      const errRem = stderrDecoder.end();
+      if (errRem) stderrRedactor.push(errRem);
+      stderrRedactor.flush();
+    };
+    if (child.stdout) child.stdout.on('data', (c) => stdoutRedactor.push(Buffer.isBuffer(c) ? stdoutDecoder.write(c) : String(c)));
+    if (child.stderr) child.stderr.on('data', (c) => stderrRedactor.push(Buffer.isBuffer(c) ? stderrDecoder.write(c) : String(c)));
+    const done = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      flushAll();
+      done({ exitCode: 1, signal: 'SIGTERM', spawnError: null, stdoutTail: redactText(stdoutBuf, secrets), stderrTail: redactText(stderrBuf || 'codex queue 超时', secrets) });
+    }, Math.max(3_000, Number(timeoutMs) || 20_000));
+    child.on('error', (err) => { spawnError = err; });
+    child.once('close', (code, signal) => {
+      flushAll();
+      done({
+        exitCode: code ?? 1,
+        signal: signal || null,
+        spawnError,
+        stdoutTail: redactText(stdoutBuf, secrets),
+        stderrTail: redactText(stderrBuf, secrets),
+      });
+    });
+  });
+}
+
+async function startDesktopRpcServer(opts, token, runtime) {
+  const pipePath = desktopPipePath(opts.session);
+  const base = hubApiBase(opts);
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  if (process.platform !== 'win32') {
+    try { fs.rmSync(pipePath, { force: true }); } catch { /* ignore */ }
+  }
+
+  async function hubReq(suffix, { method, body, turnId } = {}) {
+    const rawMethod = (method || (body !== undefined ? 'POST' : 'GET')).toUpperCase();
+    const headers = { Accept: 'application/json', 'X-Session-Token': token };
+    if (body !== undefined) headers['Content-Type'] = 'application/json; charset=utf-8';
+    if (turnId) headers['X-Hub-Turn-Id'] = turnId;
+    const response = await fetch(base + suffix, {
+      method: rawMethod,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      redirect: 'error',
+      signal: AbortSignal.timeout(25_000),
+    });
+    const text = await response.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    if (!response.ok) {
+      throw new Error(redactText(data.error || `Hub 返回 HTTP ${response.status}`, secrets));
+    }
+    return data;
+  }
+
+  function resolveTurn(source) {
+    const t = runtime.desktopTurn;
+    if (!t || t.finished) throw new Error('当前没有进行中的桌面工作轮次');
+    if (source && t.sourceMessageId && Number(source) !== Number(t.sourceMessageId)) {
+      throw new Error(`源消息 #${source} 与当前活跃轮次 #${t.sourceMessageId} 不匹配`);
+    }
+    return t;
+  }
+
+  function markTurnStarted(turn) {
+    if (!turn) return;
+    if (!turn.started) {
+      turn.started = true;
+      if (turn.startDeadline) {
+        clearTimeout(turn.startDeadline);
+        turn.startDeadline = null;
+      }
+    }
+  }
+
+  async function handleRpc(cmd) {
+    const action = String(cmd?.action || 'status').trim().toLowerCase();
+    const source = Number(cmd?.sourceMessageId || 0);
+    if (action === 'status') {
+      return {
+        ok: true,
+        pid: process.pid,
+        platform: opts.platform,
+        group: opts.group,
+        session: opts.session,
+        sinceId: runtime.sinceId,
+        memberId: runtime.self?.memberId || null,
+        activeSource: runtime.desktopTurn?.sourceMessageId || null,
+        started: Boolean(runtime.desktopTurn?.started),
+      };
+    }
+
+    if (action === 'read') {
+      const turn = source > 0 ? resolveTurn(source) : (runtime.desktopTurn && !runtime.desktopTurn.finished ? runtime.desktopTurn : null);
+      const since = source > 0 ? Math.max(0, source - 1) : Math.max(0, (runtime.sinceId || 0) - 12);
+      const [stateRes, feedRes, toolsRes] = await Promise.all([
+        hubReq('/state'),
+        hubReq(`/messages?sinceId=${since}&limit=32`),
+        hubReq('/tools').catch(() => ({ tools: [] })),
+      ]);
+      const ctx = stateRes.agentContext || feedRes.agentContext || null;
+      if (ctx?.member) runtime.self = ctx.member;
+      const msgs = (feedRes.messages || []).map((m) => ({
+        id: m.id,
+        type: m.type,
+        senderName: m.senderName,
+        memberId: m.memberId,
+        trackId: m.trackId || null,
+        replyToId: m.replyTo?.id || null,
+        content: redactText(m.content || '', secrets),
+        attachments: (m.attachments || []).map((a) => ({ id: a.id, name: a.name, isImage: Boolean(a.isImage) })),
+      }));
+      if (msgs.length) {
+        const maxId = Math.max(...msgs.map((m) => Number(m.id || 0)));
+        if (maxId > (runtime.sinceId || 0)) runtime.sinceId = maxId;
+      }
+      if (turn) markTurnStarted(turn);
+      return {
+        ok: true,
+        member: ctx?.member || runtime.self || null,
+        track: ctx?.track || null,
+        canStart: ctx?.canStart ?? null,
+        reason: ctx?.reason || null,
+        tools: (toolsRes.tools || []).map((t) => t.name),
+        messages: msgs,
+        sourcePresent: !source || msgs.some((m) => m.id === source),
+      };
+    }
+
+    if (action === 'task') {
+      const turn = resolveTurn(source);
+      markTurnStarted(turn);
+      const currentTask = String(cmd.content || '').replace(/[\r\n]+/g, ' ').trim();
+      if (!currentTask || currentTask.length > 200) throw new Error('currentTask 须为 1~200 个字符');
+      const res = await hubReq('/tools/hub_update_status', {
+        body: { status: 'working', currentTask },
+        turnId: turn.turnId,
+      });
+      return {
+        ok: true,
+        status: res.result?.agentContext?.member?.status || 'working',
+        currentTask: res.result?.agentContext?.member?.currentTask || currentTask,
+      };
+    }
+
+    if (action === 'reply' || action === 'send' || action === 'report') {
+      const turn = resolveTurn(source);
+      markTurnStarted(turn);
+      const content = String(cmd.content || '').trim();
+      if (!content) throw new Error('回复内容不能为空');
+      const type = ['chat', 'deliverable', 'review_pass', 'review_reject', 'blocker'].includes(cmd.type) ? cmd.type : 'chat';
+      const replyToId = source > 0 ? source : (turn.sourceMessageId || null);
+      const trackId = turn.trackId || runtime.self?.trackId || null;
+      let res;
+      if (type === 'deliverable') {
+        res = await hubReq('/tools/hub_submit_deliverable', {
+          body: {
+            trackId,
+            deliverableKind: cmd.deliverableKind === 'process' ? 'process' : 'final',
+            purpose: String(cmd.purpose || '桌面会话阶段交付').trim(),
+            content,
+            replyToId,
+          },
+          turnId: turn.turnId,
+        });
+      } else {
+        res = await hubReq('/messages', {
+          body: {
+            trackId,
+            type,
+            replyToId,
+            content,
+            contentFormat: type === 'chat' ? 'text' : 'markdown',
+          },
+          turnId: turn.turnId,
+        });
+      }
+      const messageId = res.message?.id ?? res.result?.message?.id ?? null;
+      if (Number.isSafeInteger(messageId)) {
+        turn.reportId = messageId;
+        if (messageId > (runtime.sinceId || 0)) runtime.sinceId = messageId;
+      }
+      return { ok: true, messageId, deduplicated: Boolean(res.deduplicated || res.result?.deduplicated) };
+    }
+
+    if (action === 'tool') {
+      const toolName = String(cmd.tool || '').trim();
+      if (!/^[a-z0-9_]{2,64}$/i.test(toolName)) throw new Error('工具名格式无效');
+      const turn = runtime.desktopTurn && !runtime.desktopTurn.finished ? runtime.desktopTurn : null;
+      if (turn) markTurnStarted(turn);
+      const body = cmd.body && typeof cmd.body === 'object' ? cmd.body : {};
+      const res = await hubReq(`/tools/${encodeURIComponent(toolName)}`, {
+        body,
+        turnId: turn?.turnId || null,
+      });
+      const maybeId = res.result?.message?.id;
+      if (turn && Number.isSafeInteger(maybeId)) turn.reportId = maybeId;
+      return { ok: true, result: res.result ?? res };
+    }
+
+    if (action === 'finish') {
+      const turn = resolveTurn(source);
+      markTurnStarted(turn);
+      const ok = await finishTurn(opts, token, turn.turnId, { outcome: 'completed' });
+      if (!ok) throw new Error('Hub 未能释放该轮次');
+      turn.finished = true;
+      if (typeof turn.done === 'function') turn.done();
+      return { ok: true, released: true, reportId: turn.reportId };
+    }
+
+    throw new Error(`不支持的桌面管道指令: ${action}`);
+  }
+
+  const server = net.createServer((sock) => {
+    let buf = '';
+    let handled = false;
+    sock.setEncoding('utf8');
+    sock.on('data', async (chunk) => {
+      if (handled) return;
+      buf += chunk;
+      if (buf.length > 600 * 1024) {
+        handled = true;
+        sock.end(JSON.stringify({ ok: false, error: '请求体过大' }) + '\n');
+        return;
+      }
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      handled = true;
+      const line = buf.slice(0, nl).trim();
+      let response;
+      try {
+        const parsed = JSON.parse(line);
+        response = await handleRpc(parsed);
+      } catch (err) {
+        response = { ok: false, error: redactText(err.message || '桌面管道处理失败', secrets) };
+      }
+      const safeJson = redactText(JSON.stringify(response), secrets);
+      try { sock.end(safeJson + '\n'); } catch { /* ignore */ }
+    });
+    sock.on('error', () => {});
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(pipePath, () => {
+      server.off('error', reject);
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(pipePath, 0o600); } catch { /* ignore */ }
+      }
+      resolve();
+    });
+  });
+
+  return {
+    pipePath,
+    close() {
+      try { server.close(); } catch { /* ignore */ }
+      if (process.platform !== 'win32') {
+        try { fs.rmSync(pipePath, { force: true }); } catch { /* ignore */ }
+      }
+    },
+  };
+}
+
+async function runCodexDesktopTurn(opts, bin, turn, runtime, secrets) {
+  let resolveDone;
+  const completion = new Promise((resolve) => { resolveDone = resolve; });
+  const current = {
+    turnId: turn.turnId,
+    sourceMessageId: turn.sourceMessageId,
+    trackId: turn.agentContext?.member?.trackId || turn.agentContext?.track?.id || null,
+    started: false,
+    finished: false,
+    reportId: null,
+    startDeadline: null,
+    workDeadline: null,
+    done: () => resolveDone(),
+  };
+  runtime.desktopTurn = current;
+
+  try {
+    const wakePrompt = redactText(buildDesktopWakePrompt(opts, turn), secrets);
+    const queueRes = await runCodexDesktopQueue(opts, bin, wakePrompt, secrets);
+    if (queueRes.spawnError || queueRes.signal || queueRes.exitCode !== 0) {
+      const detail = redactText(
+        queueRes.spawnError?.message || queueRes.stderrTail || queueRes.stdoutTail || `code=${queueRes.exitCode}`,
+        secrets,
+      ).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 180);
+      return {
+        finishedByRpc: false,
+        wakeReport: {
+          outcome: 'launch_failed',
+          errorCode: 'desktop_queue_failed',
+          errorDetail: `投递到 Codex 桌面会话失败：${detail}`.slice(0, 260),
+        },
+      };
+    }
+
+    const startTimeoutMs = Math.max(1_000, Number(opts.desktopStartTimeoutMs) || 180_000);
+    if (!current.started && !current.finished) {
+      current.startDeadline = setTimeout(() => {
+        if (!current.started && !current.finished) current.done();
+      }, startTimeoutMs);
+    }
+    current.workDeadline = setTimeout(() => {
+      if (!current.finished) current.done();
+    }, 25 * 60_000);
+
+    await completion;
+    if (current.finished) {
+      return {
+        finishedByRpc: true,
+        wakeReport: { outcome: 'completed', errorCode: null, errorDetail: null },
+      };
+    }
+    if (!current.started) {
+      return {
+        finishedByRpc: false,
+        wakeReport: {
+          outcome: 'launch_failed',
+          errorCode: 'desktop_queue_unconfirmed',
+          errorDetail: '未能确认此 Codex 桌面会话已开始处理该轮，请检查 Codex 桌面窗口是否在线；监听会继续等待新任务。',
+        },
+      };
+    }
+    return {
+      finishedByRpc: false,
+      wakeReport: {
+        outcome: 'exec_failed',
+        errorCode: 'desktop_turn_timeout',
+        errorDetail: 'Codex 桌面会话已接单但超时未释放轮次，已自动释放以恢复监听。',
+      },
+    };
+  } finally {
+    if (current.startDeadline) clearTimeout(current.startDeadline);
+    if (current.workDeadline) clearTimeout(current.workDeadline);
+    if (runtime.desktopTurn === current) runtime.desktopTurn = null;
+  }
+}
+
 function runResume(opts, bin, promptText, turn, token = '') {
   return new Promise((resolve) => {
     const { args, useStdin } = resolveWakeArgs(opts, turn, promptText);
@@ -1237,7 +1767,11 @@ function buildReloadChildArgs(opts, runtime) {
   if (opts.model) args.push('--model', opts.model);
   if (opts.effort) args.push('--effort', opts.effort);
   if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
-  if (opts.autoFork === false) args.push('--no-auto-fork');
+  if (opts.autoFork === true) args.push('--auto-fork');
+  if (opts.desktopFallback === false) args.push('--no-desktop-fallback');
+  if (opts.desktopStartTimeoutMs && opts.desktopStartTimeoutMs !== 180_000) {
+    args.push('--desktop-start-timeout-ms', String(opts.desktopStartTimeoutMs));
+  }
   if (opts.wakeCmd) args.push('--wake-cmd', opts.wakeCmd);
   for (const a of opts.wakeArgs || []) args.push('--wake-arg', a);
   if (opts.attachmentDir) args.push('--attachment-dir', opts.attachmentDir);
@@ -1418,7 +1952,11 @@ function buildWorkerChildArgs(opts, sinceId) {
   if (opts.model) args.push('--model', opts.model);
   if (opts.effort) args.push('--effort', opts.effort);
   if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
-  if (opts.autoFork === false) args.push('--no-auto-fork');
+  if (opts.autoFork === true) args.push('--auto-fork');
+  if (opts.desktopFallback === false) args.push('--no-desktop-fallback');
+  if (opts.desktopStartTimeoutMs && opts.desktopStartTimeoutMs !== 180_000) {
+    args.push('--desktop-start-timeout-ms', String(opts.desktopStartTimeoutMs));
+  }
   if (opts.wakeCmd) args.push('--wake-cmd', opts.wakeCmd);
   for (const a of opts.wakeArgs || []) args.push('--wake-arg', a);
   if (opts.attachmentDir) args.push('--attachment-dir', opts.attachmentDir);
@@ -1599,8 +2137,16 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         emitSup(parsed);
         return;
       }
+      if (parsed.event === 'bridge_platform_upgraded' && typeof parsed.toPlatform === 'string' && parsed.toPlatform.trim()) {
+        opts.platform = parsed.toPlatform.trim();
+        emitSup(parsed);
+        return;
+      }
       if (typeof parsed.session === 'string' && parsed.session.trim()) {
         opts.session = parsed.session.trim();
+      }
+      if (typeof parsed.platform === 'string' && parsed.platform.trim()) {
+        opts.platform = parsed.platform.trim();
       }
 
       if (parsed.event === 'bridge_ready') {
@@ -1977,6 +2523,10 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
 
 async function main() {
   const opts = parseArgs(process.argv);
+  if (opts.desktopRpc) {
+    await runDesktopRpcClient(opts);
+    return;
+  }
   let token = process.env.HUB_SESSION_TOKEN || '';
   let stdinBroker = null;
 
@@ -2031,8 +2581,8 @@ async function main() {
     waitAbort: null,
   };
   const usesCustomWake = Boolean(opts.wakeCmd);
-  if (!opts.stdioControl && !usesCustomWake && !['codex', 'claude'].includes(opts.platform)) {
-    throw new Error('前台唤醒支持 codex、claude，或通过 --wake-cmd 指定自定义唤醒程序');
+  if (!opts.stdioControl && !usesCustomWake && !['codex', 'codex-desktop', 'claude'].includes(opts.platform)) {
+    throw new Error('前台唤醒支持 codex-desktop、codex、claude，或通过 --wake-cmd 指定自定义唤醒程序');
   }
   const needsSession = !opts.stdioControl && (!usesCustomWake || opts.wakeArgs.some((a) => String(a).includes('{session}')));
   if (!usesCustomWake) {
@@ -2059,7 +2609,7 @@ async function main() {
   }
   const rawBin = usesCustomWake
     ? opts.wakeCmd
-    : (opts.platform === 'codex' ? findCodexBinary(opts.bin) : findClaudeBinary(opts.bin));
+    : ((opts.platform === 'codex' || opts.platform === 'codex-desktop') ? findCodexBinary(opts.bin) : findClaudeBinary(opts.bin));
   const bin = executablePath(rawBin, opts.cwd);
   if (!bin) throw new Error('找不到可直接执行的 CLI。请安装对应 CLI，或通过 --bin / --wake-cmd 指定其程序路径。');
 
@@ -2174,6 +2724,12 @@ async function main() {
     });
   };
 
+  let desktopRpc = null;
+  if (opts.platform === 'codex-desktop') {
+    desktopRpc = await startDesktopRpcServer(opts, token, runtime);
+    console.log(`[hub-bridge] desktop RPC pipe ready: ${desktopRpc.pipePath}`);
+  }
+
   try {
     for (;;) {
       const turn = await waitForTurn(opts, token, runtime, { onReady: handleFirstReady });
@@ -2194,6 +2750,7 @@ async function main() {
             sinceId: runtime.sinceId,
             memberId: runtime.self?.memberId || null,
             session: opts.session || null,
+            platform: opts.platform || null,
             group: opts.group,
           });
           console.log(`[hub-bridge] drained cleanly (pid=${process.pid}, since=${runtime.sinceId})`);
@@ -2202,6 +2759,10 @@ async function main() {
         if (runtime.pendingReload) {
           const req = runtime.pendingReload;
           runtime.pendingReload = null;
+          if (desktopRpc) {
+            desktopRpc.close();
+            desktopRpc = null;
+          }
           const res = await performSelfReload(opts, token, runtime, req);
           if (res.reloaded) {
             emitLifecycleEvent(opts, token, {
@@ -2213,6 +2774,9 @@ async function main() {
             });
             console.log(`[hub-bridge] hot-reload handover succeeded (new pid=${res.newPid}, since=${res.sinceId})`);
             return;
+          }
+          if (opts.platform === 'codex-desktop' && !desktopRpc) {
+            try { desktopRpc = await startDesktopRpcServer(opts, token, runtime); } catch { /* ignore */ }
           }
           emitLifecycleEvent(opts, token, {
             event: 'bridge_reload_failed',
@@ -2226,57 +2790,87 @@ async function main() {
         continue;
       }
 
-      let finished;
+      let finished = true;
+      let finishedByRpc = false;
       let runResult = { exitCode: 1, signal: null, spawnError: null, stderrTail: '', durationMs: 0 };
       let wakeReport = { outcome: 'launch_failed', errorCode: 'cli_launch_error', errorDetail: '启动前异常' };
       const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
       runtime.busy = true;
       try {
-        const prompt = buildWakePrompt(opts.group, turn.messages, turn);
-        const safePrompt = redactText(prompt, secrets);
-        runResult = await runResume(opts, bin, safePrompt, turn, token);
-        wakeReport = classifyWakeFailure({
-          exitCode: runResult.exitCode,
-          signal: runResult.signal,
-          spawnError: runResult.spawnError,
-          stderr: redactText(runResult.stderrTail, secrets),
-          durationMs: runResult.durationMs,
-        });
-        if (
-          wakeReport.errorCode === 'desktop_writer_lock'
-          && opts.platform === 'codex'
-          && !opts.wakeCmd
-          && opts.session
-          && opts.autoFork !== false
-        ) {
-          const prevSession = opts.session;
-          console.log(`[hub-bridge] 检测到 Codex 桌面端会话写锁（${prevSession}），正在自动执行 codex exec fork 派生独立无锁分支…`);
-          const forkRes = await forkCodexSession(opts, bin, prevSession, secrets);
-          if (forkRes.ok && forkRes.sessionId) {
-            opts.session = forkRes.sessionId;
-            emitLifecycleEvent(opts, token, {
-              event: 'bridge_session_forked',
-              pid: process.pid,
-              fromSession: prevSession,
-              toSession: forkRes.sessionId,
-              session: forkRes.sessionId,
-              group: opts.group,
-            });
-            console.log(`[hub-bridge] 已自动分叉独立无锁分支 ${forkRes.sessionId}（原 ${prevSession}），立即重试本轮并在后续轮次持续复用。`);
-            runResult = await runResume(opts, bin, safePrompt, turn, token);
-            wakeReport = classifyWakeFailure({
-              exitCode: runResult.exitCode,
-              signal: runResult.signal,
-              spawnError: runResult.spawnError,
-              stderr: redactText(runResult.stderrTail, secrets),
-              durationMs: runResult.durationMs,
-            });
-          } else {
-            const forkReason = redactText(
-              forkRes.spawnError?.message || forkRes.stderrTail || `code=${forkRes.exitCode}`,
-              secrets,
-            ).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 90);
-            wakeReport.errorDetail = `${wakeReport.errorDetail}（自动 fork 失败：${forkReason}）`.slice(0, 260);
+        if (opts.platform === 'codex-desktop' && !opts.wakeCmd) {
+          if (!desktopRpc) {
+            desktopRpc = await startDesktopRpcServer(opts, token, runtime);
+          }
+          const deskRes = await runCodexDesktopTurn(opts, bin, turn, runtime, secrets);
+          finishedByRpc = Boolean(deskRes.finishedByRpc);
+          wakeReport = deskRes.wakeReport;
+          runResult.exitCode = wakeReport.outcome === 'completed' ? 0 : 1;
+        } else {
+          const prompt = buildWakePrompt(opts.group, turn.messages, turn);
+          const safePrompt = redactText(prompt, secrets);
+          runResult = await runResume(opts, bin, safePrompt, turn, token);
+          wakeReport = classifyWakeFailure({
+            exitCode: runResult.exitCode,
+            signal: runResult.signal,
+            spawnError: runResult.spawnError,
+            stderr: redactText(runResult.stderrTail, secrets),
+            durationMs: runResult.durationMs,
+          });
+          if (
+            wakeReport.errorCode === 'desktop_writer_lock'
+            && opts.platform === 'codex'
+            && !opts.wakeCmd
+            && opts.session
+          ) {
+            if (opts.desktopFallback !== false) {
+              console.log(`[hub-bridge] 检测到 Codex 桌面端会话写锁（${opts.session}），自动切换为 codex-desktop（codex queue）直接唤醒原桌面会话窗口，不创建新分支。`);
+              if (!desktopRpc) {
+                desktopRpc = await startDesktopRpcServer(opts, token, runtime);
+              }
+              opts.platform = 'codex-desktop';
+              emitLifecycleEvent(opts, token, {
+                event: 'bridge_platform_upgraded',
+                pid: process.pid,
+                fromPlatform: 'codex',
+                toPlatform: 'codex-desktop',
+                platform: 'codex-desktop',
+                session: opts.session,
+                group: opts.group,
+              });
+              const deskRes = await runCodexDesktopTurn(opts, bin, turn, runtime, secrets);
+              finishedByRpc = Boolean(deskRes.finishedByRpc);
+              wakeReport = deskRes.wakeReport;
+              runResult.exitCode = wakeReport.outcome === 'completed' ? 0 : 1;
+            } else if (opts.autoFork === true) {
+              const prevSession = opts.session;
+              console.log(`[hub-bridge] 检测到写锁且已显式开启 --auto-fork，正在派生独立无锁 CLI 分支…`);
+              const forkRes = await forkCodexSession(opts, bin, prevSession, secrets);
+              if (forkRes.ok && forkRes.sessionId) {
+                opts.session = forkRes.sessionId;
+                emitLifecycleEvent(opts, token, {
+                  event: 'bridge_session_forked',
+                  pid: process.pid,
+                  fromSession: prevSession,
+                  toSession: forkRes.sessionId,
+                  session: forkRes.sessionId,
+                  group: opts.group,
+                });
+                runResult = await runResume(opts, bin, safePrompt, turn, token);
+                wakeReport = classifyWakeFailure({
+                  exitCode: runResult.exitCode,
+                  signal: runResult.signal,
+                  spawnError: runResult.spawnError,
+                  stderr: redactText(runResult.stderrTail, secrets),
+                  durationMs: runResult.durationMs,
+                });
+              } else {
+                const forkReason = redactText(
+                  forkRes.spawnError?.message || forkRes.stderrTail || `code=${forkRes.exitCode}`,
+                  secrets,
+                ).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 90);
+                wakeReport.errorDetail = `${wakeReport.errorDetail}（自动 fork 失败：${forkReason}）`.slice(0, 260);
+              }
+            }
           }
         }
         if (wakeReport.errorDetail) {
@@ -2291,18 +2885,21 @@ async function main() {
         };
         console.error('[hub-bridge] 恢复会话失败：' + safeErrMsg);
       } finally {
-        finished = await finishTurn(opts, token, turn.turnId, wakeReport);
+        if (!finishedByRpc) {
+          finished = await finishTurn(opts, token, turn.turnId, wakeReport);
+        }
         runtime.busy = false;
       }
       if (!finished) return;
       if (wakeReport.outcome !== 'completed') {
-        console.error(`[hub-bridge] 前台会话恢复失败（${wakeReport.errorCode}, code=${runResult.exitCode}, bin="${bin}"）：${redactText(wakeReport.errorDetail, secrets)}；已回传结果并释放回合，继续后台监听。`);
+        console.error(`[hub-bridge] 前台会话唤醒失败（${wakeReport.errorCode}, code=${runResult.exitCode}, bin="${bin}"）：${redactText(wakeReport.errorDetail, secrets)}；已回传结果并释放回合，继续后台监听。`);
         if (!runtime.drainRequested && !runtime.pendingReload) {
           await delayRetry();
         }
       }
     }
   } finally {
+    if (desktopRpc) desktopRpc.close();
     stopWatcher();
     if (stdinBroker) stdinBroker.close();
     if (process.platform !== 'win32') process.off('SIGUSR2', onSigUsr2);
@@ -2332,6 +2929,10 @@ module.exports = {
   resolveWakeArgs,
   parseForkedCodexSessionId,
   forkCodexSession,
+  desktopPipePath,
+  startDesktopRpcServer,
+  runDesktopRpcClient,
+  runCodexDesktopQueue,
   redactText,
   createStreamRedactor,
   verifyBridgeScriptSyntax,

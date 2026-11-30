@@ -802,7 +802,7 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
   }
 });
 
-test('hub-bridge.js Codex desktop_writer_lock auto-forks unlocked session, reuses across turns/reloads, and respects --no-auto-fork', async () => {
+test('hub-bridge.js Codex desktop_writer_lock upgrades to visible codex-desktop (codex queue + Named Pipe RPC) without forking, and survives supervisor reload', async () => {
   const {
     parseForkedCodexSessionId,
     parseArgs,
@@ -810,42 +810,38 @@ test('hub-bridge.js Codex desktop_writer_lock auto-forks unlocked session, reuse
     buildWorkerChildArgs,
   } = require('../hub-bridge.js');
 
-  const lockedUuid = '11111111-1111-4111-8111-111111111111';
+  const desktopUuid = '11111111-1111-4111-8111-111111111111';
   const forkedUuid = '22222222-2222-4222-8222-222222222222';
+  const wrongUuid = '99999999-9999-4999-8999-999999999999';
 
-  // Unit assertions for parser & flags
+  // Default: autoFork is OFF (never create unwanted branches), desktopFallback is ON
+  const defaultOpts = parseArgs(['node', 'hub-bridge.js', '--platform', 'codex']);
+  assert.equal(defaultOpts.autoFork, false);
+  assert.equal(defaultOpts.desktopFallback, true);
   assert.equal(
-    parseForkedCodexSessionId(`{"type":"thread.started","thread_id":"${forkedUuid}"}\n`, '', lockedUuid),
+    parseForkedCodexSessionId(`{"type":"thread.started","thread_id":"${forkedUuid}"}\n`, '', desktopUuid),
     forkedUuid,
   );
-  assert.equal(
-    parseForkedCodexSessionId(`{"type":"thread.started","thread_id":"${lockedUuid}"}\n`, '', lockedUuid),
-    null,
-    'must reject returning the same locked source UUID',
-  );
-  assert.equal(
-    parseForkedCodexSessionId('', `session id: ${forkedUuid}\n`, lockedUuid),
-    forkedUuid,
-  );
-  const parsedNoAutoFork = parseArgs(['node', 'hub-bridge.js', '--no-auto-fork']);
-  assert.equal(parsedNoAutoFork.autoFork, false);
-  assert.ok(buildReloadChildArgs(parsedNoAutoFork, { sinceId: 5 }).includes('--no-auto-fork'));
-  assert.ok(buildWorkerChildArgs(parsedNoAutoFork, 5).includes('--no-auto-fork'));
+  const noFallbackOpts = parseArgs(['node', 'hub-bridge.js', '--no-desktop-fallback', '--auto-fork']);
+  assert.equal(noFallbackOpts.desktopFallback, false);
+  assert.equal(noFallbackOpts.autoFork, true);
+  assert.ok(buildReloadChildArgs(noFallbackOpts, { sinceId: 5 }).includes('--no-desktop-fallback'));
+  assert.ok(buildWorkerChildArgs(noFallbackOpts, 5).includes('--auto-fork'));
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-codex-autofork-'));
-  const srv = await startTestServer(tmpDir, 'owner-autofork-pass-2026');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-codex-desktop-'));
+  const srv = await startTestServer(tmpDir, 'owner-desktop-pass-2026');
   let sup = null;
-  let noForkBridge = null;
+  let noFallbackBridge = null;
   try {
     const anon = createJsonClient(srv.baseUrl);
     const login = await anon('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ passcode: 'owner-autofork-pass-2026' }),
+      body: JSON.stringify({ passcode: 'owner-desktop-pass-2026' }),
     });
     const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
     const grp = await owner('/api/groups', {
       method: 'POST',
-      body: JSON.stringify({ name: 'Codex自动分叉群', trackTitle: '主线一' }),
+      body: JSON.stringify({ name: 'Codex桌面可见唤醒群', trackTitle: '主线一' }),
     });
     const gid = grp.data.meta.id;
     const trackId = grp.data.state.tracks[0].id;
@@ -857,153 +853,155 @@ test('hub-bridge.js Codex desktop_writer_lock auto-forks unlocked session, reuse
     });
     const joined = await anon('/api/invites/redeem', {
       method: 'POST',
-      body: JSON.stringify({ code: inv.data.invite.code, name: '自动分叉Codex', clientType: 'codex' }),
+      body: JSON.stringify({ code: inv.data.invite.code, name: '青柚桌面-GPT', clientType: 'codex' }),
     });
     const token = joined.data.sessionToken;
     const sinceId = joined.data.recentMessages.at(-1)?.id || 1;
+    const bridgePath = path.join(__dirname, '..', 'hub-bridge.js');
+    const cliLog = path.join(tmpDir, 'codex-calls.jsonl');
 
-    // Fake `exec` script executed via `--bin process.execPath --cwd tmpDir`:
-    // - `resume ... lockedUuid` -> fails with `already has an active writer`
-    // - `fork --json lockedUuid` -> returns JSONL thread.started with forkedUuid
-    // - `resume ... forkedUuid` -> succeeds and records invocation
-    const cliLog = path.join(tmpDir, 'codex-cli-calls.jsonl');
-    const fakeExecPath = path.join(tmpDir, 'exec');
-    fs.writeFileSync(fakeExecPath, [
+    // Fake `exec` script: always fails with desktop active writer lock (never forks!)
+    fs.writeFileSync(path.join(tmpDir, 'exec'), [
       "const fs = require('node:fs');",
       `const logFile = ${JSON.stringify(cliLog)};`,
-      `const LOCKED = ${JSON.stringify(lockedUuid)};`,
-      `const FORKED = ${JSON.stringify(forkedUuid)};`,
       'const args = process.argv.slice(2);',
-      'const sub = args[0] || "";',
-      'const hasLocked = args.includes(LOCKED);',
-      'const hasForked = args.includes(FORKED);',
-      'fs.appendFileSync(logFile, JSON.stringify({ sub, session: hasForked ? FORKED : (hasLocked ? LOCKED : ""), sourceMessageId: Number(process.env.HUB_SOURCE_MESSAGE_ID || 0), args }) + "\\n");',
-      'if (sub === "fork" && hasLocked) {',
-      '  process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: FORKED }) + "\\n");',
-      '  process.exit(0);',
-      '}',
-      'if (sub === "resume" && hasLocked) {',
-      '  process.stderr.write("thread-store conflict: thread " + LOCKED + " already has an active writer\\n");',
-      '  process.exit(1);',
-      '}',
-      'if (sub === "resume" && hasForked) {',
-      '  process.exit(0);',
-      '}',
-      'process.stderr.write("unexpected args: " + args.join(" ") + "\\n");',
-      'process.exit(2);',
+      'fs.appendFileSync(logFile, JSON.stringify({ cmd: "exec", args }) + "\\n");',
+      'process.stderr.write("thread-store conflict: thread already has an active writer\\n");',
+      'process.exit(1);',
     ].join('\n'), 'utf8');
 
-    const bridgePath = path.join(__dirname, '..', 'hub-bridge.js');
+    // Fake `queue` script: simulates Codex Desktop receiving `codex queue --thread <UUID> --resume --message <wake>`,
+    // then calling back via `node hub-bridge.js --desktop-rpc <UUID> --action read / task / reply --stdin / finish`!
+    fs.writeFileSync(path.join(tmpDir, 'queue'), [
+      "const fs = require('node:fs');",
+      "const { spawnSync } = require('node:child_process');",
+      `const logFile = ${JSON.stringify(cliLog)};`,
+      `const bridgePath = ${JSON.stringify(bridgePath)};`,
+      `const wrongUuid = ${JSON.stringify(wrongUuid)};`,
+      'const args = process.argv.slice(2);',
+      'const tIdx = args.indexOf("--thread");',
+      'const mIdx = args.indexOf("--message");',
+      'const thread = tIdx >= 0 ? args[tIdx + 1] : "";',
+      'const msg = mIdx >= 0 ? args[mIdx + 1] : "";',
+      'const srcMatch = msg.match(/--source\\s+(\\d+)/);',
+      'const srcId = srcMatch ? srcMatch[1] : "0";',
+      'const rpc = (rpcArgs, extra = {}) => spawnSync(process.execPath, [bridgePath, "--desktop-rpc", thread, ...rpcArgs], { encoding: "utf8", env: { ...process.env, CODEX_THREAD_ID: thread, ...(extra.env || {}) }, input: extra.input });',
+      // Verify cross-thread guard rejects wrong CODEX_THREAD_ID
+      'const blocked = rpc(["--action", "status"], { env: { CODEX_THREAD_ID: wrongUuid } });',
+      'if (blocked.status === 0) { process.stderr.write("cross-thread guard failed\\n"); process.exit(9); }',
+      'const rRead = rpc(["--action", "read", "--source", srcId]);',
+      'if (rRead.status !== 0) { process.stderr.write("rpc read failed: " + rRead.stderr + rRead.stdout); process.exit(2); }',
+      'const rTask = rpc(["--action", "task", "--source", srcId, "--content", "在原桌面会话回复群消息"]);',
+      'if (rTask.status !== 0) { process.stderr.write("rpc task failed: " + rTask.stderr + rTask.stdout); process.exit(3); }',
+      'const rReply = rpc(["--action", "reply", "--source", srcId, "--type", "chat", "--stdin"], { input: "原桌面窗口已收到并直接回复 #" + srcId });',
+      'if (rReply.status !== 0) { process.stderr.write("rpc reply failed: " + rReply.stderr + rReply.stdout); process.exit(4); }',
+      'const rFin = rpc(["--action", "finish", "--source", srcId]);',
+      'if (rFin.status !== 0) { process.stderr.write("rpc finish failed: " + rFin.stderr + rFin.stdout); process.exit(5); }',
+      'fs.appendFileSync(logFile, JSON.stringify({ cmd: "queue", thread, srcId: Number(srcId), ok: true }) + "\\n");',
+      'process.exit(0);',
+    ].join('\n'), 'utf8');
+
     sup = createBridgeHarness(bridgePath, [
       '--hub', srv.baseUrl,
       '--platform', 'codex',
       '--group', gid,
-      '--name', '自动分叉Codex',
-      '--session', lockedUuid,
+      '--name', '青柚桌面-GPT',
+      '--session', desktopUuid,
       '--since', String(sinceId),
       '--cwd', tmpDir,
       '--bin', process.execPath,
+      '--desktop-start-timeout-ms', '8000',
       '--handover-stdin',
       '--supervise',
     ]);
     sup.sendLine({ sessionToken: token, sinceId });
-    await sup.waitForEvent((e) => e.event === 'bridge_ready', 12_000, 'autofork supervisor ready');
+    await sup.waitForEvent((e) => e.event === 'bridge_ready', 12_000, 'desktop supervisor ready');
 
-    // 1. First message hits lockedUuid -> auto-forks to forkedUuid -> immediately retries & completes with 0 wake failures!
+    // 1. First message: `codex exec resume` hits writer lock -> automatically upgrades to `codex-desktop` (`codex queue`) on SAME UUID!
     const msg1 = await owner(`${gPath}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ trackId, type: 'command', content: '@自动分叉Codex 报号1' }),
+      body: JSON.stringify({ trackId, type: 'command', content: '@青柚桌面-GPT 报号1' }),
     });
-    const forkedEv = await sup.waitForEvent((e) => e.event === 'bridge_session_forked', 12_000, 'bridge_session_forked');
-    assert.equal(forkedEv.fromSession, lockedUuid);
-    assert.equal(forkedEv.toSession, forkedUuid);
+    const upgEv = await sup.waitForEvent((e) => e.event === 'bridge_platform_upgraded', 12_000, 'bridge_platform_upgraded');
+    assert.equal(upgEv.fromPlatform, 'codex');
+    assert.equal(upgEv.toPlatform, 'codex-desktop');
+    assert.equal(upgEv.session, desktopUuid);
 
-    const logAfter1 = await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 3, 12_000);
-    const calls1 = logAfter1.trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(calls1[0].sub, 'resume');
-    assert.equal(calls1[0].session, lockedUuid);
-    assert.equal(calls1[1].sub, 'fork');
-    assert.equal(calls1[1].session, lockedUuid);
-    assert.equal(calls1[2].sub, 'resume');
-    assert.equal(calls1[2].session, forkedUuid);
-    assert.equal(calls1[2].sourceMessageId, msg1.data.message.id);
-
-    // Wait briefly for finishTurn to land and confirm ZERO failed wakeReports on msg1
+    await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 2, 12_000);
     await new Promise((r) => setTimeout(r, 350));
     const detail1 = (await owner(gPath)).data;
+    assert.ok(detail1.messages.some((m) => m.content === `原桌面窗口已收到并直接回复 #${msg1.data.message.id}`), 'Desktop reply must land in group');
     const savedMsg1 = detail1.messages.find((m) => m.id === msg1.data.message.id);
-    const failed1 = (savedMsg1.wakeReports || []).filter((r) => r.outcome && r.outcome !== 'completed');
-    assert.equal(failed1.length, 0, 'Auto-forked retry must complete cleanly without wake failure banner');
+    assert.equal((savedMsg1.wakeReports || []).filter((r) => r.outcome && r.outcome !== 'completed').length, 0);
 
-    // 2. Second message reuses forkedUuid directly without calling fork again
+    // 2. Second message goes straight to `codex queue` without calling `exec` at all!
     const msg2 = await owner(`${gPath}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ trackId, type: 'command', content: '@自动分叉Codex 报号2' }),
+      body: JSON.stringify({ trackId, type: 'command', content: '@青柚桌面-GPT 报号2' }),
     });
-    const logAfter2 = await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 4, 12_000);
+    const logAfter2 = await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 3, 12_000);
     const calls2 = logAfter2.trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(calls2[3].sub, 'resume');
-    assert.equal(calls2[3].session, forkedUuid);
-    assert.equal(calls2[3].sourceMessageId, msg2.data.message.id);
-    assert.equal(calls2.filter((c) => c.sub === 'fork').length, 1);
+    assert.equal(calls2[2].cmd, 'queue');
+    assert.equal(calls2[2].thread, desktopUuid);
+    assert.equal(calls2.filter((c) => c.cmd === 'exec').length, 1, 'Must never call exec resume or fork after upgrading to codex-desktop');
 
-    // 3. Hot-reload under supervisor preserves forkedUuid onto next generation worker!
+    // 3. Hot-reload under supervisor preserves `codex-desktop` + same `desktopUuid` in gen 2!
     sup.sendLine({ action: 'reload' });
-    await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 2, 12_000, 'reload keeps forked session');
+    await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 2, 12_000, 'reload preserves codex-desktop');
     const msg3 = await owner(`${gPath}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ trackId, type: 'command', content: '@自动分叉Codex 热更后报号3' }),
+      body: JSON.stringify({ trackId, type: 'command', content: '@青柚桌面-GPT 热更后报号3' }),
     });
-    const logAfter3 = await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 5, 12_000);
+    const logAfter3 = await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 4, 12_000);
     const calls3 = logAfter3.trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(calls3[4].sub, 'resume');
-    assert.equal(calls3[4].session, forkedUuid);
-    assert.equal(calls3[4].sourceMessageId, msg3.data.message.id);
-    assert.equal(calls3.filter((c) => c.sub === 'fork').length, 1, 'Reloaded worker must inherit forkedUuid without forking again');
+    assert.equal(calls3[3].cmd, 'queue');
+    assert.equal(calls3[3].thread, desktopUuid);
+    assert.equal(calls3[3].srcId, msg3.data.message.id);
+    await new Promise((r) => setTimeout(r, 350));
+    const detail3 = (await owner(gPath)).data;
+    assert.ok(detail3.messages.some((m) => m.content === `原桌面窗口已收到并直接回复 #${msg3.data.message.id}`));
 
     sup.sendLine({ action: 'drain' });
-    await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain autofork supervisor');
+    await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain desktop supervisor');
     assert.equal((await sup.exitPromise).code, 0);
 
-    // 4. Verify --no-auto-fork disables auto-fork and reports desktop_writer_lock cleanly
-    const curSince = msg3.data.message.id;
-    noForkBridge = createBridgeHarness(bridgePath, [
+    // 4. Verify --no-desktop-fallback does NOT fork and cleanly reports desktop_writer_lock
+    const curSince = detail3.messages.at(-1)?.id || msg3.data.message.id;
+    noFallbackBridge = createBridgeHarness(bridgePath, [
       '--hub', srv.baseUrl,
       '--platform', 'codex',
       '--group', gid,
-      '--name', '自动分叉Codex',
-      '--session', lockedUuid,
+      '--name', '青柚桌面-GPT',
+      '--session', desktopUuid,
       '--since', String(curSince),
       '--cwd', tmpDir,
       '--bin', process.execPath,
-      '--no-auto-fork',
+      '--no-desktop-fallback',
       '--handover-stdin',
     ]);
-    noForkBridge.sendLine({ sessionToken: token, sinceId: curSince });
-    await noForkBridge.waitForEvent((e) => e.event === 'bridge_ready', 12_000, 'no-auto-fork bridge ready');
+    noFallbackBridge.sendLine({ sessionToken: token, sinceId: curSince });
+    await noFallbackBridge.waitForEvent((e) => e.event === 'bridge_ready', 12_000, 'no-desktop-fallback ready');
 
     const msg4 = await owner(`${gPath}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ trackId, type: 'command', content: '@自动分叉Codex 禁分叉测试4' }),
+      body: JSON.stringify({ trackId, type: 'command', content: '@青柚桌面-GPT 禁桌面回退测试4' }),
     });
-    await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 6, 12_000);
+    await waitForFileContent(cliLog, (txt) => txt.trim().split('\n').length >= 5, 12_000);
     await new Promise((r) => setTimeout(r, 450));
     const calls4 = fs.readFileSync(cliLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(calls4.length, 6, '--no-auto-fork must not call fork');
-    assert.equal(calls4[5].sub, 'resume');
-    assert.equal(calls4[5].session, lockedUuid);
-
+    assert.equal(calls4.length, 5, 'Must never call fork when --auto-fork is not set');
+    assert.equal(calls4[4].cmd, 'exec');
     const detail4 = (await owner(gPath)).data;
     const savedMsg4 = detail4.messages.find((m) => m.id === msg4.data.message.id);
     assert.equal(savedMsg4.wakeReports?.[0]?.errorCode, 'desktop_writer_lock');
     assert.equal(savedMsg4.wakeReports?.[0]?.roundRefunded, true);
 
-    noForkBridge.sendLine({ action: 'drain' });
-    await noForkBridge.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain no-auto-fork bridge');
-    assert.equal((await noForkBridge.exitPromise).code, 0);
+    noFallbackBridge.sendLine({ action: 'drain' });
+    await noFallbackBridge.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain no-desktop-fallback');
+    assert.equal((await noFallbackBridge.exitPromise).code, 0);
   } finally {
     sup?.kill();
-    noForkBridge?.kill();
+    noFallbackBridge?.kill();
     await new Promise((r) => setTimeout(r, 150));
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
