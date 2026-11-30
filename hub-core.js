@@ -247,18 +247,40 @@ function createHub({
     return AVATAR_PRESETS[hash % AVATAR_PRESETS.length].id;
   }
 
+  const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+  const MAX_AVATAR_DATA_URL_LEN = 262_144;
+
+  function isSafeAvatarImageValue(val) {
+    const trimmed = String(val || '').trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith('att_') || trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('/api/')) {
+      return trimmed.length <= 2048;
+    }
+    if (trimmed.startsWith('data:image/')) {
+      return trimmed.length <= MAX_AVATAR_DATA_URL_LEN && SAFE_DATA_IMAGE_RE.test(trimmed);
+    }
+    return false;
+  }
+
   function normalizeAvatar(avatarInput, fallbackSeed = '') {
     if (!avatarInput) return { type: 'preset', value: pickPresetAvatar(fallbackSeed) };
     if (typeof avatarInput === 'string') {
       const trimmed = avatarInput.trim();
       if (AVATAR_PRESETS.some((p) => p.id === trimmed)) return { type: 'preset', value: trimmed };
-      if (trimmed.startsWith('att_') || trimmed.startsWith('http') || trimmed.startsWith('/api/') || trimmed.startsWith('data:image/')) {
-        return { type: 'image', value: trimmed };
-      }
+      if (isSafeAvatarImageValue(trimmed)) return { type: 'image', value: trimmed };
       return { type: 'preset', value: pickPresetAvatar(trimmed || fallbackSeed) };
     }
     if (typeof avatarInput === 'object' && avatarInput.type && avatarInput.value) {
-      return { type: avatarInput.type === 'image' ? 'image' : 'preset', value: String(avatarInput.value) };
+      if (avatarInput.type === 'image') {
+        const val = String(avatarInput.value).trim();
+        if (isSafeAvatarImageValue(val)) return { type: 'image', value: val };
+        return { type: 'preset', value: pickPresetAvatar(fallbackSeed) };
+      }
+      const preset = String(avatarInput.value).trim();
+      return {
+        type: 'preset',
+        value: AVATAR_PRESETS.some((p) => p.id === preset) ? preset : pickPresetAvatar(preset || fallbackSeed),
+      };
     }
     return { type: 'preset', value: pickPresetAvatar(fallbackSeed) };
   }
@@ -1382,6 +1404,13 @@ function createHub({
     return checkpoint;
   }
 
+  const ALL_MENTION_TOKENS = new Set(['all', '所有人', '全体', '全体成员']);
+
+  function hasExplicitAllMention(message) {
+    return Array.isArray(message?.mentions)
+      && message.mentions.some((name) => ALL_MENTION_TOKENS.has(String(name || '').trim().toLowerCase()));
+  }
+
   function canClaimFromMessage(group, memberId, message) {
     if (!message || message.memberId === memberId || message.type === 'system' || message.type === 'blocker') return false;
     const member = group.members.find((m) => m.memberId === memberId);
@@ -1389,19 +1418,18 @@ function createHub({
     if (message.type === 'decision' && message.replyTo?.id) {
       const decisionTarget = group.messages.find((m) => m.id === message.replyTo.id);
       if (decisionTarget?.blockerKind === 'progress_checkpoint') return false;
+      if (decisionTarget?.memberId === memberId) return true;
     }
     if (message.mentionMemberIds?.includes(memberId)) return true;
+    if (message.replyTo?.id) {
+      const quoted = group.messages.find((item) => item.id === message.replyTo.id);
+      if (quoted?.memberId === memberId) return true;
+    }
+    if (!hasExplicitAllMention(message)) return false;
     const permissions = computePermissions(member.roles);
     if (!permissions.canModifyFiles && !permissions.canReview) return false;
-    const sender = group.members.find((m) => m.memberId === message.memberId);
-    const isManager = sender?.memberId === 'owner' || sender?.isGroupAdmin;
-    const addressedElsewhere = message.mentionMemberIds?.length || message.mentions?.some((name) => !['all', '所有人'].includes(name));
-    if (!isManager || addressedElsewhere || (message.trackId && message.trackId !== member.trackId)) return false;
-    if (message.type === 'chat' && message.replyTo?.id) {
-      const quoted = group.messages.find((item) => item.id === message.replyTo.id);
-      return quoted?.memberId === memberId && quoted.trackId === member.trackId;
-    }
-    return ['command', 'decision'].includes(message.type) || (sender?.memberId === 'owner' && message.type === 'chat');
+    if (message.trackId && message.trackId !== member.trackId) return false;
+    return true;
   }
 
   function claimTurn(groupId, memberId, sourceMessageId) {
@@ -2050,16 +2078,15 @@ function createHub({
       ? [...members].filter((m) => m && m.name).sort((a, b) => String(b.name).length - String(a.name).length)
       : [];
 
-    // First match exact active member names (supports symbols/punctuation like "青栎codex！")
+    // First match exact active member names (supports ASCII @ and full-width ＠, plus symbols like "青栎codex！")
     for (const m of sortedMembers) {
-      const needle = '@' + m.name;
-      if (text.includes(needle)) {
+      if (text.includes('@' + m.name) || text.includes('＠' + m.name)) {
         if (!found.includes(m.name)) found.push(m.name);
         if (m.memberId && !memberIds.includes(m.memberId)) memberIds.push(m.memberId);
       }
     }
 
-    const re = /@([^\s@，。！？,.:;：；]+)/g;
+    const re = /[@＠]([^\s@＠，。！？、,.:;：；()[\]{}<>“”‘’]+)/g;
     let match;
     while ((match = re.exec(text)) !== null) {
       const token = match[1];
@@ -2529,7 +2556,8 @@ function createHub({
         trackId: trk?.id || null,
         type: 'decision',
         content: `【拍板解决卡点 #${target.id}】${String(decisionText).trim()}`,
-        mentions: requester ? [requester.name] : ['所有人'],
+        mentions: requester ? [requester.name] : [],
+        mentionMemberIds: requester ? [requester.memberId] : [],
         replyToId: target.id,
       });
       decisionMsg = res.message;

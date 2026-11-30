@@ -405,13 +405,37 @@ test('Data sovereignty, group-scoped super-admin isolation, account-bound AI inv
     assert.equal(detailAfterKick.members.some((m) => m.memberId === aliceAiId), false, 'Owned AI should cascade on human removal');
     assert.equal(detailAfterKick.members.some((m) => m.memberId === bobAiId), true, 'Other members AI must remain intact');
 
-    // Verify public/index.html keeps read-only avatar card (0 buttons), onboarding Step 2, failed-bubble retry, and scrollable login screen
+    // Custom cross-group photo avatar via PATCH /api/auth/profile (accepts safe raster data URL, rejects SVG XSS)
+    const samplePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8Z8AAAAASUVORK5CYII=';
+    const avatarRes = await ownerApi('/api/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ avatar: { type: 'image', value: samplePng } }),
+    });
+    assert.equal(avatarRes.status, 200);
+    assert.equal(avatarRes.data.account.profile.avatar.type, 'image');
+    assert.equal(avatarRes.data.account.profile.avatar.value, samplePng);
+    const detailAfterAvatar = (await ownerApi(`/api/groups/${encodeURIComponent(gA)}`)).data;
+    const ownerMemAfterAv = detailAfterAvatar.members.find((m) => m.memberId === 'owner');
+    assert.equal(ownerMemAfterAv.avatar.type, 'image');
+    assert.equal(ownerMemAfterAv.avatar.value, samplePng);
+
+    // SVG data URL must be rejected and fall back safely to a preset
+    const svgRes = await ownerApi('/api/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ avatar: { type: 'image', value: 'data:image/svg+xml;base64,PHN2Zy8+' } }),
+    });
+    assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.data.account.profile.avatar.type, 'preset');
+
+    // Verify public/index.html keeps read-only avatar card (0 buttons), onboarding Step 2, failed-bubble retry, scrollable login screen, account custom avatar upload, and clean inspector header
     const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
     assert.match(indexHtml, /完成设置并邀请我的 AI/);
     assert.match(indexHtml, /clientMessageId/);
     assert.match(indexHtml, /发送中…/);
     assert.match(indexHtml, /retryPendingMessage/);
     assert.match(indexHtml, /dismissPendingMessage/);
+    assert.match(indexHtml, /uploadAccountAvatarFile/);
+    assert.match(indexHtml, /insp-header-bar/);
     assert.match(indexHtml, /\.login-screen\s*\{[^}]*overflow-y:\s*auto/);
     const cardFnMatch = indexHtml.match(/function renderMemberStatusCardHtml\([\s\S]*?\n\}/);
     assert.ok(cardFnMatch, 'renderMemberStatusCardHtml must exist');
@@ -459,5 +483,118 @@ test('SQLite schema migration adds created_by_account_id and created_by_name ide
   assert.ok(cols.includes('created_by_account_id'));
   assert.ok(cols.includes('created_by_name'));
   db.close();
+});
+
+test('Explicit @mention wake rule: unmentioned messages wake 0 AIs; @AI / @所有人 / quote-reply / blocker-decision wake exact targets only', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-mention-rule-'));
+  const srv = await startTestServer(tmpDir, 'owner-mention-pass-2026');
+  const { baseUrl } = srv;
+  try {
+    const anon = createJsonClient(baseUrl);
+    const login = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: 'owner-mention-pass-2026' }),
+    });
+    const ownerApi = createJsonClient(baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    const created = await ownerApi('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: '精准艾特触发群', trackTitle: '主线一' }),
+    });
+    const gid = created.data.meta.id;
+    const trackId = created.data.state.tracks[0].id;
+    const gPath = `/api/groups/${encodeURIComponent(gid)}`;
+
+    const inv = await ownerApi(`${gPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, roles: ['worker', 'reviewer'], maxUses: 2 }),
+    });
+    const ai1Join = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: inv.data.invite.code, name: '松风AI', clientType: 'antigravity' }),
+    });
+    const ai2Join = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: inv.data.invite.code, name: '青柚AI', clientType: 'codex' }),
+    });
+    const ai1Api = createJsonClient(baseUrl, { 'X-Session-Token': ai1Join.data.sessionToken });
+    const ai2Api = createJsonClient(baseUrl, { 'X-Session-Token': ai2Join.data.sessionToken });
+
+    // 1. Plain owner chat with NO @ -> wakes 0 AIs!
+    const casual = await ownerApi(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'chat', content: '我擦，今天真顺' }),
+    });
+    assert.equal((await ai1Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: casual.data.message.id }) })).status, 403);
+    assert.equal((await ai2Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: casual.data.message.id }) })).status, 403);
+
+    // 2. Owner command with NO @ -> ALSO wakes 0 AIs!
+    const unmentionedCmd = await ownerApi(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '大家辛苦了，先歇会儿' }),
+    });
+    assert.equal((await ai1Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: unmentionedCmd.data.message.id }) })).status, 403);
+    assert.equal((await ai2Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: unmentionedCmd.data.message.id }) })).status, 403);
+
+    // 3. Explicit full-width ＠松风AI -> wakes ONLY 松风AI, NOT 青柚AI!
+    const directMention = await ownerApi(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '＠松风AI 看一下接口' }),
+    });
+    const ai2Denied = await ai2Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: directMention.data.message.id }) });
+    assert.equal(ai2Denied.status, 403);
+    const ai1Claim = await ai1Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: directMention.data.message.id }) });
+    assert.equal(ai1Claim.status, 200);
+    const ai1Msg = await ai1Api(`${gPath}/messages`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': ai1Claim.data.turnId },
+      body: JSON.stringify({ trackId, type: 'chat', content: '接口看完了' }),
+    });
+    assert.equal(ai1Msg.status, 201);
+    await ai1Api(`${gPath}/turns/finish`, { method: 'POST', body: JSON.stringify({ turnId: ai1Claim.data.turnId }) });
+
+    // 4. Quoting/Replying to 松风AI without @ -> wakes ONLY 松风AI, NOT 青柚AI!
+    const quoteReply = await ownerApi(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'chat', content: '再补个单测', replyToId: ai1Msg.data.message.id }),
+    });
+    assert.equal((await ai2Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: quoteReply.data.message.id }) })).status, 403);
+    const ai1QuoteClaim = await ai1Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: quoteReply.data.message.id }) });
+    assert.equal(ai1QuoteClaim.status, 200);
+
+    // 5. 松风AI raises blocker & finishes; Owner resolves blocker -> wakes ONLY 松风AI, NOT 青柚AI!
+    const blk = await ai1Api(`${gPath}/messages`, {
+      method: 'POST',
+      headers: { 'X-Hub-Turn-Id': ai1QuoteClaim.data.turnId },
+      body: JSON.stringify({ trackId, type: 'blocker', content: '方案 A 还是 B？', blockerOptions: ['选 A', '选 B'] }),
+    });
+    assert.equal(blk.status, 201);
+    await ai1Api(`${gPath}/turns/finish`, { method: 'POST', body: JSON.stringify({ turnId: ai1QuoteClaim.data.turnId }) });
+
+    const resolved = await ownerApi(`${gPath}/blockers/${blk.data.message.id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decisionText: '选 A', nextStatus: 'in_progress' }),
+    });
+    assert.equal(resolved.status, 200);
+    const decId = resolved.data.decisionMessage.id;
+    assert.equal((await ai2Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: decId }) })).status, 403);
+    const ai1DecClaim = await ai1Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: decId }) });
+    assert.equal(ai1DecClaim.status, 200);
+    await ai1Api(`${gPath}/turns/finish`, { method: 'POST', body: JSON.stringify({ turnId: ai1DecClaim.data.turnId }) });
+
+    // 6. Explicit manual @全体成员 -> wakes BOTH 松风AI AND 青柚AI!
+    const allMention = await ownerApi(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@全体成员 依次报号' }),
+    });
+    const c1 = await ai1Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: allMention.data.message.id }) });
+    const c2 = await ai2Api(`${gPath}/turns/claim`, { method: 'POST', body: JSON.stringify({ sourceMessageId: allMention.data.message.id }) });
+    assert.equal(c1.status, 200);
+    assert.equal(c2.status, 200);
+    await ai1Api(`${gPath}/turns/finish`, { method: 'POST', body: JSON.stringify({ turnId: c1.data.turnId }) });
+    await ai2Api(`${gPath}/turns/finish`, { method: 'POST', body: JSON.stringify({ turnId: c2.data.turnId }) });
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
 });
 

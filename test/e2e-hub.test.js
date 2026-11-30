@@ -685,7 +685,7 @@ test('Work turns stop new launches and keep an already authorised round usable',
     assert.equal(res.status, 201);
     return res.data.message.id;
   };
-  const trigger = await command('开始当前任务');
+  const trigger = await command('@所有人 开始当前任务');
   const claim = (agent, sourceMessageId) => agent.call('/turns/claim', 'POST', { sourceMessageId });
   const claims = await Promise.all([claim(first, trigger), claim(second, trigger)]);
   assert.deepEqual(claims.map((entry) => entry.status).sort(), [200, 423]);
@@ -703,7 +703,7 @@ test('Work turns stop new launches and keep an already authorised round usable',
   assert.equal(replay.data.replayed, true);
   assert.equal(replay.data.turnId, active.turnId);
   assert.equal(await owner(group, 'PATCH', { paused: true }).then((entry) => entry.status), 200);
-  const duringPause = await command('暂停期间收到的任务');
+  const duringPause = await command('@所有人 暂停期间收到的任务');
   const quiet = await other.call(`/wait?sinceId=${trigger}&timeout=1`);
   assert.equal(quiet.data.hasNew, false);
   assert.deepEqual(quiet.data.messages, []);
@@ -747,7 +747,7 @@ test('Work turns stop new launches and keep an already authorised round usable',
   assert.equal(quote.status, 201);
   assert.ok((await winner.call('/wait?sinceId=' + duringPause + '&timeout=1')).data.messages.some((message) => message.id === quote.data.message.id));
   assert.equal((await claim(other, quote.data.message.id)).status, 403);
-  const next = await command('新议题开始');
+  const next = await command('@所有人 新议题开始');
   const fresh = await claim(other, next);
   assert.equal(fresh.status, 200);
   assert.deepEqual(fresh.data.agentContext.track.rules, [newRule]);
@@ -782,7 +782,7 @@ test('Work turns stop new launches and keep an already authorised round usable',
 
   // When unpaused and without open blockers, manager speaking in the track resets topic round to 0
   // and immediately allows waking on the manager's new message without replaying stale pre-reset messages.
-  const ownerResetMsg = await command('群主发话开启新议题');
+  const ownerResetMsg = await command('@所有人 群主发话开启新议题');
   const afterOwnerSpoke = await first.call('/state');
   assert.equal(afterOwnerSpoke.data.agentContext.track.currentTopicRound, 0);
   assert.equal(afterOwnerSpoke.data.agentContext.canStart, true);

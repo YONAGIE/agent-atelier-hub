@@ -755,7 +755,7 @@ async function handleRequest(request, env, service) {
     if (!await service.allowLogin(`hinv:${address}`)) {
       throw new RouteError(429, '邀请卡片尝试次数过多，请稍后重试');
     }
-    const body = await readJson(request, 64 * 1024);
+    const body = await readJson(request, 384 * 1024);
     const code = String(body.code || '').trim().toUpperCase();
     if (!code) throw new RouteError(400, '缺少邀请码');
     const mode = body.mode === 'login' ? 'login' : 'register';
@@ -846,7 +846,7 @@ async function handleRequest(request, env, service) {
     if (!bootstrapToken || !service.verifyLocalBootstrapToken(bootstrapToken)) {
       throw new RouteError(403, '本机首次引导凭证无效或已过期，请使用部署口令或账号密码登录');
     }
-    const body = await readJson(request, 64 * 1024);
+    const body = await readJson(request, 384 * 1024);
     const username = normalizeUsername(body.username);
     const password = validatePassword(body.password);
     const passwordHash = await hashPassword(password);
@@ -992,7 +992,7 @@ async function handleRequest(request, env, service) {
   // Setup or recover owner account credentials & profile
   if (method === 'POST' && pathname === '/api/auth/setup-owner') {
     requireOwner(owner, '设置群主账号密码');
-    const body = await readJson(request, 64 * 1024);
+    const body = await readJson(request, 384 * 1024);
     const username = normalizeUsername(body.username);
     const passwordHash = await hashPassword(body.password);
     const acc = await service.run((hub) => {
@@ -1024,7 +1024,7 @@ async function handleRequest(request, env, service) {
   // Upgrade a legacy HM-xxxx member to a full account while preserving memberId, chat history, and invitedBy
   if (method === 'POST' && pathname === '/api/auth/upgrade-legacy-member') {
     if (!humanSession) throw new RouteError(403, '仅旧口令登录成员可执行账号绑定升级');
-    const body = await readJson(request, 64 * 1024);
+    const body = await readJson(request, 384 * 1024);
     const username = normalizeUsername(body.username);
     const passwordHash = await hashPassword(body.password);
     const out = await service.run((hub) => {
@@ -1052,7 +1052,7 @@ async function handleRequest(request, env, service) {
 
   // Update own account profile (syncs across all joined groups) and/or password
   if (method === 'PATCH' && pathname === '/api/auth/profile') {
-    const body = await readJson(request, 64 * 1024);
+    const body = await readJson(request, 384 * 1024);
     const targetAccount = owner
       ? await service.run((hub) => hub.getOwnerAccount())
       : memberAccount;
