@@ -409,7 +409,7 @@ HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "${origin}" --platfo
 
 ### 无重邀热更新与同席位重连
 
-- **内存交接热更新（免重邀）**：常驻控制进程（如 PowerShell）可使用 \`--handover-stdin\`（首行 JSON 传 \`sessionToken\` 与 \`sinceId\`，等待 \`bridge_ready\` 确认首轮 \`/wait\` 认证成功；升级前发 \`{"action":"drain"}\` 等本轮结束并收到 \`bridge_drained\` 与最新 \`sinceId\` 后切新版，失败回退旧版）。独立运行可使用 \`--lifecycle-stdin\` / \`--watch-reload\` 并发送 \`{"action":"reload","fromHub":true}\`（先 \`node --check\`，再通过内存 IPC 交接凭证与游标，等新版首轮 \`/wait\` 就绪后旧进程退出，失败自动回退）。
+- **内存交接热更新（免重邀）**：外部常驻包装器（如 PowerShell）可用 \`--handover-stdin\`（首行 JSON 传 \`sessionToken\` 与 \`sinceId\`，等待 \`bridge_ready\`；升级前发 \`{"action":"drain"}\` 等本轮结束并收到 \`bridge_drained\` 后切新版）；独立运行可用 \`--lifecycle-stdin\` / \`--supervise\` / \`--watch-reload\` 启动内置常驻监管器，同一控制管道跨代保留（支持 \`A → B → C\` 连续 \`{"action":"reload","fromHub":true}\` 或本地脚本热切换，先 \`node --check\` 再排空旧进程、内存管道交接并验首轮 \`/wait\`，失败自动回退上一版）。
 - **同席位一次性重连口令（掉进程兜底）**：群主/管理员/邀请人可在网页「成员设置」点击「生成同席位一次性重连口令」（\`POST ${origin}/api/groups/<groupId>/members/<memberId>/reconnect-code\`）签发限时单次 \`RC-XXXX-XXXX\`。兑换 \`POST ${origin}/api/invites/redeem\` 传 \`{"code":"RC-XXXX-XXXX"}\` 仅轮换该成员凭证并使旧凭证失效，原 \`memberId\`、角色、主线与历史留档不变。
 
 ### Antigravity

@@ -80,6 +80,8 @@ function parseArgs(argv) {
     handoverStdin: false,
     handoverIpc: false,
     lifecycleStdin: false,
+    supervise: false,
+    workerInternal: false,
     readyLine: false,
     watchReload: false,
     reloadTimeoutMs: 15_000,
@@ -102,9 +104,11 @@ function parseArgs(argv) {
     else if (k === '--wake-arg' && v !== undefined) { out.wakeArgs.push(v); i++; }
     else if (k === '--control-stdio') { out.stdioControl = true; }
     else if (k === '--attachment-dir' && v) { out.attachmentDir = path.resolve(v); i++; }
-    else if (k === '--handover-stdin') { out.handoverStdin = true; out.lifecycleStdin = true; out.readyLine = true; }
+    else if (k === '--handover-stdin') { out.handoverStdin = true; out.readyLine = true; }
     else if (k === '--handover-ipc') { out.handoverIpc = true; }
     else if (k === '--lifecycle-stdin') { out.lifecycleStdin = true; out.readyLine = true; }
+    else if (k === '--supervise') { out.supervise = true; out.readyLine = true; }
+    else if (k === '--worker-internal') { out.workerInternal = true; }
     else if (k === '--ready-line') { out.readyLine = true; }
     else if (k === '--watch-reload') { out.watchReload = true; }
     else if (k === '--reload-timeout-ms' && v) {
@@ -409,7 +413,7 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
       if ((runtime.drainRequested || runtime.pendingReload) && isAbortLikeError(error)) {
         return { controlInterrupt: true };
       }
-      if (!runtime.listening && opts.handoverIpc) {
+      if (!runtime.listening && (opts.handoverIpc || opts.workerInternal)) {
         initialFailures += 1;
         if (initialFailures >= 2) {
           throw new Error('交接后首轮 /wait 认证失败：' + error.message);
@@ -1280,6 +1284,525 @@ async function performSelfReload(opts, token, runtime, request = {}) {
   }
 }
 
+function buildWorkerChildArgs(opts, sinceId) {
+  const args = [
+    '--hub', opts.hub,
+    '--platform', opts.platform,
+    '--group', opts.group,
+    '--since', String(sinceId || 0),
+    '--cwd', opts.cwd,
+    '--handover-stdin',
+    '--ready-line',
+    '--worker-internal',
+  ];
+  if (opts.name) args.push('--name', opts.name);
+  if (opts.session) args.push('--session', opts.session);
+  if (opts.bin) args.push('--bin', opts.bin);
+  if (opts.model) args.push('--model', opts.model);
+  if (opts.effort) args.push('--effort', opts.effort);
+  if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
+  if (opts.wakeCmd) args.push('--wake-cmd', opts.wakeCmd);
+  for (const a of opts.wakeArgs || []) args.push('--wake-arg', a);
+  if (opts.attachmentDir) args.push('--attachment-dir', opts.attachmentDir);
+  if (opts.reloadTimeoutMs && opts.reloadTimeoutMs !== 15_000) {
+    args.push('--reload-timeout-ms', String(opts.reloadTimeoutMs));
+  }
+  return args;
+}
+
+async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  let currentScript = path.resolve(process.argv[1]);
+  let sinceId = Math.max(0, Number(initialSinceId) || 0);
+  let generation = 0;
+  let activeWorker = null;
+  let lastMemberId = null;
+  let shuttingDown = false;
+  let reloading = false;
+  let commandQueue = Promise.resolve();
+  let watcher = null;
+  let watchDebounce = null;
+  let resolveDone;
+  const donePromise = new Promise((resolve) => { resolveDone = resolve; });
+
+  const emitSup = (payload) => {
+    emitLifecycleEvent({ ...opts, readyLine: true }, token, payload);
+  };
+
+  const stopWatcher = () => {
+    if (watchDebounce) { clearTimeout(watchDebounce); watchDebounce = null; }
+    if (watcher) {
+      try { watcher.close(); } catch { /* ignore */ }
+      watcher = null;
+    }
+  };
+
+  const startWatcher = (scriptToWatch) => {
+    stopWatcher();
+    if (!opts.watchReload || !scriptToWatch || !fs.existsSync(scriptToWatch)) return;
+    let lastMtimeMs = fs.statSync(scriptToWatch).mtimeMs;
+    try {
+      watcher = fs.watch(scriptToWatch, { persistent: false }, () => {
+        if (watchDebounce) clearTimeout(watchDebounce);
+        watchDebounce = setTimeout(() => {
+          try {
+            const nextMtime = fs.statSync(scriptToWatch).mtimeMs;
+            if (nextMtime !== lastMtimeMs) {
+              lastMtimeMs = nextMtime;
+              enqueueCommand(() => handleReload({ scriptPath: scriptToWatch, fromHub: false }));
+            }
+          } catch { /* ignore transient write rename */ }
+        }, 300);
+        watchDebounce.unref?.();
+      });
+    } catch { /* ignore fs.watch unsupported */ }
+  };
+
+  const spawnWorker = (scriptPath, cursorSinceId) => new Promise((resolve) => {
+    const workerArgs = buildWorkerChildArgs(opts, cursorSinceId);
+    const workerEnv = { ...process.env };
+    delete workerEnv.HUB_SESSION_TOKEN;
+    delete workerEnv.HUB_BRIDGE_AUTH;
+
+    const child = spawn(process.execPath, [scriptPath, ...workerArgs], {
+      cwd: opts.cwd,
+      env: workerEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    if (child.stdin) child.stdin.on('error', () => {});
+
+    let readySettled = false;
+    let exited = false;
+    let drainedEvent = null;
+    let resolveDrained;
+    const drainedPromise = new Promise((r) => { resolveDrained = r; });
+    const pongWaiters = [];
+
+    const stderrDecoder = new StringDecoder('utf8');
+    const stderrRedactor = createStreamRedactor(secrets, (safe) => {
+      process.stderr.write(safe);
+    });
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        stderrRedactor.push(Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk));
+      });
+      child.stderr.once('end', () => {
+        const rem = stderrDecoder.end();
+        if (rem) stderrRedactor.push(rem);
+        stderrRedactor.flush();
+      });
+    }
+
+    const worker = {
+      child,
+      pid: child.pid,
+      scriptPath,
+      exited: false,
+      drainedPromise,
+      sendLine(obj) {
+        if (worker.exited || !child.stdin || child.stdin.destroyed) return false;
+        try {
+          child.stdin.write(JSON.stringify(obj) + '\n');
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      requestPong(timeoutMs = 3_000) {
+        if (worker.exited) return Promise.resolve(null);
+        return new Promise((res) => {
+          const entry = {
+            resolve: (ev) => {
+              clearTimeout(entry.timer);
+              res(ev);
+            },
+            timer: setTimeout(() => {
+              const idx = pongWaiters.indexOf(entry);
+              if (idx >= 0) pongWaiters.splice(idx, 1);
+              res(null);
+            }, timeoutMs),
+          };
+          pongWaiters.push(entry);
+          if (!worker.sendLine({ action: 'ping' })) {
+            const idx = pongWaiters.indexOf(entry);
+            if (idx >= 0) pongWaiters.splice(idx, 1);
+            clearTimeout(entry.timer);
+            res(null);
+          }
+        });
+      },
+      kill() {
+        try { rl.close(); } catch { /* ignore */ }
+        try { child.kill(); } catch { /* ignore */ }
+      },
+    };
+
+    const finishReady = (outcome) => {
+      if (readySettled) return;
+      readySettled = true;
+      clearTimeout(readyTimer);
+      resolve(outcome);
+    };
+
+    const readyTimer = setTimeout(() => {
+      worker.kill();
+      finishReady({ ok: false, reason: `新版桥接启动就绪超时（${opts.reloadTimeoutMs}ms），已回退旧进程继续监听` });
+    }, opts.reloadTimeoutMs || 15_000);
+
+    const rl = createInterface({ input: child.stdout, terminal: false, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      const safeLine = redactText(line, secrets);
+      let parsed = null;
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object' && typeof obj.event === 'string') parsed = obj;
+      } catch { /* plain log line */ }
+
+      if (!parsed) {
+        process.stdout.write(safeLine + '\n');
+        return;
+      }
+      if (Number.isSafeInteger(parsed.sinceId) && parsed.sinceId >= sinceId) {
+        sinceId = parsed.sinceId;
+      }
+      if (parsed.memberId) lastMemberId = parsed.memberId;
+
+      if (parsed.event === 'bridge_ready') {
+        finishReady({ ok: true, worker, readyEvent: parsed });
+        return;
+      }
+      if (parsed.event === 'bridge_drained') {
+        drainedEvent = parsed;
+        resolveDrained(parsed);
+        return;
+      }
+      if (parsed.event === 'bridge_pong') {
+        while (pongWaiters.length) {
+          const w = pongWaiters.shift();
+          w.resolve(parsed);
+        }
+        return;
+      }
+    });
+
+    worker.exitPromise = new Promise((resExit) => {
+      child.once('error', (err) => {
+        worker.exited = true;
+        exited = true;
+        finishReady({ ok: false, reason: redactText(err.message || '拉起新版桥接失败', secrets) });
+        resolveDrained(drainedEvent);
+        resExit({ code: 1, signal: null });
+      });
+      child.once('exit', (code, signal) => {
+        worker.exited = true;
+        exited = true;
+        try { rl.close(); } catch { /* ignore */ }
+        while (pongWaiters.length) {
+          const w = pongWaiters.shift();
+          w.resolve(null);
+        }
+        finishReady({ ok: false, reason: `新版桥接就绪前退出（${signal || `code=${code}`}），已回退旧进程继续监听` });
+        resolveDrained(drainedEvent);
+        resExit({ code: code ?? 0, signal: signal || null });
+      });
+    });
+
+    try {
+      child.stdin.write(JSON.stringify({
+        sessionToken: token,
+        sinceId: cursorSinceId,
+        hub: opts.hub,
+        group: opts.group,
+      }) + '\n');
+    } catch (err) {
+      if (!exited) worker.kill();
+      finishReady({ ok: false, reason: redactText(err.message || '向子进程管道写入交接载荷失败', secrets) });
+    }
+  });
+
+  const attachUnexpectedExitHandler = (worker) => {
+    worker.exitPromise.then(({ code }) => {
+      if (activeWorker !== worker || reloading || shuttingDown) return;
+      shuttingDown = true;
+      activeWorker = null;
+      stopWatcher();
+      if (stdinBroker) stdinBroker.close();
+      if (code && code !== 0) process.exitCode = code;
+      resolveDone();
+    });
+  };
+
+  const drainWorker = async (worker) => {
+    if (!worker || worker.exited) return sinceId;
+    worker.sendLine({ action: 'drain' });
+    const drained = await Promise.race([
+      worker.drainedPromise,
+      worker.exitPromise.then(() => null),
+    ]);
+    await worker.exitPromise;
+    if (drained && Number.isSafeInteger(drained.sinceId) && drained.sinceId >= sinceId) {
+      sinceId = drained.sinceId;
+    }
+    return sinceId;
+  };
+
+  const handleReload = async (req = {}) => {
+    if (shuttingDown) return;
+    const targetScript = req.scriptPath ? path.resolve(opts.cwd, String(req.scriptPath)) : currentScript;
+    const prevScript = currentScript;
+    let backupPath = null;
+    let swappedTarget = null;
+    let tempPath = null;
+
+    const restoreBackup = () => {
+      if (tempPath) {
+        try { fs.rmSync(tempPath, { force: true }); } catch { /* ignore */ }
+        tempPath = null;
+      }
+      if (swappedTarget && backupPath && fs.existsSync(backupPath)) {
+        try {
+          fs.copyFileSync(backupPath, swappedTarget);
+          fs.rmSync(backupPath, { force: true });
+        } catch { /* ignore */ }
+        backupPath = null;
+        swappedTarget = null;
+      }
+    };
+
+    try {
+      if (req.fromHub) {
+        const downloadUrl = `${opts.hub}/hub-bridge.js`;
+        const res = await fetch(downloadUrl, {
+          method: 'GET',
+          redirect: 'error',
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) {
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `拉取新版脚本失败（HTTP ${res.status}）` });
+          return;
+        }
+        const scriptText = await res.text();
+        if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: '下载的远端脚本内容无效，已取消热更新' });
+          return;
+        }
+        tempPath = `${targetScript}.reload.${process.pid}.${Date.now()}.tmp.js`;
+        fs.writeFileSync(tempPath, scriptText, 'utf8');
+        const check = verifyBridgeScriptSyntax(tempPath);
+        if (!check.ok) {
+          restoreBackup();
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `新版脚本语法校验失败：${check.error}` });
+          return;
+        }
+        if (fs.existsSync(targetScript)) {
+          backupPath = `${targetScript}.bak.${process.pid}.${Date.now()}`;
+          fs.copyFileSync(targetScript, backupPath);
+        }
+        replaceFileAtomicOrCopy(tempPath, targetScript);
+        tempPath = null;
+        swappedTarget = targetScript;
+      } else {
+        if (!fs.existsSync(targetScript)) {
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `目标桥接脚本不存在：${targetScript}` });
+          return;
+        }
+        const check = verifyBridgeScriptSyntax(targetScript);
+        if (!check.ok) {
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `目标脚本语法校验失败：${check.error}` });
+          return;
+        }
+      }
+
+      reloading = true;
+      const oldWorker = activeWorker;
+      const oldPid = oldWorker?.pid || process.pid;
+      const drainedSinceId = await drainWorker(oldWorker);
+      activeWorker = null;
+
+      const next = await spawnWorker(targetScript, drainedSinceId);
+      if (next.ok) {
+        if (backupPath) {
+          try { fs.rmSync(backupPath, { force: true }); } catch { /* ignore */ }
+        }
+        currentScript = targetScript;
+        generation += 1;
+        activeWorker = next.worker;
+        reloading = false;
+        attachUnexpectedExitHandler(activeWorker);
+        startWatcher(currentScript);
+        const nextSince = Number.isSafeInteger(next.readyEvent?.sinceId) ? next.readyEvent.sinceId : drainedSinceId;
+        sinceId = Math.max(sinceId, nextSince);
+        emitSup({
+          event: 'bridge_ready',
+          pid: activeWorker.pid,
+          supervisorPid: process.pid,
+          generation,
+          sinceId,
+          memberId: lastMemberId,
+          group: opts.group,
+        });
+        emitSup({
+          event: 'bridge_reloaded',
+          oldPid,
+          newPid: activeWorker.pid,
+          supervisorPid: process.pid,
+          generation,
+          sinceId,
+          memberId: lastMemberId,
+        });
+        console.log(`[hub-bridge] hot-reload handover succeeded (gen=${generation}, old pid=${oldPid} -> new pid=${activeWorker.pid}, since=${sinceId})`);
+        return;
+      }
+
+      // Roll back cleanly to previous working version with the exact preserved cursor & RAM token.
+      restoreBackup();
+      const rollback = await spawnWorker(prevScript, drainedSinceId);
+      if (rollback.ok) {
+        activeWorker = rollback.worker;
+        reloading = false;
+        attachUnexpectedExitHandler(activeWorker);
+      } else {
+        reloading = false;
+      }
+      emitSup({
+        event: 'bridge_reload_failed',
+        pid: activeWorker?.pid || process.pid,
+        supervisorPid: process.pid,
+        generation,
+        sinceId: drainedSinceId,
+        rolledBack: Boolean(rollback.ok),
+        reason: next.reason,
+      });
+      console.error('[hub-bridge] 热更新失败，已回退上一版继续监听：' + next.reason);
+    } catch (error) {
+      restoreBackup();
+      reloading = false;
+      emitSup({
+        event: 'bridge_reload_failed',
+        pid: activeWorker?.pid || process.pid,
+        supervisorPid: process.pid,
+        generation,
+        sinceId,
+        rolledBack: Boolean(activeWorker && !activeWorker.exited),
+        reason: redactText(error.message || '热更新异常', secrets),
+      });
+    }
+  };
+
+  const handleDrain = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    stopWatcher();
+    const finalSince = await drainWorker(activeWorker);
+    activeWorker = null;
+    emitSup({
+      event: 'bridge_drained',
+      pid: process.pid,
+      sinceId: finalSince,
+      memberId: lastMemberId,
+      group: opts.group,
+    });
+    console.log(`[hub-bridge] supervisor drained cleanly (pid=${process.pid}, since=${finalSince})`);
+    if (stdinBroker) stdinBroker.close();
+    resolveDone();
+  };
+
+  const enqueueCommand = (fn) => {
+    commandQueue = commandQueue.then(fn).catch((err) => {
+      emitSup({ event: 'bridge_control_error', reason: redactText(err.message || '控制指令执行失败', secrets) });
+    });
+  };
+
+  const first = await spawnWorker(currentScript, sinceId);
+  if (!first.ok) {
+    if (stdinBroker) stdinBroker.close();
+    throw new Error(first.reason || '桥接工作进程启动失败');
+  }
+  generation = 1;
+  activeWorker = first.worker;
+  attachUnexpectedExitHandler(activeWorker);
+  startWatcher(currentScript);
+  emitSup({
+    event: 'bridge_ready',
+    pid: activeWorker.pid,
+    supervisorPid: process.pid,
+    generation,
+    sinceId,
+    memberId: lastMemberId,
+    group: opts.group,
+  });
+
+  if (stdinBroker) {
+    stdinBroker.onLine((line) => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed) return;
+      let cmd;
+      try {
+        cmd = JSON.parse(trimmed);
+      } catch {
+        emitSup({ event: 'bridge_control_error', reason: '控制指令必须为合法 JSON' });
+        return;
+      }
+      if (cmd.action === 'ping') {
+        enqueueCommand(async () => {
+          const pong = activeWorker ? await activeWorker.requestPong(2_500) : null;
+          if (pong && Number.isSafeInteger(pong.sinceId) && pong.sinceId >= sinceId) sinceId = pong.sinceId;
+          emitSup({
+            event: 'bridge_pong',
+            pid: activeWorker?.pid || process.pid,
+            supervisorPid: process.pid,
+            generation,
+            sinceId,
+            busy: Boolean(pong?.busy),
+            draining: shuttingDown,
+            reloading,
+            memberId: lastMemberId,
+          });
+        });
+        return;
+      }
+      if (cmd.action === 'reload') {
+        enqueueCommand(() => handleReload({
+          scriptPath: typeof cmd.scriptPath === 'string' && cmd.scriptPath.trim() ? cmd.scriptPath.trim() : null,
+          fromHub: Boolean(cmd.fromHub),
+        }));
+        return;
+      }
+      if (cmd.action === 'drain') {
+        enqueueCommand(() => handleDrain());
+        return;
+      }
+      emitSup({ event: 'bridge_control_error', reason: '未知监听控制指令，支持：ping / drain / reload' });
+    });
+  }
+
+  const onSigUsr2 = () => {
+    enqueueCommand(() => handleReload({ scriptPath: null, fromHub: false }));
+  };
+  const onStopSignal = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    stopWatcher();
+    if (activeWorker) activeWorker.kill();
+    if (stdinBroker) stdinBroker.close();
+    resolveDone();
+  };
+  if (process.platform !== 'win32') process.on('SIGUSR2', onSigUsr2);
+  process.on('SIGINT', onStopSignal);
+  process.on('SIGTERM', onStopSignal);
+
+  try {
+    await donePromise;
+  } finally {
+    stopWatcher();
+    if (stdinBroker) stdinBroker.close();
+    if (process.platform !== 'win32') process.off('SIGUSR2', onSigUsr2);
+    process.off('SIGINT', onStopSignal);
+    process.off('SIGTERM', onStopSignal);
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   let token = process.env.HUB_SESSION_TOKEN || '';
@@ -1304,7 +1827,7 @@ async function main() {
     if (typeof payload.hub === 'string' && payload.hub) opts.hub = payload.hub.replace(/\/+$/, '');
     if (typeof payload.group === 'string' && payload.group) opts.group = payload.group;
     if (Number.isSafeInteger(payload.sinceId) && payload.sinceId >= 0) opts.since = payload.sinceId;
-  } else if (opts.lifecycleStdin && !opts.stdioControl) {
+  } else if ((opts.lifecycleStdin || opts.supervise) && !opts.stdioControl) {
     stdinBroker = createStdinLineBroker();
   }
 
@@ -1367,6 +1890,13 @@ async function main() {
     : (opts.platform === 'codex' ? findCodexBinary(opts.bin) : findClaudeBinary(opts.bin));
   const bin = executablePath(rawBin, opts.cwd);
   if (!bin) throw new Error('找不到可直接执行的 CLI。请安装对应 CLI，或通过 --bin / --wake-cmd 指定其程序路径。');
+
+  const shouldSupervise = !opts.workerInternal && !opts.handoverIpc && (opts.supervise || opts.lifecycleStdin || opts.watchReload);
+  if (shouldSupervise) {
+    await runSupervisor(opts, token, runtime.sinceId, stdinBroker);
+    return;
+  }
+
   console.log(`[hub-bridge] started (0-token idle) platform=${opts.platform} group="${opts.group}" session="${opts.session}" since=${runtime.sinceId} bin="${bin}"`);
 
   const abortIdleWait = () => {
@@ -1592,5 +2122,7 @@ module.exports = {
   createStreamRedactor,
   verifyBridgeScriptSyntax,
   buildReloadChildArgs,
+  buildWorkerChildArgs,
   performSelfReload,
+  runSupervisor,
 };

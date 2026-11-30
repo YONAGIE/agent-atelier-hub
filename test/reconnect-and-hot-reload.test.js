@@ -446,7 +446,7 @@ setTimeout(() => {
   }
 });
 
-test('hub-bridge.js self-exec hot-reload via IPC validates syntax, rolls back on failure, and hands over cleanly to new PID', async () => {
+test('hub-bridge.js resident supervisor keeps stdin control channel alive across A -> B -> C hot-reloads, validates syntax, and rolls back on failure', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-self-reload-'));
   const ownerPasscode = 'self-reload-owner-2026';
   const srv = await startTestServer(tmpDir, ownerPasscode);
@@ -464,15 +464,16 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
   const srcBridge = path.resolve(__dirname, '..', 'hub-bridge.js');
   const v1Script = path.join(tmpDir, 'bridge-v1.js');
   const v2Script = path.join(tmpDir, 'bridge-v2.js');
+  const v3Script = path.join(tmpDir, 'bridge-v3.js');
   const brokenSyntaxScript = path.join(tmpDir, 'bridge-broken-syntax.js');
   const crashingScript = path.join(tmpDir, 'bridge-crash.js');
   fs.copyFileSync(srcBridge, v1Script);
   fs.copyFileSync(srcBridge, v2Script);
+  fs.copyFileSync(srcBridge, v3Script);
   fs.writeFileSync(brokenSyntaxScript, 'function broken( { return 1;', 'utf8');
   fs.writeFileSync(crashingScript, 'process.exit(9);', 'utf8');
 
-  let b1 = null;
-  let newPidToKill = null;
+  let sup = null;
   try {
     const anon = createJsonClient(srv.baseUrl);
     const login = await anon('/api/auth/login', {
@@ -482,7 +483,7 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
     const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
     const created = await owner('/api/groups', {
       method: 'POST',
-      body: JSON.stringify({ name: '自拉起热更新测试群', trackTitle: '主线一', trackGoal: '验收 IPC 热更新与回退' }),
+      body: JSON.stringify({ name: '连续热更新测试群', trackTitle: '主线一', trackGoal: '验收 A→B→C 连续热更新与回退' }),
     });
     const groupId = created.data.meta.id;
     const trackId = created.data.state.tracks[0].id;
@@ -498,67 +499,88 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
     });
     const token = joined.data.sessionToken;
 
-    b1 = createBridgeHarness(v1Script, [
+    sup = createBridgeHarness(v1Script, [
       '--hub', srv.baseUrl,
       '--group', groupId,
       '--cwd', tmpDir,
       '--lifecycle-stdin',
       '--ready-line',
-      '--reload-timeout-ms', '4000',
+      '--reload-timeout-ms', '5000',
       '--wake-cmd', process.execPath,
       '--wake-arg', wakeScript,
     ], { HUB_SESSION_TOKEN: token });
 
-    const ready1 = await b1.waitForEvent((e) => e.event === 'bridge_ready', 10_000, 'v1 bridge_ready');
-    assert.equal(ready1.pid, b1.child.pid);
+    // Generation 1 (A) ready
+    const readyA = await sup.waitForEvent((e) => e.event === 'bridge_ready' && e.generation === 1, 10_000, 'gen 1 ready');
+    assert.equal(readyA.supervisorPid, sup.child.pid);
+    assert.ok(Number.isInteger(readyA.pid) && readyA.pid !== sup.child.pid);
 
-    // Rollback 1: syntax error caught by node --check; v1 stays alive.
-    b1.sendLine({ action: 'reload', scriptPath: brokenSyntaxScript });
-    const fail1 = await b1.waitForEvent((e) => e.event === 'bridge_reload_failed', 10_000, 'syntax fail');
+    // Rollback 1: syntax error caught by node --check without disrupting worker A.
+    sup.sendLine({ action: 'reload', scriptPath: brokenSyntaxScript });
+    const fail1 = await sup.waitForEvent((e) => e.event === 'bridge_reload_failed', 10_000, 'syntax fail');
     assert.match(fail1.reason, /语法校验失败/);
 
-    // Rollback 2: child exits before ready; v1 stays alive.
-    b1.sendLine({ action: 'reload', scriptPath: crashingScript });
-    const fail2 = await b1.waitForEvent((e) => e.event === 'bridge_reload_failed' && e !== fail1, 10_000, 'crash fail');
+    // Rollback 2: child exits before ready; supervisor rolls back to A cleanly.
+    sup.sendLine({ action: 'reload', scriptPath: crashingScript });
+    const fail2 = await sup.waitForEvent((e) => e.event === 'bridge_reload_failed' && e !== fail1, 10_000, 'crash fail');
     assert.match(fail2.reason, /就绪前退出|回退/);
+    assert.equal(fail2.rolledBack, true);
 
-    b1.sendLine({ action: 'ping' });
-    const pong = await b1.waitForEvent((e) => e.event === 'bridge_pong', 5_000, 'pong after rollback');
-    assert.equal(pong.pid, b1.child.pid);
+    sup.sendLine({ action: 'ping' });
+    const pongAfterRollback = await sup.waitForEvent((e) => e.event === 'bridge_pong', 5_000, 'pong after rollback');
+    assert.equal(pongAfterRollback.generation, 1);
+    assert.equal(pongAfterRollback.pid, fail2.pid);
 
-    // Success: self-exec hot-reload to v2 via in-memory IPC handover.
-    b1.sendLine({ action: 'reload', scriptPath: v2Script });
-    const reloaded = await b1.waitForEvent((e) => e.event === 'bridge_reloaded', 12_000, 'bridge_reloaded');
-    assert.equal(reloaded.oldPid, b1.child.pid);
-    assert.ok(Number.isInteger(reloaded.newPid) && reloaded.newPid !== b1.child.pid);
-    newPidToKill = reloaded.newPid;
+    // Reload #1: A -> B over the same stdin control channel.
+    sup.sendLine({ action: 'reload', scriptPath: v2Script });
+    const reloadedAB = await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 2, 12_000, 'A->B reloaded');
+    assert.equal(reloadedAB.oldPid, fail2.pid);
+    assert.ok(Number.isInteger(reloadedAB.newPid) && reloadedAB.newPid !== reloadedAB.oldPid);
 
-    const exit1 = await b1.exitPromise;
-    assert.equal(exit1.code, 0);
-
-    // Post a new message; verify the detached v2 process (with IPC token, zero HUB_SESSION_TOKEN env!) wakes up and handles it.
-    const msg = await owner(`${gPath}/messages`, {
+    // Verify B handles a live message with zero HUB_SESSION_TOKEN in child env.
+    const msgB = await owner(`${gPath}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ trackId, type: 'command', content: '@热更助手 验证热更后自动唤醒' }),
+      body: JSON.stringify({ trackId, type: 'command', content: '@热更助手 验证 B 代自动唤醒' }),
     });
-    const rawLog = await waitForFileContent(wakeLog, (txt) => txt.trim().length > 0, 10_000);
-    const entry = JSON.parse(rawLog.trim().split('\n')[0]);
-    assert.equal(entry.sourceMessageId, msg.data.message.id);
-    assert.equal(entry.hasEnvSessionToken, false, 'child env must not carry HUB_SESSION_TOKEN when handed over via IPC');
-    assert.equal(entry.hasBridgeAuth, true, 'wake child must still receive HUB_BRIDGE_AUTH');
-    assert.equal(b1.rawOut.join('\n').includes(token), false, 'no sessionToken leak in bridge output');
+    const logAfterB = await waitForFileContent(wakeLog, (txt) => txt.trim().split('\n').length >= 1, 10_000);
+    const entryB = JSON.parse(logAfterB.trim().split('\n')[0]);
+    assert.equal(entryB.sourceMessageId, msgB.data.message.id);
+    assert.equal(entryB.hasEnvSessionToken, false);
+    assert.equal(entryB.hasBridgeAuth, true);
+
+    // Reload #2: B -> C over the EXACT SAME stdin control channel (must NOT hit ERR_STREAM_DESTROYED!).
+    sup.sendLine({ action: 'reload', scriptPath: v3Script });
+    const reloadedBC = await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 3, 12_000, 'B->C reloaded');
+    assert.equal(reloadedBC.oldPid, reloadedAB.newPid);
+    assert.ok(Number.isInteger(reloadedBC.newPid) && reloadedBC.newPid !== reloadedBC.oldPid);
+    assert.equal(reloadedBC.sinceId, msgB.data.message.id);
+
+    // Verify C handles a live message immediately after B->C handover.
+    const msgC = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@热更助手 验证 C 代自动唤醒' }),
+    });
+    const logAfterC = await waitForFileContent(wakeLog, (txt) => txt.trim().split('\n').length >= 2, 10_000);
+    const entryC = JSON.parse(logAfterC.trim().split('\n')[1]);
+    assert.equal(entryC.sourceMessageId, msgC.data.message.id);
+    assert.equal(entryC.hasEnvSessionToken, false);
+    assert.equal(entryC.hasBridgeAuth, true);
+
+    // Final drain over the same stdin control channel exits supervisor & worker C cleanly.
+    sup.sendLine({ action: 'drain' });
+    const drained = await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'final drain');
+    assert.equal(drained.sinceId, msgC.data.message.id);
+    assert.equal((await sup.exitPromise).code, 0);
+    assert.equal(sup.rawOut.join('\n').includes(token), false, 'no sessionToken leak in bridge output');
   } finally {
-    if (newPidToKill) {
-      try { process.kill(newPidToKill); } catch {}
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    b1?.kill();
+    sup?.kill();
+    await new Promise((r) => setTimeout(r, 150));
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
-test('hub-bridge.js self-exec hot-reload fromHub downloads /hub-bridge.js, verifies syntax, swaps file, and hands over cleanly', async () => {
+test('hub-bridge.js resident supervisor fromHub reload downloads /hub-bridge.js, swaps file, hands over cleanly, and keeps control pipe alive', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-fromhub-reload-'));
   const ownerPasscode = 'fromhub-owner-2026';
   const srv = await startTestServer(tmpDir, ownerPasscode);
@@ -573,11 +595,9 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
 
   const srcBridge = path.resolve(__dirname, '..', 'hub-bridge.js');
   const localScript = path.join(tmpDir, 'hub-bridge-local.js');
-  // Add a harmless marker comment to prove fromHub actually replaced the local file with server's /hub-bridge.js.
   fs.writeFileSync(localScript, fs.readFileSync(srcBridge, 'utf8') + '\n// LOCAL_OLD_MARKER_V1\n', 'utf8');
 
-  let b1 = null;
-  let newPidToKill = null;
+  let sup = null;
   try {
     const anon = createJsonClient(srv.baseUrl);
     const login = await anon('/api/auth/login', {
@@ -587,7 +607,7 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
     const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
     const created = await owner('/api/groups', {
       method: 'POST',
-      body: JSON.stringify({ name: '远端拉取热更新群', trackTitle: '主线一', trackGoal: '验证 fromHub 热更新' }),
+      body: JSON.stringify({ name: '远端拉取热更新群', trackTitle: '主线一', trackGoal: '验证 fromHub 跨代热更新' }),
     });
     const groupId = created.data.meta.id;
     const trackId = created.data.state.tracks[0].id;
@@ -603,7 +623,7 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
     });
     const token = joined.data.sessionToken;
 
-    b1 = createBridgeHarness(localScript, [
+    sup = createBridgeHarness(localScript, [
       '--hub', srv.baseUrl,
       '--group', groupId,
       '--cwd', tmpDir,
@@ -614,11 +634,10 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
       '--wake-arg', wakeScript,
     ], { HUB_SESSION_TOKEN: token });
 
-    await b1.waitForEvent((e) => e.event === 'bridge_ready', 10_000, 'fromHub v1 ready');
-    b1.sendLine({ action: 'reload', fromHub: true });
-    const reloaded = await b1.waitForEvent((e) => e.event === 'bridge_reloaded', 12_000, 'fromHub reloaded');
-    newPidToKill = reloaded.newPid;
-    assert.equal((await b1.exitPromise).code, 0);
+    await sup.waitForEvent((e) => e.event === 'bridge_ready' && e.generation === 1, 10_000, 'fromHub gen 1 ready');
+    sup.sendLine({ action: 'reload', fromHub: true });
+    const reloaded = await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 2, 12_000, 'fromHub gen 2 reloaded');
+    assert.ok(reloaded.newPid && reloaded.newPid !== reloaded.oldPid);
 
     const updatedContent = fs.readFileSync(localScript, 'utf8');
     assert.equal(updatedContent.includes('LOCAL_OLD_MARKER_V1'), false, 'local script should be replaced by /hub-bridge.js from Hub');
@@ -629,12 +648,17 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
     });
     const rawLog = await waitForFileContent(wakeLog, (txt) => txt.trim().length > 0, 10_000);
     assert.equal(JSON.parse(rawLog.trim().split('\n')[0]).sourceMessageId, msg.data.message.id);
+
+    // Control pipe remains usable after fromHub reload (ping + clean drain).
+    sup.sendLine({ action: 'ping' });
+    const pong = await sup.waitForEvent((e) => e.event === 'bridge_pong', 5_000, 'pong after fromHub');
+    assert.equal(pong.generation, 2);
+    sup.sendLine({ action: 'drain' });
+    await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain after fromHub');
+    assert.equal((await sup.exitPromise).code, 0);
   } finally {
-    if (newPidToKill) {
-      try { process.kill(newPidToKill); } catch {}
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    b1?.kill();
+    sup?.kill();
+    await new Promise((r) => setTimeout(r, 150));
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
