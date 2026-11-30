@@ -663,3 +663,141 @@ fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
+
+test('hub-bridge.js in-place overwrite with crashing script rolls back to independent last-good snapshot, keeps listening, recovers on fix, and reports truthfully when rollback also fails', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-inplace-rollback-'));
+  const ownerPasscode = 'inplace-owner-2026';
+  const srv = await startTestServer(tmpDir, ownerPasscode);
+  const wakeLog = path.join(tmpDir, 'wake-inplace.log');
+  const wakeScript = path.join(tmpDir, 'wake.js');
+  fs.writeFileSync(wakeScript, `
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
+  sourceMessageId: Number(process.env.HUB_SOURCE_MESSAGE_ID || 0),
+}) + '\\n');
+`, 'utf8');
+
+  const srcBridge = path.resolve(__dirname, '..', 'hub-bridge.js');
+  const goodBridgeSource = fs.readFileSync(srcBridge, 'utf8');
+  const inPlaceScript = path.join(tmpDir, 'hub-bridge.js');
+  fs.writeFileSync(inPlaceScript, goodBridgeSource, 'utf8');
+
+  let sup = null;
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const login = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: ownerPasscode }),
+    });
+    const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    const created = await owner('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: '同路径回退测试群', trackTitle: '主线一', trackGoal: '验证同路径原地覆盖回退与如实回报' }),
+    });
+    const groupId = created.data.meta.id;
+    const trackId = created.data.state.tracks[0].id;
+    const gPath = `/api/groups/${encodeURIComponent(groupId)}`;
+
+    const inv = await owner(`${gPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, roles: ['worker'], maxUses: 1 }),
+    });
+    const joined = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: inv.data.invite.code, name: '原地回退助手', clientType: 'codex' }),
+    });
+    const memberId = joined.data.member.memberId;
+    const token = joined.data.sessionToken;
+
+    sup = createBridgeHarness(inPlaceScript, [
+      '--hub', srv.baseUrl,
+      '--group', groupId,
+      '--cwd', tmpDir,
+      '--lifecycle-stdin',
+      '--ready-line',
+      '--reload-timeout-ms', '4000',
+      '--wake-cmd', process.execPath,
+      '--wake-arg', wakeScript,
+    ], { HUB_SESSION_TOKEN: token });
+
+    const ready1 = await sup.waitForEvent((e) => e.event === 'bridge_ready' && e.generation === 1, 10_000, 'gen 1 ready');
+    assert.ok(ready1.pid);
+
+    // 1. Overwrite the EXACT SAME file path in-place with a syntactically valid script that exits immediately!
+    fs.writeFileSync(inPlaceScript, 'process.exit(9);\n', 'utf8');
+    sup.sendLine({ action: 'reload' });
+
+    const failInPlace = await sup.waitForEvent((e) => e.event === 'bridge_reload_failed', 12_000, 'in-place fail');
+    assert.equal(failInPlace.rolledBack, true, 'must roll back using independent last-good snapshot even when disk file was overwritten');
+    assert.equal(failInPlace.listening, true);
+    assert.ok(Number.isInteger(failInPlace.pid) && failInPlace.pid !== sup.child.pid);
+
+    // Ping confirms live listening worker after in-place failure rollback.
+    sup.sendLine({ action: 'ping' });
+    const pong1 = await sup.waitForEvent((e) => e.event === 'bridge_pong', 5_000, 'pong after in-place rollback');
+    assert.equal(pong1.listening, true);
+    assert.equal(pong1.pid, failInPlace.pid);
+
+    // Live message MUST still wake the rolled-back independent worker!
+    const msg1 = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@原地回退助手 回退后仍需继续监听接活' }),
+    });
+    const log1 = await waitForFileContent(wakeLog, (txt) => txt.trim().split('\n').length >= 1, 10_000);
+    assert.equal(JSON.parse(log1.trim().split('\n')[0]).sourceMessageId, msg1.data.message.id);
+
+    // 2. Fix the same file path in-place and reload -> upgrades cleanly to gen 2 and handles next message.
+    fs.writeFileSync(inPlaceScript, goodBridgeSource + '\n// FIXED_V2\n', 'utf8');
+    sup.sendLine({ action: 'reload' });
+    const reloaded2 = await sup.waitForEvent((e) => e.event === 'bridge_reloaded' && e.generation === 2, 12_000, 'gen 2 recovered');
+    assert.equal(reloaded2.sinceId, msg1.data.message.id);
+
+    const msg2 = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@原地回退助手 修复后新版接活' }),
+    });
+    const log2 = await waitForFileContent(wakeLog, (txt) => txt.trim().split('\n').length >= 2, 10_000);
+    assert.equal(JSON.parse(log2.trim().split('\n')[1]).sourceMessageId, msg2.data.message.id);
+
+    // 3. Truthful reporting when BOTH candidate and rollback cannot authenticate (token rotated away).
+    const rc = await owner(`${gPath}/members/${encodeURIComponent(memberId)}/reconnect-code`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    // Rotate token so old token is immediately revoked (401).
+    await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: rc.data.reconnect.code }),
+    });
+    fs.writeFileSync(inPlaceScript, 'process.exit(9);\n', 'utf8');
+    sup.sendLine({ action: 'reload' });
+    const failBoth = await sup.waitForEvent(
+      (e) => e.event === 'bridge_reload_failed' && e !== failInPlace,
+      12_000,
+      'double failure truthful report',
+    );
+    assert.equal(failBoth.rolledBack, false);
+    assert.equal(failBoth.listening, false);
+    assert.equal(failBoth.pid, null);
+    assert.ok(failBoth.rollbackError);
+
+    sup.sendLine({ action: 'ping' });
+    const pongDead = await sup.waitForEvent(
+      (e) => e.event === 'bridge_pong' && e !== pong1,
+      5_000,
+      'pong when no active worker',
+    );
+    assert.equal(pongDead.listening, false);
+    assert.equal(pongDead.pid, null);
+
+    sup.sendLine({ action: 'drain' });
+    await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain after double fail');
+    assert.equal((await sup.exitPromise).code, 0);
+    assert.match(sup.rawErr.join(''), /热更新失败且回退失败（当前无活跃监听）/);
+  } finally {
+    sup?.kill();
+    await new Promise((r) => setTimeout(r, 150));
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});

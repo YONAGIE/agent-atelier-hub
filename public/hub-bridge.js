@@ -1313,6 +1313,8 @@ function buildWorkerChildArgs(opts, sinceId) {
 async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
   let currentScript = path.resolve(process.argv[1]);
+  let lastGoodSource = null;
+  let rollbackSnapshotPath = null;
   let sinceId = Math.max(0, Number(initialSinceId) || 0);
   let generation = 0;
   let activeWorker = null;
@@ -1324,6 +1326,13 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   let watchDebounce = null;
   let resolveDone;
   const donePromise = new Promise((resolve) => { resolveDone = resolve; });
+
+  const cleanupRollbackSnapshot = () => {
+    if (rollbackSnapshotPath) {
+      try { fs.rmSync(rollbackSnapshotPath, { force: true }); } catch { /* ignore */ }
+      rollbackSnapshotPath = null;
+    }
+  };
 
   const emitSup = (payload) => {
     emitLifecycleEvent({ ...opts, readyLine: true }, token, payload);
@@ -1447,7 +1456,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
 
     const readyTimer = setTimeout(() => {
       worker.kill();
-      finishReady({ ok: false, reason: `新版桥接启动就绪超时（${opts.reloadTimeoutMs}ms），已回退旧进程继续监听` });
+      finishReady({ ok: false, reason: `新版桥接启动就绪超时（${opts.reloadTimeoutMs}ms）` });
     }, opts.reloadTimeoutMs || 15_000);
 
     const rl = createInterface({ input: child.stdout, terminal: false, crlfDelay: Infinity });
@@ -1502,7 +1511,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
           const w = pongWaiters.shift();
           w.resolve(null);
         }
-        finishReady({ ok: false, reason: `新版桥接就绪前退出（${signal || `code=${code}`}），已回退旧进程继续监听` });
+        finishReady({ ok: false, reason: `新版桥接就绪前退出（${signal || `code=${code}`}）` });
         resolveDrained(drainedEvent);
         resExit({ code: code ?? 0, signal: signal || null });
       });
@@ -1550,7 +1559,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   const handleReload = async (req = {}) => {
     if (shuttingDown) return;
     const targetScript = req.scriptPath ? path.resolve(opts.cwd, String(req.scriptPath)) : currentScript;
-    const prevScript = currentScript;
+    let candidateSource = null;
     let backupPath = null;
     let swappedTarget = null;
     let tempPath = null;
@@ -1579,12 +1588,12 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
           signal: AbortSignal.timeout(20_000),
         });
         if (!res.ok) {
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `拉取新版脚本失败（HTTP ${res.status}）` });
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `拉取新版脚本失败（HTTP ${res.status}）` });
           return;
         }
         const scriptText = await res.text();
         if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: '下载的远端脚本内容无效，已取消热更新' });
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: '下载的远端脚本内容无效，已取消热更新' });
           return;
         }
         tempPath = `${targetScript}.reload.${process.pid}.${Date.now()}.tmp.js`;
@@ -1592,9 +1601,10 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         const check = verifyBridgeScriptSyntax(tempPath);
         if (!check.ok) {
           restoreBackup();
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `新版脚本语法校验失败：${check.error}` });
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `新版脚本语法校验失败：${check.error}` });
           return;
         }
+        candidateSource = scriptText;
         if (fs.existsSync(targetScript)) {
           backupPath = `${targetScript}.bak.${process.pid}.${Date.now()}`;
           fs.copyFileSync(targetScript, backupPath);
@@ -1604,19 +1614,20 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         swappedTarget = targetScript;
       } else {
         if (!fs.existsSync(targetScript)) {
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `目标桥接脚本不存在：${targetScript}` });
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `目标桥接脚本不存在：${targetScript}` });
           return;
         }
+        candidateSource = fs.readFileSync(targetScript, 'utf8');
         const check = verifyBridgeScriptSyntax(targetScript);
         if (!check.ok) {
-          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || process.pid, supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `目标脚本语法校验失败：${check.error}` });
+          emitSup({ event: 'bridge_reload_failed', pid: activeWorker?.pid || null, listening: Boolean(activeWorker && !activeWorker.exited), supervisorPid: process.pid, generation, sinceId, rolledBack: false, reason: `目标脚本语法校验失败：${check.error}` });
           return;
         }
       }
 
       reloading = true;
       const oldWorker = activeWorker;
-      const oldPid = oldWorker?.pid || process.pid;
+      const oldPid = oldWorker?.pid || null;
       const drainedSinceId = await drainWorker(oldWorker);
       activeWorker = null;
 
@@ -1625,7 +1636,9 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         if (backupPath) {
           try { fs.rmSync(backupPath, { force: true }); } catch { /* ignore */ }
         }
+        cleanupRollbackSnapshot();
         currentScript = targetScript;
+        if (candidateSource) lastGoodSource = candidateSource;
         generation += 1;
         activeWorker = next.worker;
         reloading = false;
@@ -1655,36 +1668,64 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         return;
       }
 
-      // Roll back cleanly to previous working version with the exact preserved cursor & RAM token.
+      // Roll back using an independent verified snapshot of the previous good script (safe even when currentScript was overwritten in place).
       restoreBackup();
-      const rollback = await spawnWorker(prevScript, drainedSinceId);
+      let rollback = { ok: false, reason: '缺少上一份已验证程序快照' };
+      if (lastGoodSource) {
+        cleanupRollbackSnapshot();
+        const snapPath = path.join(os.tmpdir(), `hub-bridge-rollback-${process.pid}-${Date.now()}.js`);
+        try {
+          fs.writeFileSync(snapPath, lastGoodSource, 'utf8');
+          rollbackSnapshotPath = snapPath;
+          rollback = await spawnWorker(snapPath, drainedSinceId);
+        } catch (err) {
+          rollback = { ok: false, reason: redactText(err.message || '写入回退快照失败', secrets) };
+        }
+      }
       if (rollback.ok) {
         activeWorker = rollback.worker;
         reloading = false;
         attachUnexpectedExitHandler(activeWorker);
+        console.error('[hub-bridge] 热更新失败，已使用上一份已验证程序回退并继续监听：' + next.reason);
+        emitSup({
+          event: 'bridge_reload_failed',
+          pid: activeWorker.pid,
+          listening: true,
+          supervisorPid: process.pid,
+          generation,
+          sinceId: drainedSinceId,
+          rolledBack: true,
+          reason: next.reason,
+        });
       } else {
+        cleanupRollbackSnapshot();
+        activeWorker = null;
         reloading = false;
+        console.error(`[hub-bridge] 热更新失败且回退失败（当前无活跃监听）：${next.reason}；回退原因：${rollback.reason || '未知错误'}`);
+        emitSup({
+          event: 'bridge_reload_failed',
+          pid: null,
+          listening: false,
+          supervisorPid: process.pid,
+          generation,
+          sinceId: drainedSinceId,
+          rolledBack: false,
+          reason: next.reason,
+          rollbackError: rollback.reason || '回退启动失败',
+        });
       }
-      emitSup({
-        event: 'bridge_reload_failed',
-        pid: activeWorker?.pid || process.pid,
-        supervisorPid: process.pid,
-        generation,
-        sinceId: drainedSinceId,
-        rolledBack: Boolean(rollback.ok),
-        reason: next.reason,
-      });
-      console.error('[hub-bridge] 热更新失败，已回退上一版继续监听：' + next.reason);
     } catch (error) {
       restoreBackup();
       reloading = false;
+      const alive = Boolean(activeWorker && !activeWorker.exited);
       emitSup({
         event: 'bridge_reload_failed',
-        pid: activeWorker?.pid || process.pid,
+        pid: alive ? activeWorker.pid : null,
+        listening: alive,
         supervisorPid: process.pid,
         generation,
         sinceId,
-        rolledBack: Boolean(activeWorker && !activeWorker.exited),
+        rolledBack: false,
         reason: redactText(error.message || '热更新异常', secrets),
       });
     }
@@ -1714,12 +1755,14 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     });
   };
 
+  const initialSource = fs.existsSync(currentScript) ? fs.readFileSync(currentScript, 'utf8') : null;
   const first = await spawnWorker(currentScript, sinceId);
   if (!first.ok) {
     if (stdinBroker) stdinBroker.close();
     throw new Error(first.reason || '桥接工作进程启动失败');
   }
   generation = 1;
+  lastGoodSource = initialSource;
   activeWorker = first.worker;
   attachUnexpectedExitHandler(activeWorker);
   startWatcher(currentScript);
@@ -1746,11 +1789,13 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       }
       if (cmd.action === 'ping') {
         enqueueCommand(async () => {
-          const pong = activeWorker ? await activeWorker.requestPong(2_500) : null;
+          const aliveWorker = activeWorker && !activeWorker.exited ? activeWorker : null;
+          const pong = aliveWorker ? await aliveWorker.requestPong(2_500) : null;
           if (pong && Number.isSafeInteger(pong.sinceId) && pong.sinceId >= sinceId) sinceId = pong.sinceId;
           emitSup({
             event: 'bridge_pong',
-            pid: activeWorker?.pid || process.pid,
+            pid: aliveWorker ? aliveWorker.pid : null,
+            listening: Boolean(aliveWorker && pong),
             supervisorPid: process.pid,
             generation,
             sinceId,
@@ -1796,6 +1841,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     await donePromise;
   } finally {
     stopWatcher();
+    cleanupRollbackSnapshot();
     if (stdinBroker) stdinBroker.close();
     if (process.platform !== 'win32') process.off('SIGUSR2', onSigUsr2);
     process.off('SIGINT', onStopSignal);
