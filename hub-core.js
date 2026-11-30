@@ -566,6 +566,50 @@ function createHub({
     return { meta, state, members, messages };
   }
 
+  function getGroupOwnerAccountId(group) {
+    if (!group) return null;
+    if (group.meta?.ownerAccountId) return String(group.meta.ownerAccountId);
+    const ownerMem = (group.members || []).find((m) => m.memberId === 'owner');
+    if (ownerMem?.accountId) return String(ownerMem.accountId);
+    const ownerAcc = getOwnerAccount();
+    return ownerAcc?.accountId || 'acc_owner';
+  }
+
+  function isGroupOwnerAccount(group, accountId) {
+    if (!group || !accountId) return false;
+    return getGroupOwnerAccountId(group) === String(accountId);
+  }
+
+  function resolveMemberOwnerInfo(group, member) {
+    if (!group || !member || member.memberId === 'owner' || member.isHuman || member.clientType === 'human') {
+      return { ownerMemberId: null, ownerAccountId: null, ownerName: '' };
+    }
+    const members = group.members || [];
+    const groupOwnerAccId = getGroupOwnerAccountId(group);
+    let ownerMem = null;
+    if (member.ownerAccountId) {
+      ownerMem = members.find((m) => m.accountId === member.ownerAccountId && (m.memberId === 'owner' || m.isHuman || m.clientType === 'human'))
+        || (member.ownerAccountId === groupOwnerAccId ? members.find((m) => m.memberId === 'owner') : null);
+    }
+    if (!ownerMem && member.invitedBy) {
+      ownerMem = members.find((m) => m.memberId === member.invitedBy) || null;
+    }
+    if (!ownerMem) {
+      ownerMem = members.find((m) => m.memberId === 'owner') || null;
+    }
+    const ownerMemberId = ownerMem?.memberId || String(member.invitedBy || 'owner');
+    const ownerAccountId = member.ownerAccountId
+      || ownerMem?.accountId
+      || (ownerMemberId === 'owner' ? groupOwnerAccId : null);
+    const ownerName = ownerMem?.name || member.ownerNameSnapshot || '群主';
+    return { ownerMemberId, ownerAccountId, ownerName };
+  }
+
+  function enrichMembersWithOwnership(group, membersOverride = null) {
+    const list = Array.isArray(membersOverride) ? membersOverride : (group?.members || []);
+    return list.map((m) => ({ ...m, ...resolveMemberOwnerInfo(group, m) }));
+  }
+
   function createGroup({
     id,
     name,
@@ -578,6 +622,7 @@ function createHub({
     maxTopicRounds = 3,
     maxTotalRounds = 20,
     groupMode = 'open',
+    ownerAccount = null,
   }) {
     if (!name || !String(name).trim()) throw new Error('群名不能为空');
     const baseId = id ? slugifyId(id) : slugifyId(name);
@@ -589,11 +634,14 @@ function createHub({
     const topicCap = Math.max(1, Math.min(20, Number(maxTopicRounds) || 3));
     const totalCap = Math.max(3, Math.min(500, Number(maxTotalRounds) || 20));
     const cleanMode = groupMode === 'collab' ? 'collab' : 'open';
+    const creatorAcc = ownerAccount || getOwnerAccount();
+    const creatorAccountId = creatorAcc?.accountId || 'acc_owner';
     const meta = {
       id: finalId,
       name: String(name).trim(),
       description: String(description || '').trim(),
       groupMode: cleanMode,
+      ownerAccountId: creatorAccountId,
       maxTracks: MAX_TRACKS_PER_GROUP,
       maxTopicRounds: topicCap,
       maxTotalRounds: totalCap,
@@ -620,11 +668,10 @@ function createHub({
       attachments: [],
       updatedAt: ts,
     };
-    const ownerAcc = getOwnerAccount();
-    const ownerProfile = ownerAcc?.profile || {};
+    const ownerProfile = creatorAcc?.profile || {};
     const ownerMember = {
       memberId: 'owner',
-      accountId: ownerAcc?.accountId || 'acc_owner',
+      accountId: creatorAccountId,
       name: String(ownerProfile.name || '').trim() || '群主',
       remark: String(ownerProfile.remark || '').trim() || '统筹多条主线与最终拍板',
       avatar: normalizeAvatar(ownerProfile.avatar || { type: 'preset', value: 'moss-calm' }, 'owner'),
@@ -1043,22 +1090,29 @@ function createHub({
       }
     }
 
-    const overviewMembers = members.map((m) => ({
-      memberId: m.memberId,
-      name: m.name,
-      avatar: m.avatar,
-      status: m.status || 'offline',
-      currentTask: m.status === 'working' ? String(m.currentTask || '') : '',
-      currentTaskUpdatedAt: m.status === 'working' ? (m.currentTaskUpdatedAt || null) : null,
-      remark: m.remark || '',
-      roles: [...(m.roles || [])],
-      trackId: m.trackId || null,
-      trackTitle: m.trackId ? (trackById.get(m.trackId)?.title || '') : '',
-      isHuman: Boolean(m.isHuman || m.clientType === 'human'),
-      isGroupAdmin: Boolean(m.isGroupAdmin),
-      clientType: m.clientType || 'agent',
-      lastSeenAt: m.lastSeenAt || null,
-    }));
+    const overviewMembers = members.map((m) => {
+      const ownerInfo = resolveMemberOwnerInfo(group, m);
+      return {
+        memberId: m.memberId,
+        name: m.name,
+        avatar: m.avatar,
+        status: m.status || 'offline',
+        currentTask: m.status === 'working' ? String(m.currentTask || '') : '',
+        currentTaskUpdatedAt: m.status === 'working' ? (m.currentTaskUpdatedAt || null) : null,
+        remark: m.remark || '',
+        roles: [...(m.roles || [])],
+        trackId: m.trackId || null,
+        trackTitle: m.trackId ? (trackById.get(m.trackId)?.title || '') : '',
+        isHuman: Boolean(m.isHuman || m.clientType === 'human'),
+        isGroupAdmin: Boolean(m.isGroupAdmin),
+        clientType: m.clientType || 'agent',
+        invitedBy: m.invitedBy || null,
+        ownerMemberId: ownerInfo.ownerMemberId,
+        ownerAccountId: ownerInfo.ownerAccountId,
+        ownerName: ownerInfo.ownerName,
+        lastSeenAt: m.lastSeenAt || null,
+      };
+    });
 
     const tracks = (state.tracks || []).map((t) => {
       const openBlockers = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === t.id));
@@ -1230,6 +1284,7 @@ function createHub({
     const track = group.state.tracks.find((t) => t.id === member.trackId);
     const blockers = track ? trackBlockers(group, track.id) : [];
     const reason = turnGateReason(group, track, blockers) || (group.state.agentTurns?.[memberId]?.active ? 'turn_active' : null);
+    const ownerInfo = resolveMemberOwnerInfo(group, member);
     return {
       group: { id: group.meta.id, name: group.meta.name, description: group.meta.description || '', groupMode: group.meta.groupMode, paused: Boolean(group.meta.paused) },
       member: {
@@ -1238,6 +1293,11 @@ function createHub({
         currentTaskUpdatedAt: member.status === 'working' ? (member.currentTaskUpdatedAt || null) : null,
         roles: [...member.roles], permissions: computePermissions(member.roles), remark: member.remark || '',
         persona: member.persona || '', replyMode: member.replyMode || 'auto',
+        ...(ownerInfo.ownerMemberId ? {
+          ownerMemberId: ownerInfo.ownerMemberId,
+          ownerAccountId: ownerInfo.ownerAccountId,
+          ownerName: ownerInfo.ownerName,
+        } : {}),
       },
       track: track ? {
         id: track.id, title: track.title, status: track.status, goal: track.goal,
@@ -1587,7 +1647,7 @@ function createHub({
     };
   }
 
-  function joinGroup(groupId, { name, remark = '', avatar = null, trackId = null, clientType = 'agent', role, roles, persona = '', replyMode = 'auto', sessionLabel = '', invitedBy = 'owner', isHuman = false, isGroupAdmin = false, accountId = null, initialStatus = null }) {
+  function joinGroup(groupId, { name, remark = '', avatar = null, trackId = null, clientType = 'agent', role, roles, persona = '', replyMode = 'auto', sessionLabel = '', invitedBy = 'owner', ownerAccountId = null, ownerNameSnapshot = '', isHuman = false, isGroupAdmin = false, accountId = null, initialStatus = null }) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members } = g;
@@ -1642,6 +1702,17 @@ function createHub({
     const cleanAvatar = normalizeAvatar(avatar, `${cleanName}_${memberId}`);
     const cleanPersona = expandPersona(persona, primaryRole.defaultPersona);
 
+    const cleanInvitedBy = String(invitedBy || 'owner');
+    const inviterMem = !humanFlag ? members.find((m) => m.memberId === cleanInvitedBy) : null;
+    const resolvedOwnerAccId = !humanFlag
+      ? (ownerAccountId
+        ? String(ownerAccountId)
+        : (inviterMem?.accountId || (cleanInvitedBy === 'owner' ? getGroupOwnerAccountId(g) : null)))
+      : null;
+    const resolvedOwnerNameSnap = !humanFlag
+      ? (String(ownerNameSnapshot || '').trim() || inviterMem?.name || '')
+      : '';
+
     const member = {
       memberId,
       ...(accountId ? { accountId: String(accountId) } : {}),
@@ -1652,7 +1723,9 @@ function createHub({
       clientType: cleanClient,
       isHuman: humanFlag,
       isGroupAdmin: Boolean(humanFlag && isGroupAdmin),
-      invitedBy: String(invitedBy || 'owner'),
+      invitedBy: cleanInvitedBy,
+      ...(!humanFlag && resolvedOwnerAccId ? { ownerAccountId: resolvedOwnerAccId } : {}),
+      ...(!humanFlag && resolvedOwnerNameSnap ? { ownerNameSnapshot: resolvedOwnerNameSnap } : {}),
       role: roleList[0],
       roles: roleList,
       persona: cleanPersona,
@@ -1702,9 +1775,11 @@ function createHub({
     const latestMessages = readJson(messagesPath(groupId), []);
     const openBlockers = latestMessages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
     const stateSummary = buildStateSummaryText(meta, state, members, openBlockers, member.trackId);
+    const ownerInfo = !member.isHuman ? resolveMemberOwnerInfo({ meta, members }, member) : null;
+    const enrichedMember = ownerInfo ? { ...member, ...ownerInfo } : member;
 
     return {
-      member,
+      member: enrichedMember,
       group: meta,
       track: assignedTrack,
       state: publicState(state),
@@ -1752,11 +1827,12 @@ function createHub({
     const latestMessages = readJson(messagesPath(groupId), []);
     const openBlockers = latestMessages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
     const refreshed = getGroup(groupId) || g;
+    const ownerInfo = resolveMemberOwnerInfo(refreshed, member);
 
     return {
       reconnected: true,
       retiredStaleTurn,
-      member,
+      member: { ...member, ...ownerInfo },
       group: meta,
       track: assignedTrack,
       state: publicState(state),
@@ -1908,7 +1984,13 @@ function createHub({
     if (!target) throw new Error(`成员不存在: ${memberId}`);
     const isHumanMember = Boolean(target.isHuman || target.clientType === 'human');
     const cascaded = isHumanMember
-      ? g.members.filter((m) => m.memberId !== memberId && m.memberId !== 'owner' && m.invitedBy === memberId)
+      ? g.members.filter((m) => (
+        m.memberId !== memberId
+        && m.memberId !== 'owner'
+        && !m.isHuman
+        && m.clientType !== 'human'
+        && (m.invitedBy === memberId || (target.accountId && m.ownerAccountId === target.accountId))
+      ))
       : [];
     const dropIds = new Set([memberId, ...cascaded.map((m) => m.memberId)]);
     writeJsonAtomic(membersPath(groupId), g.members.filter((m) => !dropIds.has(m.memberId)));
@@ -2082,6 +2164,7 @@ function createHub({
       replyToId = null,
       replyTo = null,
       turnId = null,
+      clientMessageId = null,
     }
   ) {
     const g = getGroup(groupId);
@@ -2090,6 +2173,23 @@ function createHub({
 
     const sender = members.find((m) => m.memberId === memberId);
     if (!sender) throw new Error(`成员未加入该群: ${memberId}`);
+
+    const rawClientMsgId = typeof clientMessageId === 'string' ? clientMessageId.trim() : '';
+    const cleanClientMessageId = rawClientMsgId && /^[a-zA-Z0-9_.:-]{6,96}$/.test(rawClientMsgId)
+      ? rawClientMsgId
+      : null;
+    if (cleanClientMessageId) {
+      const existing = messages.slice(-200).find((m) => m.memberId === sender.memberId && m.clientMessageId === cleanClientMessageId);
+      if (existing) {
+        return {
+          message: existing,
+          deduplicated: true,
+          warning: null,
+          autoCheckpointBlocker: null,
+          state: publicState(state),
+        };
+      }
+    }
 
     const rawContent = String(content || '');
     const text = rawContent.trim();
@@ -2247,6 +2347,7 @@ function createHub({
       type: msgType,
       ...(cleanDeliverableKind ? { deliverableKind: cleanDeliverableKind } : {}),
       ...(cleanPurpose ? { purpose: cleanPurpose } : {}),
+      ...(cleanClientMessageId ? { clientMessageId: cleanClientMessageId } : {}),
       contentFormat: format,
       content: text ? rawContent : (attachedRecords.length > 0 ? `[发送了 ${attachedRecords.length} 个附件]` : ''),
       mentions: parsedMentions,
@@ -2688,9 +2789,11 @@ function createHub({
     if (!groupId || !accountId) return null;
     const g = getGroup(groupId);
     if (!g) return null;
-    const acc = getAccount(accountId);
-    if (acc?.role === 'owner') {
-      return g.members.find((m) => m.memberId === 'owner') || null;
+    const ownerAccId = getGroupOwnerAccountId(g);
+    if (ownerAccId === String(accountId)) {
+      return g.members.find((m) => m.memberId === 'owner')
+        || g.members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human'))
+        || null;
     }
     return g.members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human')) || null;
   }
@@ -2699,20 +2802,19 @@ function createHub({
     const acc = getAccount(accountId);
     if (!acc) return [];
     const all = listGroups();
-    if (acc.role === 'owner') {
-      return all.map((g) => ({ ...g, myMemberId: 'owner', isGroupAdmin: false, isOwnerRole: true }));
-    }
     const visible = [];
     for (const summary of all) {
       const full = getGroup(summary.id);
       if (!full) continue;
-      const mem = full.members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human'));
+      const mem = findAccountMembership(summary.id, accountId);
       if (mem) {
+        const isGrpOwner = isGroupOwnerAccount(full, accountId);
         visible.push({
           ...summary,
           myMemberId: mem.memberId,
-          isGroupAdmin: Boolean(mem.isGroupAdmin),
-          isOwnerRole: false,
+          isGroupOwner: isGrpOwner,
+          isGroupAdmin: Boolean(!isGrpOwner && mem.isGroupAdmin),
+          isOwnerRole: isGrpOwner,
         });
       }
     }
@@ -2753,6 +2855,10 @@ function createHub({
     ensureDefaultGroup,
     listGroups,
     getGroup,
+    getGroupOwnerAccountId,
+    isGroupOwnerAccount,
+    resolveMemberOwnerInfo,
+    enrichMembersWithOwnership,
     createGroup,
     createTrack,
     updateTrack,

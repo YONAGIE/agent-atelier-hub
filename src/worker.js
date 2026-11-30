@@ -640,7 +640,7 @@ export class HubRoomDO extends DurableObject {
     this.closeClients((c) => c.sessionType === 'human' && c.sessionTokenHash === tokenHash);
   }
 
-  createInvite({ groupId, trackId = null, roles = ['observer'], maxUses = 1, expiresInMinutes = 60, createdBy = 'owner' }) {
+  createInvite({ groupId, trackId = null, roles = ['observer'], maxUses = 1, expiresInMinutes = 60, createdBy = 'owner', createdByAccountId = null, createdByName = '' }) {
     const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
     const rand = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => alphabet[b % alphabet.length]).join('');
     const code = `INV-${rand(4)}-${rand(4)}`;
@@ -650,16 +650,21 @@ export class HubRoomDO extends DurableObject {
     const createdAt = new Date(now).toISOString();
     const cleanRoles = core.normalizeRoles(roles, false);
     const ownerId = String(createdBy || 'owner');
+    const ownerAccId = createdByAccountId ? String(createdByAccountId) : null;
+    const ownerName = String(createdByName || '').trim();
     this.sql.exec('DELETE FROM invites WHERE expires_at <= ?', now);
     this.sql.exec(
-      `INSERT INTO invites(code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by)
-       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-      code, groupId, trackId || null, JSON.stringify(cleanRoles), uses, expiresAt, createdAt, ownerId,
+      `INSERT INTO invites(code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by, created_by_account_id, created_by_name)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+      code, groupId, trackId || null, JSON.stringify(cleanRoles), uses, expiresAt, createdAt, ownerId, ownerAccId, ownerName || null,
     );
-    return { code, groupId, trackId: trackId || null, roles: cleanRoles, maxUses: uses, usedCount: 0, expiresAt, createdAt, createdBy: ownerId };
+    return {
+      code, groupId, trackId: trackId || null, roles: cleanRoles, maxUses: uses, usedCount: 0, expiresAt, createdAt,
+      createdBy: ownerId, createdByAccountId: ownerAccId, createdByName: ownerName,
+    };
   }
 
-  createReconnectCode({ groupId, memberId, expiresInMinutes = 30, createdBy = 'owner' }) {
+  createReconnectCode({ groupId, memberId, expiresInMinutes = 30, createdBy = 'owner', createdByAccountId = null, createdByName = '' }) {
     const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
     const rand = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => alphabet[b % alphabet.length]).join('');
     const code = `RC-${rand(4)}-${rand(4)}`;
@@ -667,12 +672,14 @@ export class HubRoomDO extends DurableObject {
     const expiresAt = now + Math.max(5, Math.min(24 * 60, Number(expiresInMinutes) || 30)) * 60_000;
     const createdAt = new Date(now).toISOString();
     const ownerId = String(createdBy || 'owner');
+    const ownerAccId = createdByAccountId ? String(createdByAccountId) : null;
+    const ownerName = String(createdByName || '').trim();
     this.sql.exec('DELETE FROM invites WHERE expires_at <= ?', now);
     this.sql.exec('DELETE FROM invites WHERE group_id = ? AND reconnect_member_id = ?', groupId, memberId);
     this.sql.exec(
-      `INSERT INTO invites(code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by, reconnect_member_id)
-       VALUES (?, ?, NULL, '[]', 1, 0, ?, ?, ?, ?)`,
-      code, groupId, expiresAt, createdAt, ownerId, memberId,
+      `INSERT INTO invites(code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by, created_by_account_id, created_by_name, reconnect_member_id)
+       VALUES (?, ?, NULL, '[]', 1, 0, ?, ?, ?, ?, ?, ?)`,
+      code, groupId, expiresAt, createdAt, ownerId, ownerAccId, ownerName || null, memberId,
     );
     return {
       code,
@@ -684,21 +691,41 @@ export class HubRoomDO extends DurableObject {
       expiresAt,
       createdAt,
       createdBy: ownerId,
+      createdByAccountId: ownerAccId,
+      createdByName: ownerName,
     };
   }
 
-  listInvites(groupId, createdBy = null) {
+  listInvites(groupId, createdByFilter = null) {
     const now = Date.now();
     this.sql.exec('DELETE FROM invites WHERE expires_at <= ?', now);
-    const rows = createdBy
-      ? this.sql.exec(
-          'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by FROM invites WHERE group_id = ? AND created_by = ? AND reconnect_member_id IS NULL ORDER BY created_at DESC',
-          groupId, createdBy,
-        ).toArray()
-      : this.sql.exec(
-          'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by FROM invites WHERE group_id = ? AND reconnect_member_id IS NULL ORDER BY created_at DESC',
-          groupId,
+    const filterObj = createdByFilter && typeof createdByFilter === 'object'
+      ? createdByFilter
+      : (createdByFilter ? { createdBy: String(createdByFilter), createdByAccountId: null } : null);
+    let rows;
+    if (filterObj && (filterObj.createdBy || filterObj.createdByAccountId)) {
+      if (filterObj.createdBy && filterObj.createdByAccountId) {
+        rows = this.sql.exec(
+          'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by, created_by_account_id, created_by_name FROM invites WHERE group_id = ? AND reconnect_member_id IS NULL AND (created_by = ? OR created_by_account_id = ?) ORDER BY created_at DESC',
+          groupId, filterObj.createdBy, filterObj.createdByAccountId,
         ).toArray();
+      } else if (filterObj.createdByAccountId) {
+        rows = this.sql.exec(
+          'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by, created_by_account_id, created_by_name FROM invites WHERE group_id = ? AND reconnect_member_id IS NULL AND created_by_account_id = ? ORDER BY created_at DESC',
+          groupId, filterObj.createdByAccountId,
+        ).toArray();
+      } else {
+        rows = this.sql.exec(
+          'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by, created_by_account_id, created_by_name FROM invites WHERE group_id = ? AND reconnect_member_id IS NULL AND created_by = ? ORDER BY created_at DESC',
+          groupId, filterObj.createdBy,
+        ).toArray();
+      }
+    } else {
+      rows = this.sql.exec(
+        'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_at, created_by, created_by_account_id, created_by_name FROM invites WHERE group_id = ? AND reconnect_member_id IS NULL ORDER BY created_at DESC',
+        groupId,
+      ).toArray();
+    }
     return rows.map((r) => ({
       code: r.code,
       groupId: r.group_id,
@@ -709,17 +736,26 @@ export class HubRoomDO extends DurableObject {
       expiresAt: r.expires_at,
       createdAt: r.created_at,
       createdBy: r.created_by || 'owner',
+      createdByAccountId: r.created_by_account_id || null,
+      createdByName: r.created_by_name || '',
     }));
   }
 
-  revokeInvite(groupId, code, createdBy = null) {
+  revokeInvite(groupId, code, createdByFilter = null) {
     const clean = String(code || '').trim().toUpperCase();
-    if (createdBy) {
-      const existing = first(this.sql, 'SELECT created_by FROM invites WHERE group_id = ? AND code = ?', groupId, clean);
-      if (existing && existing.created_by !== createdBy) {
-        throw Object.assign(new Error('仅可吊销自己生成的邀请码'), { status: 403 });
+    const filterObj = createdByFilter && typeof createdByFilter === 'object'
+      ? createdByFilter
+      : (createdByFilter ? { createdBy: String(createdByFilter), createdByAccountId: null } : null);
+    if (filterObj && (filterObj.createdBy || filterObj.createdByAccountId)) {
+      const existing = first(this.sql, 'SELECT created_by, created_by_account_id FROM invites WHERE group_id = ? AND code = ?', groupId, clean);
+      if (existing) {
+        const matchesAccount = Boolean(filterObj.createdByAccountId && existing.created_by_account_id && existing.created_by_account_id === filterObj.createdByAccountId);
+        const matchesMember = Boolean(filterObj.createdBy && existing.created_by === filterObj.createdBy);
+        if (!matchesAccount && !matchesMember) {
+          throw Object.assign(new Error('仅可吊销自己生成的邀请码'), { status: 403 });
+        }
       }
-      this.sql.exec('DELETE FROM invites WHERE group_id = ? AND code = ? AND created_by = ?', groupId, clean, createdBy);
+      this.sql.exec('DELETE FROM invites WHERE group_id = ? AND code = ?', groupId, clean);
       return;
     }
     this.sql.exec('DELETE FROM invites WHERE group_id = ? AND code = ?', groupId, clean);
@@ -740,7 +776,7 @@ export class HubRoomDO extends DurableObject {
     this.ctx.storage.transactionSync(() => {
       const inv = first(
         this.sql,
-        'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_by, reconnect_member_id FROM invites WHERE code = ?',
+        'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_by, created_by_account_id, created_by_name, reconnect_member_id FROM invites WHERE code = ?',
         cleanCode,
       );
       if (!inv) throw Object.assign(new Error('邀请码无效或已被吊销'), { status: 404 });
@@ -771,6 +807,8 @@ export class HubRoomDO extends DurableObject {
         trackId: inv.track_id || joinPayload.trackId || null,
         roles: lockedRoles,
         invitedBy: inv.created_by || 'owner',
+        ownerAccountId: inv.created_by_account_id || null,
+        ownerNameSnapshot: inv.created_by_name || '',
         isHuman: false,
       });
       this.sql.exec('UPDATE invites SET used_count = used_count + 1 WHERE code = ?', cleanCode);

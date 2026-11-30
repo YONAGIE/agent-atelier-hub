@@ -38,6 +38,8 @@ export function createSchema(sql) {
       expires_at INTEGER NOT NULL,
       created_at TEXT NOT NULL,
       created_by TEXT NOT NULL DEFAULT 'owner',
+      created_by_account_id TEXT,
+      created_by_name TEXT,
       reconnect_member_id TEXT
     );
     CREATE TABLE IF NOT EXISTS human_passcodes (
@@ -90,6 +92,12 @@ export function createSchema(sql) {
   } catch { /* column already exists */ }
   try {
     sql.exec('ALTER TABLE invites ADD COLUMN reconnect_member_id TEXT');
+  } catch { /* column already exists */ }
+  try {
+    sql.exec('ALTER TABLE invites ADD COLUMN created_by_account_id TEXT');
+  } catch { /* column already exists */ }
+  try {
+    sql.exec('ALTER TABLE invites ADD COLUMN created_by_name TEXT');
   } catch { /* column already exists */ }
 }
 

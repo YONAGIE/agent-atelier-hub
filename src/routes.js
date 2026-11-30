@@ -760,11 +760,20 @@ async function handleRequest(request, env, service) {
         avatar: body.avatar || null,
         remark: String(body.remark || '').trim(),
       });
+      const groupInfo = await service.run((hub) => {
+        const g = hub.getGroup(out.groupId);
+        return {
+          groupName: g?.meta?.name || out.groupId,
+          tracks: (g?.state?.tracks || []).map((t) => ({ id: t.id, title: t.title })),
+        };
+      });
       const token = 'acc.' + newToken();
       await service.createAccountSession(hex(await digest(token)), out.account.accountId, out.account.role, Date.now() + OWNER_SESSION_SECONDS * 1000);
       return json(201, {
         ok: true,
         groupId: out.groupId,
+        groupName: groupInfo.groupName,
+        tracks: groupInfo.tracks,
         account: out.account,
         member: out.member,
         token,
@@ -784,11 +793,20 @@ async function handleRequest(request, env, service) {
       mode: 'login',
       existingAccountId: acc.accountId,
     });
+    const groupInfo = await service.run((hub) => {
+      const g = hub.getGroup(out.groupId);
+      return {
+        groupName: g?.meta?.name || out.groupId,
+        tracks: (g?.state?.tracks || []).map((t) => ({ id: t.id, title: t.title })),
+      };
+    });
     const token = 'acc.' + newToken();
     await service.createAccountSession(hex(await digest(token)), out.account.accountId, out.account.role, Date.now() + OWNER_SESSION_SECONDS * 1000);
     return json(200, {
       ok: true,
       groupId: out.groupId,
+      groupName: groupInfo.groupName,
+      tracks: groupInfo.tracks,
       account: out.account,
       member: out.member,
       token,
@@ -922,6 +940,8 @@ async function handleRequest(request, env, service) {
     return json(200, {
       authenticated: owner || isHumanAuthed,
       isOwner: owner,
+      isInstanceOwner: owner,
+      canCreateGroup: owner,
       role: owner ? 'owner' : (isHumanAuthed ? 'member' : null),
       memberId: owner ? 'owner' : (humanSession?.memberId || null),
       allowedGroupId: humanSession ? humanSession.groupId : null,
@@ -1154,17 +1174,17 @@ async function handleRequest(request, env, service) {
     }
     return json(200, await service.run((hub) => {
       let filtered;
-      if (owner || hasAgentKey) {
-        filtered = hub.listGroups().map((g) => ({ ...g, myMemberId: owner ? 'owner' : null, isGroupAdmin: false }));
-      } else if (memberAccount) {
-        filtered = hub.listGroupsForAccount(memberAccount.accountId);
+      if (legacyOwner || hasAgentKey) {
+        filtered = hub.listGroups().map((g) => ({ ...g, myMemberId: legacyOwner ? 'owner' : null, isGroupOwner: legacyOwner, isGroupAdmin: false }));
+      } else if (accountObj) {
+        filtered = hub.listGroupsForAccount(accountObj.accountId);
       } else {
         filtered = hub.listGroups()
           .filter((g) => g.id === humanSession.groupId)
           .map((g) => {
             const full = hub.getGroup(g.id);
             const me = full?.members?.find((m) => m.memberId === humanSession.memberId);
-            return { ...g, myMemberId: humanSession.memberId, isGroupAdmin: Boolean(me?.isGroupAdmin) };
+            return { ...g, myMemberId: humanSession.memberId, isGroupOwner: false, isGroupAdmin: Boolean(me?.isGroupAdmin) };
           });
       }
       const groups = filtered.map((g) => {
@@ -1183,10 +1203,12 @@ async function handleRequest(request, env, service) {
     }));
   }
   if (method === 'POST' && pathname === '/api/groups') {
-    requireOwner(owner, '建群');
+    if (!owner) {
+      throw new RouteError(403, '仅拥有自有本地存档或自有 GitHub 数据仓的实例主人可在本实例建群，受邀账号不能把群建在他人数据仓上');
+    }
     const body = await readJson(request);
     const created = await service.run(
-      (hub) => hub.createGroup(body),
+      (hub) => hub.createGroup({ ...body, ownerAccount: accountObj || null }),
       { changed: (result) => ({ groupId: result.meta.id, kind: 'group_created' }) },
     );
     return json(201, created);
@@ -1203,21 +1225,58 @@ async function handleRequest(request, env, service) {
     throw new RouteError(403, '无权访问其他群组');
   }
 
-  // Resolve group-scoped human membership & admin role (enforces immediate revocation when removed from group)
+  // Resolve group-scoped super-admin (ownerAccountId), human membership & admin role.
+  // Each account is ONLY super-admin in groups it created itself (meta.ownerAccountId === accountId).
+  const isInstanceOwner = owner;
+  let isGroupOwner = legacyOwner;
   let groupViewerMember = null;
-  if (!owner && memberAccount) {
-    groupViewerMember = await service.run((hub) => hub.findAccountMembership(groupId, memberAccount.accountId));
-    if (!groupViewerMember) throw new RouteError(403, '无权访问该群组（你未加入或已被移出）');
-  } else if (!owner && humanSession) {
+  let myAccountId = accountObj?.accountId || null;
+  if (legacyOwner) {
+    const legacyInfo = await service.run((hub) => {
+      const g = hub.getGroup(groupId);
+      const ownerAcc = hub.getOwnerAccount();
+      return {
+        member: g?.members?.find((m) => m.memberId === 'owner') || null,
+        ownerAccountId: ownerAcc?.accountId || 'acc_owner',
+      };
+    });
+    groupViewerMember = legacyInfo.member;
+    myAccountId = legacyInfo.ownerAccountId;
+    isGroupOwner = true;
+  } else if (accountObj) {
+    const membership = await service.run((hub) => {
+      const g = hub.getGroup(groupId);
+      if (!g) return { missingGroup: true, member: null, isGroupOwner: false };
+      const mem = hub.findAccountMembership(groupId, accountObj.accountId);
+      const grpOwner = hub.isGroupOwnerAccount(g, accountObj.accountId);
+      return { missingGroup: false, member: mem, isGroupOwner: grpOwner };
+    });
+    if (!membership.missingGroup && !membership.member) {
+      throw new RouteError(403, '无权访问该群组（你未加入或已被移出）');
+    }
+    groupViewerMember = membership.member;
+    isGroupOwner = Boolean(membership.isGroupOwner);
+  } else if (humanSession) {
     groupViewerMember = await service.run((hub) => {
       const g = hub.getGroup(groupId);
       return g?.members?.find((m) => m.memberId === humanSession.memberId) || null;
     });
     if (!groupViewerMember) throw new RouteError(403, '无权访问该群组（你已被移出）');
+    isGroupOwner = false;
   }
-  const myHumanMemberId = owner ? 'owner' : (groupViewerMember?.memberId || null);
-  const isGroupAdmin = Boolean(!owner && groupViewerMember && groupViewerMember.isGroupAdmin === true);
-  const canManageGroup = owner || isGroupAdmin;
+  const isGroupHuman = Boolean(legacyOwner || accountObj || humanSession);
+  const myHumanMemberId = isGroupOwner ? 'owner' : (groupViewerMember?.memberId || null);
+  const myHumanDisplayName = groupViewerMember?.name || accountObj?.profile?.name || (isGroupOwner ? '群主' : '');
+  const isGroupAdmin = Boolean(!isGroupOwner && groupViewerMember && groupViewerMember.isGroupAdmin === true);
+  const canManageGroup = isGroupOwner || isGroupAdmin;
+  const isMyOwnedAi = (target) => Boolean(
+    target
+    && target.memberId !== 'owner'
+    && !target.isHuman
+    && target.clientType !== 'human'
+    && ((myAccountId && target.ownerAccountId && target.ownerAccountId === myAccountId)
+      || (myHumanMemberId && target.invitedBy === myHumanMemberId)),
+  );
   const turnId = request.headers.get('X-Hub-Turn-Id') || null;
   const requireGroupManager = (action) => {
     if (!canManageGroup) throw new RouteError(403, `仅群主或本群管理员可${action}`);
@@ -1243,11 +1302,11 @@ async function handleRequest(request, env, service) {
     return json(200, claimed);
   }
 
-  // Card-based human invites (zero pre-filled name/avatar/remark; owner can optionally grant admin role)
+  // Card-based human invites (zero pre-filled name/avatar/remark; group owner can optionally grant admin role)
   if (sub === 'human-invite-cards' && method === 'GET') {
     requireGroupManager('查看真人邀请卡片');
     await service.run((hub) => { requireGroup(hub, groupId); });
-    const cards = service.listHumanInviteCards(groupId, owner ? null : myHumanMemberId);
+    const cards = service.listHumanInviteCards(groupId, isGroupOwner ? null : myHumanMemberId);
     return json(200, {
       cards: cards.map((c) => ({ ...c, joinUrl: `${url.origin}/?join=${encodeURIComponent(c.code)}` })),
     });
@@ -1256,7 +1315,7 @@ async function handleRequest(request, env, service) {
     requireGroupManager('生成真人邀请卡片');
     const body = await readJson(request, 64 * 1024);
     const grantAdmin = Boolean(body.isGroupAdmin);
-    if (grantAdmin && !owner) throw new RouteError(403, '仅群主（超级管理员）可授予管理员身份');
+    if (grantAdmin && !isGroupOwner) throw new RouteError(403, '仅本群群主（超级管理员）可授予管理员身份');
     const meta = await service.run((hub) => requireGroup(hub, groupId).meta);
     const card = service.createHumanInviteCard({
       groupId,
@@ -1274,7 +1333,7 @@ async function handleRequest(request, env, service) {
   const humanCardRoute = /^human-invite-cards\/([^/]+)$/.exec(sub);
   if (humanCardRoute && method === 'DELETE') {
     requireGroupManager('吊销真人邀请卡片');
-    service.revokeHumanInviteCard(groupId, decodeURIComponent(humanCardRoute[1]), owner ? null : myHumanMemberId);
+    service.revokeHumanInviteCard(groupId, decodeURIComponent(humanCardRoute[1]), isGroupOwner ? null : myHumanMemberId);
     return json(200, { ok: true });
   }
 
@@ -1285,7 +1344,7 @@ async function handleRequest(request, env, service) {
     const name = String(body.name || '').trim();
     if (!name) throw new RouteError(400, '请填写成员昵称');
     const grantAdmin = Boolean(body.isGroupAdmin);
-    if (grantAdmin && !owner) throw new RouteError(403, '仅群主（超级管理员）可授予管理员身份');
+    if (grantAdmin && !isGroupOwner) throw new RouteError(403, '仅本群群主（超级管理员）可授予管理员身份');
     const passcode = randomCode('HM', 2, 4);
     const passcodeHash = hex(await digest(passcode));
     const joined = await service.run((hub) => {
@@ -1315,13 +1374,13 @@ async function handleRequest(request, env, service) {
   }
 
   if (sub === 'invites' && method === 'GET') {
-    if (!owner && !isHumanAuthed) throw new RouteError(403, '仅群主或真人成员可查看邀请码');
+    if (!isGroupHuman) throw new RouteError(403, '仅群主或真人成员可查看邀请码');
     await service.run((hub) => { requireGroup(hub, groupId); });
-    const createdByFilter = canManageGroup ? null : myHumanMemberId;
+    const createdByFilter = canManageGroup ? null : { createdBy: myHumanMemberId, createdByAccountId: myAccountId };
     return json(200, { invites: service.listInvites(groupId, createdByFilter), skillUrl: `${url.origin}/skill.md` });
   }
   if (sub === 'invites' && method === 'POST') {
-    if (!owner && !isHumanAuthed) throw new RouteError(403, '仅群主或真人成员可生成邀请码');
+    if (!isGroupHuman) throw new RouteError(403, '仅群主或真人成员可生成邀请码');
     const body = await readJson(request, 64 * 1024);
     await service.run((hub) => {
       const group = requireGroup(hub, groupId);
@@ -1336,6 +1395,8 @@ async function handleRequest(request, env, service) {
       maxUses: body.maxUses,
       expiresInMinutes: body.expiresInMinutes,
       createdBy: myHumanMemberId || 'owner',
+      createdByAccountId: myAccountId || null,
+      createdByName: myHumanDisplayName || '',
     });
     return json(201, {
       invite,
@@ -1345,8 +1406,9 @@ async function handleRequest(request, env, service) {
   }
   const inviteRoute = /^invites\/([^/]+)$/.exec(sub);
   if (inviteRoute && method === 'DELETE') {
-    if (!owner && !isHumanAuthed) throw new RouteError(403, '仅群主或真人成员可吊销邀请码');
-    service.revokeInvite(groupId, decodeURIComponent(inviteRoute[1]), canManageGroup ? null : myHumanMemberId);
+    if (!isGroupHuman) throw new RouteError(403, '仅群主或真人成员可吊销邀请码');
+    const filter = canManageGroup ? null : { createdBy: myHumanMemberId, createdByAccountId: myAccountId };
+    service.revokeInvite(groupId, decodeURIComponent(inviteRoute[1]), filter);
     return json(200, { ok: true });
   }
 
@@ -1355,13 +1417,16 @@ async function handleRequest(request, env, service) {
       const group = requireGroup(hub, groupId);
       const openBlockers = group.messages.filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
       if (sub === '') {
-        const liveMembers = service.overlayHumanPresence(groupId, group.members);
+        const liveMembers = hub.enrichMembersWithOwnership(group, service.overlayHumanPresence(groupId, group.members));
         return {
           ...group, state: hub.publicState(group.state), members: liveMembers, openBlockers,
           overview: hub.buildGroupOverview(group, liveMembers),
           viewer: {
             memberId: myHumanMemberId,
-            isOwner: owner,
+            accountId: myAccountId || null,
+            isOwner: isGroupOwner,
+            isGroupOwner,
+            isInstanceOwner,
             isGroupAdmin,
             canManageGroup,
           },
@@ -1392,16 +1457,16 @@ async function handleRequest(request, env, service) {
   }
 
   if (method === 'GET' && sub === 'tools') {
-    const actorMemberId = owner
+    const actorMemberId = isGroupOwner
       ? 'owner'
-      : (isHumanAuthed
+      : (isGroupHuman
         ? myHumanMemberId
         : await requireMember(request, service, groupId, searchParams.get('memberId'), scopedSession));
     return json(200, await service.run((hub) => {
       const group = requireGroup(hub, groupId);
       const actor = buildToolActor(hub, group, {
         memberId: actorMemberId,
-        isOwner: owner,
+        isOwner: isGroupOwner,
         isGroupAdmin,
         turnId,
         scopedSession,
@@ -1430,21 +1495,21 @@ async function handleRequest(request, env, service) {
       : body;
     const requestedMemberId = body?.memberId || rawArgs?.memberId || rawArgs?.member_id || null;
     const effectiveTurnId = turnId || body?.turnId || body?.turn_id || rawArgs?.turnId || rawArgs?.turn_id || null;
-    const actorMemberId = owner
+    const actorMemberId = isGroupOwner
       ? 'owner'
-      : (isHumanAuthed
+      : (isGroupHuman
         ? myHumanMemberId
         : await requireMember(request, service, groupId, requestedMemberId, scopedSession));
     const executed = await service.run((hub) => {
       const group = requireGroup(hub, groupId);
       const actor = buildToolActor(hub, group, {
         memberId: actorMemberId,
-        isOwner: owner,
+        isOwner: isGroupOwner,
         isGroupAdmin,
         turnId: effectiveTurnId,
         scopedSession,
         humanSession,
-        memberAccount,
+        memberAccount: accountObj || null,
       });
       return executeRegisteredTool({
         toolName,
@@ -1477,7 +1542,7 @@ async function handleRequest(request, env, service) {
     return json(200, { meta });
   }
   if (method === 'DELETE' && sub === '') {
-    requireOwner(owner, '解散群组');
+    requireOwner(isGroupOwner, '解散群组');
     service.revokeGroupAccess(groupId);
     const dissolved = await service.run((hub) => hub.deleteGroup(groupId), change('group_dissolved'));
     return json(200, { dissolved });
@@ -1497,7 +1562,7 @@ async function handleRequest(request, env, service) {
     return json(200, await service.run((hub) => {
       const group = requireGroup(hub, groupId);
       const member = memberFrom(group, memberId);
-      const currentManager = owner || Boolean(isHumanAuthed && member.isGroupAdmin);
+      const currentManager = isGroupOwner || Boolean(isGroupHuman && member.isGroupAdmin);
       const trackId = trackRoute ? readId(trackRoute[1]) : body.trackId || (currentManager ? group.state.tracks[0]?.id : member.trackId);
       if (!currentManager) enforceTrack(hub, member, trackId, body);
       const track = hub.updateTrack(groupId, trackId, body, { memberId, turnId });
@@ -1512,13 +1577,16 @@ async function handleRequest(request, env, service) {
   }
 
   if (method === 'POST' && sub === 'join') {
-    if ((scopedSession || isHumanAuthed) && !owner && !hasAgentKey) {
+    if ((scopedSession || isGroupHuman) && !isGroupOwner && !hasAgentKey) {
       throw new RouteError(403, '请使用邀请码邀请新 AI 成员入群');
     }
     const body = await readJson(request);
     const memberToken = newToken();
     const tokenHash = hex(await digest(memberToken));
-    const joined = await service.run((hub) => hub.joinGroup(groupId, body), {
+    const joined = await service.run((hub) => hub.joinGroup(groupId, {
+      ...body,
+      ...(isGroupOwner && !body.ownerAccountId ? { ownerAccountId: myAccountId || null } : {}),
+    }), {
       ...change('member_joined'),
       memberClaim: (result) => ({ groupId, memberId: result.member.memberId, tokenHash }),
     });
@@ -1528,7 +1596,7 @@ async function handleRequest(request, env, service) {
     const sinceId = Number(searchParams.get('sinceId') || 0);
     const limit = Number(searchParams.get('limit') || 100);
     const trackId = searchParams.get('trackId') || null;
-    const readerId = scopedSession ? scopedSession.memberId : (isHumanAuthed ? myHumanMemberId : null);
+    const readerId = scopedSession ? scopedSession.memberId : (isGroupHuman ? myHumanMemberId : null);
     const result = await service.run((hub) => {
       const res = hub.getMessages(groupId, { sinceId, limit, trackId, viewerMemberId: scopedSession?.memberId });
       let readChanged = false;
@@ -1545,9 +1613,9 @@ async function handleRequest(request, env, service) {
   }
   if (method === 'POST' && sub === 'read') {
     const body = await readJson(request, 16 * 1024);
-    const memberId = owner
+    const memberId = isGroupOwner
       ? 'owner'
-      : (isHumanAuthed ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
+      : (isGroupHuman ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
     const receipt = await service.run(
       (hub) => hub.markRead(groupId, memberId, body.upToMessageId || body.lastReadId),
       { changed: (r) => (r.changed ? { groupId, kind: 'read_updated' } : null) },
@@ -1558,17 +1626,17 @@ async function handleRequest(request, env, service) {
     const sinceId = Number(searchParams.get('sinceId') || 0);
     const trackId = searchParams.get('trackId') || null;
     const timeoutMs = Number(searchParams.get('timeout') || 25) * 1000;
-    const memberId = owner
+    const memberId = isGroupOwner
       ? 'owner'
-      : (isHumanAuthed ? myHumanMemberId : (scopedSession?.memberId || searchParams.get('memberId') || null));
+      : (isGroupHuman ? myHumanMemberId : (scopedSession?.memberId || searchParams.get('memberId') || null));
     const waited = await service.waitForMessages(groupId, { sinceId, memberId, trackId, timeoutMs, request });
     return json(200, waited);
   }
   if (method === 'POST' && sub === 'messages') {
     const body = await readJson(request);
-    const memberId = owner
+    const memberId = isGroupOwner
       ? 'owner'
-      : (isHumanAuthed ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
+      : (isGroupHuman ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
     const result = await service.run((hub) => {
       const member = memberFrom(requireGroup(hub, groupId), memberId);
       if (!canManageGroup && ['command', 'decision'].includes(body.type)) throw new RouteError(403, '仅群主或本群管理员可发布指令或拍板');
@@ -1577,15 +1645,15 @@ async function handleRequest(request, env, service) {
         throw new RouteError(403, '主线互斥拦截：只能提交或验收自己所属的主线');
       }
       return hub.sendMessage(groupId, { ...body, memberId, turnId });
-    }, { changed: (data) => ({ groupId, kind: data.autoCheckpointBlocker ? 'blocker' : 'message' }) });
-    return json(201, result);
+    }, { changed: (data) => (data.deduplicated ? null : ({ groupId, kind: data.autoCheckpointBlocker ? 'blocker' : 'message' })) });
+    return json(result.deduplicated ? 200 : 201, result);
   }
   const redispatchRoute = /^messages\/(\d+)\/redispatch$/.exec(sub);
   if (method === 'POST' && redispatchRoute) {
     const body = await readJson(request, 16 * 1024);
-    const actorMemberId = owner
+    const actorMemberId = isGroupOwner
       ? 'owner'
-      : (isHumanAuthed ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
+      : (isGroupHuman ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
     const result = await service.run((hub) => hub.redispatchMessage(groupId, Number(redispatchRoute[1]), {
       actorMemberId,
       targetMemberId: body.targetMemberId || null,
@@ -1606,13 +1674,13 @@ async function handleRequest(request, env, service) {
 
   if (method === 'POST' && sub === 'attachments') {
     const body = await readJson(request);
-    const memberId = owner
+    const memberId = isGroupOwner
       ? 'owner'
-      : (isHumanAuthed ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
+      : (isGroupHuman ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
     const attachment = await service.run((hub) => {
       const group = requireGroup(hub, groupId);
       const member = memberFrom(group, memberId);
-      const currentManager = owner || Boolean(isHumanAuthed && member.isGroupAdmin);
+      const currentManager = isGroupOwner || Boolean(isGroupHuman && member.isGroupAdmin);
       if (!currentManager) {
         const perms = hub.computePermissions(member.roles);
         if (!perms.canModifyFiles && !perms.canReview) {
@@ -1649,14 +1717,14 @@ async function handleRequest(request, env, service) {
   const memberSub = memberRoute[2] || '';
   if (method === 'PATCH' && memberSub === '') {
     const body = await readJson(request);
-    if (body.isGroupAdmin !== undefined && !owner) {
-      throw new RouteError(403, '仅群主（超级管理员）可设置或取消群管理员');
+    if (body.isGroupAdmin !== undefined && !isGroupOwner) {
+      throw new RouteError(403, '仅本群群主（超级管理员）可设置或取消群管理员');
     }
-    if (owner) {
+    if (isGroupOwner) {
       const member = await service.run((hub) => {
-        const updated = hub.updateMember(groupId, memberId, body, { actorName: '群主', isOwnerActor: true });
+        const updated = hub.updateMember(groupId, memberId, body, { actorName: myHumanDisplayName || '群主', isOwnerActor: true });
         if (memberId === 'owner') {
-          const ownerAcc = hub.getOwnerAccount();
+          const ownerAcc = accountObj || hub.getOwnerAccount();
           if (ownerAcc && (body.name !== undefined || body.avatar !== undefined || body.remark !== undefined)) {
             hub.updateAccountProfile(ownerAcc.accountId, {
               ...(body.name !== undefined ? { name: body.name } : {}),
@@ -1669,7 +1737,7 @@ async function handleRequest(request, env, service) {
       }, change('member_updated'));
       return json(200, { member });
     }
-    if (isHumanAuthed) {
+    if (isGroupHuman) {
       const isSelf = memberId === myHumanMemberId;
       if (isSelf) {
         rejectFields(body, PROFILE_FIELDS, '仅群主或管理员可调整角色或主线归属');
@@ -1684,8 +1752,8 @@ async function handleRequest(request, env, service) {
               throw new RouteError(403, '群管理员不可修改群主或其他管理员的资料');
             }
           } else {
-            if (target.isHuman || target.clientType === 'human' || target.invitedBy !== myHumanMemberId) {
-              throw new RouteError(403, '仅可修改自己或自己邀请的 AI 成员');
+            if (!isMyOwnedAi(target)) {
+              throw new RouteError(403, '仅可修改自己或属于自己账号的 AI 成员');
             }
             rejectFields(body, PROFILE_FIELDS, '调整角色或主线归属需由群主或管理员操作');
           }
@@ -1695,8 +1763,8 @@ async function handleRequest(request, env, service) {
           isOwnerActor: isGroupAdmin && !isSelf,
           turnId,
         });
-        if (isSelf && memberAccount && (body.name !== undefined || body.avatar !== undefined || body.remark !== undefined)) {
-          hub.updateAccountProfile(memberAccount.accountId, {
+        if (isSelf && accountObj && (body.name !== undefined || body.avatar !== undefined || body.remark !== undefined)) {
+          hub.updateAccountProfile(accountObj.accountId, {
             ...(body.name !== undefined ? { name: body.name } : {}),
             ...(body.avatar !== undefined ? { avatar: body.avatar } : {}),
             ...(body.remark !== undefined ? { remark: body.remark } : {}),
@@ -1716,12 +1784,12 @@ async function handleRequest(request, env, service) {
     return json(200, { member });
   }
   if (method === 'DELETE' && memberSub === '') {
-    if (owner) {
+    if (isGroupOwner) {
       const removed = await service.run((hub) => hub.removeMember(groupId, memberId), change('member_removed'));
       service.revokeHumanAndOwnedAccess(groupId, memberId, removed.cascadedIds || []);
       return json(200, { removed });
     }
-    if (isHumanAuthed) {
+    if (isGroupHuman) {
       const removed = await service.run((hub) => {
         const group = requireGroup(hub, groupId);
         const target = memberFrom(group, memberId);
@@ -1729,18 +1797,18 @@ async function handleRequest(request, env, service) {
           if (target.memberId === 'owner' || target.isGroupAdmin) {
             throw new RouteError(403, '群管理员不可移出群主或其他管理员');
           }
-        } else if (target.isHuman || target.clientType === 'human' || target.invitedBy !== myHumanMemberId) {
-          throw new RouteError(403, '仅可移出自己邀请的 AI 成员');
+        } else if (!isMyOwnedAi(target)) {
+          throw new RouteError(403, '仅可移出属于自己账号的 AI 成员');
         }
         return hub.removeMember(groupId, memberId);
       }, change('member_removed'));
       service.revokeHumanAndOwnedAccess(groupId, memberId, removed.cascadedIds || []);
       return json(200, { removed });
     }
-    throw new RouteError(403, '仅群主、管理员或邀请人可移出成员');
+    throw new RouteError(403, '仅群主、管理员或所属成员可移出该 AI');
   }
   if (method === 'POST' && memberSub === 'reconnect-code') {
-    if (!owner && !isHumanAuthed) {
+    if (!isGroupHuman) {
       throw new RouteError(403, '仅群主、管理员或该成员的邀请人可生成重连口令');
     }
     const body = await readJson(request, 16 * 1024);
@@ -1750,7 +1818,7 @@ async function handleRequest(request, env, service) {
       if (target.memberId === 'owner' || target.isHuman || target.clientType === 'human') {
         throw new RouteError(400, '仅 AI 成员席位支持同席位重连口令');
       }
-      if (!canManageGroup && target.invitedBy !== myHumanMemberId) {
+      if (!canManageGroup && !isMyOwnedAi(target)) {
         throw new RouteError(403, '仅群主、管理员或该成员的邀请人可生成重连口令');
       }
       return { groupName: group.meta.name, target };
@@ -1760,6 +1828,8 @@ async function handleRequest(request, env, service) {
       memberId,
       expiresInMinutes: body.expiresInMinutes,
       createdBy: myHumanMemberId || 'owner',
+      createdByAccountId: myAccountId || null,
+      createdByName: myHumanDisplayName || '',
     });
     const prompt = [
       `请用同席位一次性重连口令恢复接入协作群「${info.groupName}」（保留原席位「${info.target.name}」/ ${memberId}，原角色/主线/留档不变，旧凭证将立即失效）：`,
@@ -1778,8 +1848,8 @@ async function handleRequest(request, env, service) {
     });
   }
   if (method === 'POST' && memberSub === 'leave') {
-    if (!owner) {
-      if (isHumanAuthed) {
+    if (!isGroupOwner) {
+      if (isGroupHuman) {
         if (memberId !== myHumanMemberId) throw new RouteError(403, '不能替他人退出群组');
       } else {
         await requireMember(request, service, groupId, memberId, scopedSession);
@@ -1788,7 +1858,7 @@ async function handleRequest(request, env, service) {
     const member = await service.run((hub) => hub.leaveGroup(groupId, memberId), change('member_left'));
     if (humanSession && memberId === humanSession.memberId) {
       service.revokeHumanAndOwnedAccess(groupId, memberId, []);
-    } else if (!memberAccount) {
+    } else if (!accountObj) {
       service.revokeMemberToken(groupId, memberId);
     }
     return json(200, { member });
@@ -1797,7 +1867,7 @@ async function handleRequest(request, env, service) {
     return json(200, await service.run((hub) => hub.getSessionHistory(groupId, memberId)));
   }
   if (method === 'POST' && memberSub === 'session') {
-    if (!owner) await requireMember(request, service, groupId, memberId, scopedSession);
+    if (!isGroupOwner) await requireMember(request, service, groupId, memberId, scopedSession);
     const body = await readJson(request);
     const maxTurns = Math.min(80, Math.max(1, Math.trunc(Number(body.maxTurns) || 80)));
     const history = await service.run((hub) => hub.syncSessionHistory(groupId, memberId, body.turns, {

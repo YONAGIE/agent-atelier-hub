@@ -2050,7 +2050,7 @@ export class NodeHubService {
     this.closeClients((c) => c.sessionType === 'human' && c.sessionTokenHash === tokenHash);
   }
 
-  createInvite({ groupId, trackId = null, roles = ['observer'], maxUses = 1, expiresInMinutes = 60, createdBy = 'owner' }) {
+  createInvite({ groupId, trackId = null, roles = ['observer'], maxUses = 1, expiresInMinutes = 60, createdBy = 'owner', createdByAccountId = null, createdByName = '' }) {
     const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
     const rand = (n) => Array.from(randomBytes(n), (b) => alphabet[b % alphabet.length]).join('');
     const code = `INV-${rand(4)}-${rand(4)}`;
@@ -2060,19 +2060,22 @@ export class NodeHubService {
     const createdAt = new Date(now).toISOString();
     const cleanRoles = core.normalizeRoles(roles, false);
     const ownerId = String(createdBy || 'owner');
+    const ownerAccId = createdByAccountId ? String(createdByAccountId) : null;
+    const ownerName = String(createdByName || '').trim();
     for (const [k, v] of Object.entries(this.state.invites)) {
       if (v.expiresAt <= now) delete this.state.invites[k];
     }
     const rec = {
       code, groupId, trackId: trackId || null, roles: cleanRoles,
       maxUses: uses, usedCount: 0, expiresAt, createdAt, createdBy: ownerId,
+      createdByAccountId: ownerAccId, createdByName: ownerName,
     };
     this.state.invites[code] = rec;
     this.#saveRuntimeState();
     return rec;
   }
 
-  createReconnectCode({ groupId, memberId, expiresInMinutes = 30, createdBy = 'owner' }) {
+  createReconnectCode({ groupId, memberId, expiresInMinutes = 30, createdBy = 'owner', createdByAccountId = null, createdByName = '' }) {
     const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
     const rand = (n) => Array.from(randomBytes(n), (b) => alphabet[b % alphabet.length]).join('');
     const code = `RC-${rand(4)}-${rand(4)}`;
@@ -2080,6 +2083,8 @@ export class NodeHubService {
     const expiresAt = now + Math.max(5, Math.min(24 * 60, Number(expiresInMinutes) || 30)) * 60_000;
     const createdAt = new Date(now).toISOString();
     const ownerId = String(createdBy || 'owner');
+    const ownerAccId = createdByAccountId ? String(createdByAccountId) : null;
+    const ownerName = String(createdByName || '').trim();
     for (const [k, v] of Object.entries(this.state.invites)) {
       if (v.expiresAt <= now || (v.groupId === groupId && v.reconnectMemberId === memberId)) {
         delete this.state.invites[k];
@@ -2098,6 +2103,8 @@ export class NodeHubService {
       expiresAt,
       createdAt,
       createdBy: ownerId,
+      createdByAccountId: ownerAccId,
+      createdByName: ownerName,
     };
     this.state.invites[code] = rec;
     this.#saveRuntimeState();
@@ -2111,27 +2118,45 @@ export class NodeHubService {
       expiresAt,
       createdAt,
       createdBy: ownerId,
+      createdByAccountId: ownerAccId,
+      createdByName: ownerName,
     };
   }
 
-  listInvites(groupId, createdBy = null) {
+  listInvites(groupId, createdByFilter = null) {
     const now = Date.now();
     let pruned = false;
     for (const [k, v] of Object.entries(this.state.invites)) {
       if (v.expiresAt <= now) { delete this.state.invites[k]; pruned = true; }
     }
     if (pruned) this.#saveRuntimeState();
+    const filterObj = createdByFilter && typeof createdByFilter === 'object'
+      ? createdByFilter
+      : (createdByFilter ? { createdBy: String(createdByFilter), createdByAccountId: null } : null);
     return Object.values(this.state.invites)
-      .filter((r) => r.groupId === groupId && !r.reconnectMemberId && (!createdBy || r.createdBy === createdBy))
+      .filter((r) => {
+        if (r.groupId !== groupId || r.reconnectMemberId) return false;
+        if (!filterObj || (!filterObj.createdBy && !filterObj.createdByAccountId)) return true;
+        const matchAcc = Boolean(filterObj.createdByAccountId && r.createdByAccountId && r.createdByAccountId === filterObj.createdByAccountId);
+        const matchMem = Boolean(filterObj.createdBy && r.createdBy === filterObj.createdBy);
+        return matchAcc || matchMem;
+      })
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
 
-  revokeInvite(groupId, code, createdBy = null) {
+  revokeInvite(groupId, code, createdByFilter = null) {
     const clean = String(code || '').trim().toUpperCase();
     const existing = this.state.invites[clean];
     if (!existing || existing.groupId !== groupId) return;
-    if (createdBy && existing.createdBy !== createdBy) {
-      throw Object.assign(new Error('仅可吊销自己生成的邀请码'), { status: 403 });
+    const filterObj = createdByFilter && typeof createdByFilter === 'object'
+      ? createdByFilter
+      : (createdByFilter ? { createdBy: String(createdByFilter), createdByAccountId: null } : null);
+    if (filterObj && (filterObj.createdBy || filterObj.createdByAccountId)) {
+      const matchAcc = Boolean(filterObj.createdByAccountId && existing.createdByAccountId && existing.createdByAccountId === filterObj.createdByAccountId);
+      const matchMem = Boolean(filterObj.createdBy && existing.createdBy === filterObj.createdBy);
+      if (!matchAcc && !matchMem) {
+        throw Object.assign(new Error('仅可吊销自己生成的邀请码'), { status: 403 });
+      }
     }
     delete this.state.invites[clean];
     this.#saveRuntimeState();
@@ -2178,6 +2203,8 @@ export class NodeHubService {
       trackId: inv.trackId || joinPayload.trackId || null,
       roles: inv.roles,
       invitedBy: inv.createdBy || 'owner',
+      ownerAccountId: inv.createdByAccountId || null,
+      ownerNameSnapshot: inv.createdByName || '',
       isHuman: false,
     });
     inv.usedCount += 1;

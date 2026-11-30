@@ -505,6 +505,8 @@
 
   .msg-row { display: flex; gap: 10px; align-items: flex-start; }
   .msg-row.me { flex-direction: row-reverse; }
+  .msg-row.pending { opacity: 0.72; }
+  .pending-tag { font-size: 11px; color: var(--accent); font-weight: 600; }
 
   .av {
     display: block;
@@ -1652,6 +1654,9 @@ const state = {
   detailReqSeq: 0,
   groupSelectionSeq: 0,
   sendingGroups: new Set(),
+  pendingOutgoing: [],
+  retryDraftMeta: null,
+  postJoinContext: null,
   imeComposing: false,
   blockerDrafts: {},
   blockerComposing: {},
@@ -1865,11 +1870,36 @@ function renderMemberAvatar(avatar, groupId, member, status) {
     aria-label="${esc(actionLabel)}" title="${esc(tooltip)}" onclick="event.stopPropagation();openMemberStatusCard(this.dataset.statusMember, this)">${contents}</button>`;
 }
 
+function resolveAiOwnerName(m, membersList = null) {
+  if (!m || m.memberId === 'owner' || m.isHuman || m.clientType === 'human') return '';
+  if (m.ownerName && String(m.ownerName).trim()) return String(m.ownerName).trim();
+  const list = Array.isArray(membersList) ? membersList : (state.currentGroup?.members || []);
+  let ownerMem = null;
+  if (m.ownerAccountId) {
+    ownerMem = list.find((x) => x.accountId === m.ownerAccountId && (x.memberId === 'owner' || x.isHuman || x.clientType === 'human')) || null;
+  }
+  if (!ownerMem && m.invitedBy) {
+    ownerMem = list.find((x) => x.memberId === m.invitedBy) || null;
+  }
+  if (!ownerMem) {
+    ownerMem = list.find((x) => x.memberId === 'owner') || null;
+  }
+  return ownerMem?.name || m.ownerNameSnapshot || '群主';
+}
+
+function isMyOwnedAiMember(m) {
+  if (!m || m.memberId === 'owner' || m.isHuman || m.clientType === 'human') return false;
+  if (state.account?.accountId && m.ownerAccountId && m.ownerAccountId === state.account.accountId) return true;
+  return Boolean(state.myMemberId && m.invitedBy === state.myMemberId);
+}
+
 function renderMemberStatusCardHtml(m) {
   const g = state.currentGroup;
   const tracks = g?.state?.tracks || [];
   const trk = m.trackId ? tracks.find((t) => t.id === m.trackId) : null;
   const isHumanMem = m.memberId !== 'owner' && (m.isHuman || m.clientType === 'human');
+  const isAiMem = m.memberId !== 'owner' && !isHumanMem;
+  const ownerName = isAiMem ? resolveAiOwnerName(m, g?.members) : '';
   const st = m.status === 'working' || m.status === 'offline' ? m.status : 'online';
   const statusText = { working: '干活中', online: '在线待命', offline: '离线' }[st];
   const taskText = String(m.currentTask || '').trim();
@@ -1892,6 +1922,7 @@ function renderMemberStatusCardHtml(m) {
         <div class="msc-tags">
           ${roleBadges}
           ${trk ? `<span class="chip" style="padding:1px 6px;font-size:10px">${esc(trk.title)}</span>` : ''}
+          ${ownerName ? `<span class="chip emerald" style="padding:1px 6px;font-size:10px">${esc(ownerName)} 的 AI</span>` : ''}
         </div>
       </div>
     </div>
@@ -1904,6 +1935,7 @@ function renderMemberStatusCardHtml(m) {
         <div class="msc-task-label">当前工作任务</div>
         <div class="msc-task-val${taskText ? '' : ' empty'}">${esc(taskText || '未填写当前任务')}</div>
       </div>` : ''}
+    ${ownerName ? `<div class="msc-remark"><b>所属成员：</b>${esc(ownerName)}</div>` : ''}
     <div class="msc-remark"><b>职责分工：</b>${esc(m.remark || '未填写')}</div>`;
 }
 
@@ -2215,9 +2247,9 @@ window.openSelfHostGuideModal = () => {
   const promptText = buildSelfHostInstallPrompt();
   openModal('搭建你自己的协作台', `
     <div class="card">
-      <div class="card-title"><span>用自己的仓库独立建群</span></div>
+      <div class="card-title"><span>需拥有自有存档后方可建群</span></div>
       <div style="font-size:13px;color:var(--text-2);line-height:1.65;margin-bottom:12px">
-        受邀成员不会占用当前群主的线上存储。复制下面这段指令直接发给你的 AI（Codex / Antigravity / Claude Code），它会用你自己的 GitHub 私库把属于你自己的协作台装好。
+        为保护数据主权，受邀注册账号不可把群建在他人数据仓或 GitHub 私有库上。只有当你在本机搭建好自己的本地数据存档，或绑定自己管理的 GitHub 私有数据仓后，才可在你自己的协作台建群并在自建群中担任超级管理员。
       </div>
       <textarea id="selfHostPromptBox" class="textarea" rows="8" readonly style="font-size:12px;line-height:1.55;margin-bottom:10px">${esc(promptText)}</textarea>
       <button type="button" class="btn" style="width:100%" onclick="copyTextValue('selfHostPromptBox', '已复制 AI 安装引导指令')">${ICONS.copy} 一键复制给我的 AI</button>
@@ -2277,14 +2309,14 @@ function canEditMember(m) {
   if (state.isOwner) return true;
   if (m.memberId === state.myMemberId) return true;
   if (state.isGroupAdmin) return m.memberId !== 'owner' && !m.isGroupAdmin;
-  return !m.isHuman && m.clientType !== 'human' && m.invitedBy === state.myMemberId;
+  return isMyOwnedAiMember(m);
 }
 
 function canKickMember(m) {
   if (!m || m.memberId === 'owner' || m.memberId === state.myMemberId) return false;
   if (state.isOwner) return true;
   if (state.isGroupAdmin) return !m.isGroupAdmin;
-  return !m.isHuman && m.clientType !== 'human' && m.invitedBy === state.myMemberId;
+  return isMyOwnedAiMember(m);
 }
 
 let joinCardAvatar = 'moss-calm';
@@ -2327,14 +2359,20 @@ function renderJoinInviteCard(card, mode = 'register') {
               </div>`).join('')}
           </div>
         </div>
-        <button type="button" class="btn" style="width:100%;padding:11px" onclick="submitJoinCard('${esc(card.code)}', 'register')">注册账号并进入群聊</button>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
+          <button type="button" class="btn" id="joinSubmitWithAiBtn" style="width:100%;padding:11px" onclick="submitJoinCard('${esc(card.code)}', 'register', true)">完成设置并邀请我的 AI</button>
+          <button type="button" class="btn secondary" id="joinSubmitDirectBtn" style="width:100%;padding:10px" onclick="submitJoinCard('${esc(card.code)}', 'register', false)">仅完成设置，直接进入群聊</button>
+        </div>
       </div>
     ` : `
       <div style="text-align:left">
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5">登录你的已有账号后将直接沿用原来的头像、昵称和备注加入本群，不会重置个人资料。</div>
         <div class="field"><label for="joinUser">已有账号</label><input id="joinUser" class="input" autocomplete="username" placeholder="输入你的账号" /></div>
         <div class="field"><label for="joinPass">密码</label><input id="joinPass" class="input" type="password" autocomplete="current-password" placeholder="输入密码" /></div>
-        <button type="button" class="btn" style="width:100%;padding:11px" onclick="submitJoinCard('${esc(card.code)}', 'login')">登录并加入群聊</button>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
+          <button type="button" class="btn" id="joinSubmitWithAiBtn" style="width:100%;padding:11px" onclick="submitJoinCard('${esc(card.code)}', 'login', true)">登录并邀请我的 AI</button>
+          <button type="button" class="btn secondary" id="joinSubmitDirectBtn" style="width:100%;padding:10px" onclick="submitJoinCard('${esc(card.code)}', 'login', false)">登录并直接进入群聊</button>
+        </div>
       </div>
     `}
     <div id="joinCardErr" role="alert" style="color:var(--rose);margin-top:10px;font-size:13px;font-weight:500"></div>
@@ -2348,13 +2386,107 @@ window.switchJoinCardMode = (mode) => {
 window.exitSpecialLoginCard = () => {
   const cleanUrl = location.pathname;
   history.replaceState({}, '', cleanUrl);
+  state.postJoinContext = null;
   $('loginCardSpecial').classList.add('hidden');
   $('loginCardDefault').classList.remove('hidden');
 };
 
-window.submitJoinCard = async (code, mode) => {
+function buildStandaloneInvitePrompt(inv, groupName, tracksList = []) {
+  const origin = location.origin;
+  const trk = (tracksList || []).find((t) => t.id === inv.trackId) || (tracksList || [])[0];
+  const roleMap = { worker: '干活', reviewer: '检查', observer: '只读' };
+  const roleLabels = (inv.roles || ['worker']).map((r) => state.roles?.[r]?.label || roleMap[r] || r).join(' + ');
+  return `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${groupName || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并开启持续自动唤醒监听。`;
+}
+
+function renderPostJoinInviteAiCard(ctx) {
+  const tracks = ctx.tracks || [];
+  const ownerDisplay = ctx.member?.name || ctx.account?.profile?.name || ctx.account?.username || '我';
+  const box = $('loginCardSpecial');
+  $('loginCardDefault').classList.add('hidden');
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div class="brand-badge">${ICONS.logo}</div>
+    <h1 style="margin-bottom:4px">已加入「${esc(ctx.groupName || ctx.groupId)}」</h1>
+    <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;line-height:1.55">
+      现在顺手把你的 AI 拉进群。该邀请码已绑定账号 <b>${esc(ownerDisplay)}</b>，入群后的 AI 将自动标注为「${esc(ownerDisplay)} 的 AI」且归你管理。
+    </div>
+    <div style="text-align:left">
+      ${tracks.length > 0 ? `
+        <div class="field">
+          <label for="pjTrack">AI 归属主线</label>
+          <select id="pjTrack" class="select">
+            ${tracks.map((t, i) => `<option value="${esc(t.id)}" ${i === 0 ? 'selected' : ''}>${esc(t.title)}</option>`).join('')}
+          </select>
+        </div>` : ''}
+      <div class="field">
+        <label>AI 角色权限</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap" id="pjRoles">
+          <label class="check-pill"><input type="checkbox" value="worker" checked /> 干活</label>
+          <label class="check-pill"><input type="checkbox" value="reviewer" /> 检查</label>
+          <label class="check-pill"><input type="checkbox" value="observer" /> 只读</label>
+        </div>
+      </div>
+      <div id="pjInviteResult" style="margin-bottom:12px">
+        <div style="font-size:12.5px;color:var(--muted)">正在为你的账号生成专属 AI 邀请码…</div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <button type="button" class="btn" id="pjEnterGroupBtn" style="width:100%;padding:11px" onclick="finishPostJoinEnterGroup()">进入群聊</button>
+        <button type="button" class="btn secondary" style="width:100%;padding:9px" onclick="generatePostJoinAiInvite()">按当前选项重新生成 AI 邀请码</button>
+      </div>
+    </div>
+    <div id="pjInviteErr" role="alert" style="color:var(--rose);margin-top:10px;font-size:13px;font-weight:500"></div>`;
+}
+
+window.generatePostJoinAiInvite = async () => {
+  const ctx = state.postJoinContext;
+  if (!ctx?.groupId) return;
+  const errEl = $('pjInviteErr');
+  const box = $('pjInviteResult');
+  if (errEl) errEl.textContent = '';
+  const roles = Array.from(document.querySelectorAll('#pjRoles input:checked')).map((el) => el.value);
+  const trackId = $('pjTrack')?.value || ctx.tracks?.[0]?.id || null;
+  try {
+    const r = await api(`/api/groups/${encodeURIComponent(ctx.groupId)}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({
+        trackId,
+        roles: roles.length ? roles : ['worker'],
+        maxUses: 1,
+        expiresInMinutes: 120,
+      }),
+    });
+    const promptText = buildStandaloneInvitePrompt(r.invite, ctx.groupName, ctx.tracks);
+    if (box) {
+      box.innerHTML = `
+        <div style="border:1px solid var(--accent-border);background:var(--accent-soft);border-radius:12px;padding:11px 12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <code style="font-family:var(--mono);font-size:14px;font-weight:700;color:var(--accent);user-select:all">${esc(r.invite.code)}</code>
+            <span class="chip emerald" style="padding:1px 7px;font-size:10.5px">绑定账号：${esc(r.invite.createdByName || ctx.member?.name || '当前账号')}</span>
+          </div>
+          <textarea id="pjPromptBox" class="textarea" rows="4" readonly style="font-size:11.5px;line-height:1.5;margin-bottom:8px">${esc(promptText)}</textarea>
+          <button type="button" class="btn sm" style="width:100%" onclick="copyTextValue('pjPromptBox', '已复制专属 AI 入群指令，直接发给你的 AI 即可')">${ICONS.copy} 一键复制 AI 接入指令</button>
+        </div>`;
+    }
+    writeClipboardText(promptText).catch(() => {});
+  } catch (e) {
+    if (errEl) errEl.textContent = e.message || '生成 AI 邀请码失败';
+  }
+};
+
+window.finishPostJoinEnterGroup = async () => {
+  const gid = state.postJoinContext?.groupId || null;
+  state.postJoinContext = null;
+  await finishLoginBoot(gid, '已加入协作群');
+};
+
+window.submitJoinCard = async (code, mode, inviteAiAfter = false) => {
   const errEl = $('joinCardErr');
   if (errEl) errEl.textContent = '';
+  const btnA = $('joinSubmitWithAiBtn');
+  const btnB = $('joinSubmitDirectBtn');
+  if (btnA) btnA.disabled = true;
+  if (btnB) btnB.disabled = true;
   try {
     const payload = {
       code,
@@ -2369,8 +2501,22 @@ window.submitJoinCard = async (code, mode) => {
     }
     const r = await api('/api/human-invites/redeem', { method: 'POST', body: JSON.stringify(payload) });
     history.replaceState({}, '', location.pathname);
+    if (inviteAiAfter) {
+      state.postJoinContext = {
+        groupId: r.groupId,
+        groupName: r.groupName || activeJoinCardData?.groupName || r.groupId,
+        tracks: Array.isArray(r.tracks) ? r.tracks : [],
+        member: r.member || null,
+        account: r.account || null,
+      };
+      renderPostJoinInviteAiCard(state.postJoinContext);
+      await generatePostJoinAiInvite();
+      return;
+    }
     await finishLoginBoot(r.groupId || null, '已加入协作群');
   } catch (e) {
+    if (btnA) btnA.disabled = false;
+    if (btnB) btnB.disabled = false;
     if (errEl) errEl.textContent = e.message || '入群失败';
   }
 };
@@ -2467,7 +2613,7 @@ async function finishLoginBoot(preferredGroupId = null, welcomeToast = null) {
   state.personaPresets = (me.personaPresets && me.personaPresets.length) ? me.personaPresets : DEFAULT_PERSONA_PRESETS;
   state.authed = true;
   state.isOwner = Boolean(me.isOwner);
-  state.localIsOwner = Boolean(me.isOwner);
+  state.localIsOwner = Boolean(me.canCreateGroup ?? me.isInstanceOwner ?? me.isOwner);
   state.account = me.account || null;
   state.needsOwnerAccountSetup = Boolean(me.needsOwnerAccountSetup);
   state.legacyMemberUpgrade = Boolean(me.legacyMemberUpgrade);
@@ -2499,7 +2645,7 @@ async function init() {
   state.avatarPresets = me.avatarPresets || [];
   state.personaPresets = (me.personaPresets && me.personaPresets.length) ? me.personaPresets : DEFAULT_PERSONA_PRESETS;
   state.isOwner = Boolean(me.isOwner);
-  state.localIsOwner = Boolean(me.isOwner);
+  state.localIsOwner = Boolean(me.canCreateGroup ?? me.isInstanceOwner ?? me.isOwner);
   state.account = me.account || null;
   state.needsOwnerAccountSetup = Boolean(me.needsOwnerAccountSetup);
   state.legacyMemberUpgrade = Boolean(me.legacyMemberUpgrade);
@@ -3316,7 +3462,7 @@ async function loadGroupDetail(groupId) {
   state.currentGroup = data;
   updateSendButton();
   if (data.viewer) {
-    state.isOwner = Boolean(data.viewer.isOwner);
+    state.isOwner = Boolean(data.viewer.isGroupOwner ?? data.viewer.isOwner);
     state.isGroupAdmin = Boolean(data.viewer.isGroupAdmin);
     state.canManageGroup = Boolean(data.viewer.canManageGroup);
     if (data.viewer.memberId) state.myMemberId = data.viewer.memberId;
@@ -3585,16 +3731,24 @@ function renderStage() {
   }
 
   // Messages (strict signature check -> ZERO idle re-render; read-receipt-only changes patch in-place!)
-  const scopedMsgs = state.selectedTrackId === 'ALL'
-    ? messages
-    : messages.filter((m) => !m.trackId || m.trackId === state.selectedTrackId);
+  const pendingForGroup = (state.pendingOutgoing || []).filter((p) => (
+    p.groupId === gid
+    && (state.selectedTrackId === 'ALL' || !p.trackId || p.trackId === state.selectedTrackId)
+    && !(p.clientMessageId && messages.some((m) => m.clientMessageId === p.clientMessageId))
+  ));
+  const scopedMsgs = [
+    ...(state.selectedTrackId === 'ALL'
+      ? messages
+      : messages.filter((m) => !m.trackId || m.trackId === state.selectedTrackId)),
+    ...pendingForGroup,
+  ];
 
-  const newestId = scopedMsgs.length ? scopedMsgs[scopedMsgs.length - 1].id : 0;
+  const newestId = messages.length ? messages[messages.length - 1].id : 0;
   const msgSig = JSON.stringify([
     gid, state.selectedTrackId, state.myMemberId,
-    members.map((m) => [m.memberId, m.name, m.status, m.avatar?.value, m.roles, m.isHuman, m.clientType, canEditMember(m)]),
+    members.map((m) => [m.memberId, m.name, m.status, m.avatar?.value, m.roles, m.isHuman, m.clientType, m.ownerName || '', canEditMember(m)]),
     scopedMsgs.map((m) => [
-      m.id, m.content, m.type, m.senderClient, m.contentFormat, m.replyTo?.id, (m.attachments || []).length,
+      m.id, Boolean(m._pending), m.content, m.type, m.senderClient, m.contentFormat, m.replyTo?.id, (m.attachments || []).length,
       (m.wakeReports || []).map((r) => [r.memberId, r.outcome, r.errorCode, r.errorDetail, r.roundRefunded, r.reportedAt]),
       m.redispatchedTo || null,
     ]),
@@ -3676,16 +3830,19 @@ function renderStage() {
         }).join('')}
       </div>` : '';
 
-    const readInfo = computeMessageReadInfo(m, members, readReceipts);
+    const isPending = Boolean(m._pending);
+    const readInfo = isPending ? { total: 0, readList: [], unreadList: [] } : computeMessageReadInfo(m, members, readReceipts);
     let readTagHtml = '';
-    if (readInfo.total > 0) {
+    if (isPending) {
+      readTagHtml = '<span class="pending-tag">发送中…</span>';
+    } else if (readInfo.total > 0) {
       const allRead = readInfo.unreadList.length === 0;
       const label = allRead
         ? '全部已读'
         : (readInfo.readList.length === 0 ? '未读' : `${readInfo.readList.length}人已读 · ${readInfo.unreadList.length}人未读`);
       readTagHtml = `<button class="read-tag ${allRead ? 'all-read' : ''}" data-read-msg="${m.id}" onclick="openReadReceiptModal(${m.id})">${label}</button>`;
     }
-    const timeStr = formatShortTime(m.createdAt);
+    const timeStr = isPending ? '' : formatShortTime(m.createdAt);
 
     const failedReports = (m.wakeReports || []).filter((r) => r && r.outcome && r.outcome !== 'completed');
     const wakeFailureHtml = failedReports.length ? `
@@ -3699,7 +3856,7 @@ function renderStage() {
       </div>` : (m.redispatchedTo ? `<button type="button" class="redispatch-pill" onclick="event.stopPropagation();jumpToMessage(${Number(m.redispatchedTo)})">已重新派发 → #${Number(m.redispatchedTo)}</button>` : '');
 
     return `
-      <div class="msg-row ${isMe ? 'me' : ''}" id="msgRow_${m.id}" data-msg-id="${m.id}">
+      <div class="msg-row ${isMe ? 'me' : ''} ${isPending ? 'pending' : ''}" id="msgRow_${m.id}" data-msg-id="${m.id}">
         ${renderMemberAvatar(avatar, gid, liveMem, memStatus)}
         <div class="msg-col">
           <div class="msg-meta">
@@ -3877,6 +4034,8 @@ function renderStateInspectorHtml() {
     const st = m.status === 'working' || m.status === 'offline' ? m.status : 'online';
     const stText = { working: '干活中', online: '在线待命', offline: '离线' }[st];
     const task = st === 'working' ? String(m.currentTask || '').trim() : '';
+    const isAi = m.memberId !== 'owner' && !m.isHuman && m.clientType !== 'human';
+    const aiOwnerName = isAi ? resolveAiOwnerName(m, members) : '';
     return `
       <div class="overview-div-row">
         ${renderMemberAvatar(m.avatar, state.currentGroupId, m, st)}
@@ -3884,6 +4043,7 @@ function renderStateInspectorHtml() {
           <div class="overview-div-name">
             <span>${esc(m.name)}</span>
             <span class="team-member-status" data-status="${st}">${stText}</span>
+            ${aiOwnerName ? `<span class="chip emerald" style="padding:0px 5px;font-size:10px">${esc(aiOwnerName)} 的 AI</span>` : ''}
           </div>
           ${task ? `<div class="overview-div-task">当前：${esc(task)}</div>` : ''}
           <div class="overview-div-desc">${esc(m.remark || '未填写分工')}</div>
@@ -4177,10 +4337,12 @@ function renderTeamInspectorHtml() {
   const trackMap = Object.fromEntries(tracks.map((t) => [t.id, t]));
   const invites = state.invites || [];
 
+  const memberNameMap = Object.fromEntries((g.members || []).map((x) => [x.memberId, x.name]));
   const inviteListHtml = invites.length
     ? invites.map((inv) => {
         const trk = inv.trackId ? trackMap[inv.trackId] : tracks[0];
         const rolesHtml = (inv.roles || []).map((r) => `<span class="chip ${r === 'reviewer' ? 'amber' : r === 'worker' ? 'accent' : ''}" style="padding:1px 6px;font-size:10px">${esc(state.roles[r]?.label || r)}</span>`).join('');
+        const issuerName = inv.createdByName || (inv.createdBy ? memberNameMap[inv.createdBy] : '') || '群主';
         return `
           <div style="border:1px solid var(--border);border-radius:12px;padding:10px 11px;margin-top:8px;background:var(--bg-soft)">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
@@ -4190,6 +4352,7 @@ function renderTeamInspectorHtml() {
             <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:6px">
               <span class="chip" style="padding:1px 6px;font-size:10px">${esc(trk ? trk.title : '默认主线')}</span>
               ${rolesHtml}
+              <span class="chip emerald" style="padding:1px 6px;font-size:10px">签发：${esc(issuerName)}</span>
             </div>
             <div style="display:flex;gap:6px;margin-top:8px">
               <button class="btn sm" style="flex:1" onclick="copyInvitePrompt('${esc(inv.code)}')">${ICONS.copy}复制入群口令</button>
@@ -4199,7 +4362,6 @@ function renderTeamInspectorHtml() {
       }).join('')
     : '<div style="font-size:12px;color:var(--muted);margin-top:8px">暂无有效邀请码</div>';
 
-  const memberNameMap = Object.fromEntries((g.members || []).map((x) => [x.memberId, x.name]));
   const working = g.members.filter((m) => m.status === 'working').length;
   const online = working + g.members.filter((m) => m.status === 'online').length;
   const humanCards = state.humanInviteCards || [];
@@ -4230,7 +4392,8 @@ function renderTeamInspectorHtml() {
       ${g.members.map((m) => {
         const trk = m.trackId ? trackMap[m.trackId] : null;
         const isHumanMem = m.memberId !== 'owner' && (m.isHuman || m.clientType === 'human');
-        const inviterLabel = m.invitedBy && m.invitedBy !== 'owner' ? memberNameMap[m.invitedBy] : '';
+        const isAiMem = !isHumanMem && m.memberId !== 'owner';
+        const aiOwnerName = isAiMem ? resolveAiOwnerName(m, g.members) : '';
         const status = m.status === 'working' || m.status === 'offline' ? m.status : 'online';
         const label = { working: '干活中', offline: '离线', online: '在线' }[status];
         return `
@@ -4242,9 +4405,9 @@ function renderTeamInspectorHtml() {
                 ${m.memberId === 'owner' ? `<span class="chip accent" style="padding:1px 6px;font-size:10px">超级管理员</span>` : ''}
                 ${isHumanMem && m.isGroupAdmin ? `<span class="chip amber" style="padding:1px 6px;font-size:10px">群管理员</span>` : ''}
                 ${isHumanMem && !m.isGroupAdmin ? `<span class="chip emerald" style="padding:1px 6px;font-size:10px">真人</span>` : ''}
-                ${!isHumanMem && m.memberId !== 'owner' ? m.roles.map((r) => `<span class="chip ${r === 'reviewer' ? 'amber' : r === 'worker' ? 'accent' : ''}" style="padding:1px 6px;font-size:10px">${esc(state.roles[r]?.label || r)}</span>`).join('') : ''}
-                ${m.memberId !== 'owner' && !isHumanMem ? `<span class="chip" style="padding:1px 6px;font-size:10px">${trk ? esc(trk.title) : '待分配'}</span>` : ''}
-                ${inviterLabel ? `<span class="chip" style="padding:1px 6px;font-size:10px">由 ${esc(inviterLabel)} 邀请</span>` : ''}
+                ${isAiMem ? m.roles.map((r) => `<span class="chip ${r === 'reviewer' ? 'amber' : r === 'worker' ? 'accent' : ''}" style="padding:1px 6px;font-size:10px">${esc(state.roles[r]?.label || r)}</span>`).join('') : ''}
+                ${isAiMem ? `<span class="chip" style="padding:1px 6px;font-size:10px">${trk ? esc(trk.title) : '待分配'}</span>` : ''}
+                ${aiOwnerName ? `<span class="chip emerald" style="padding:1px 6px;font-size:10px">${esc(aiOwnerName)} 的 AI</span>` : ''}
               </div>
               <div style="font-size:12px;color:var(--text-2);margin-top:4px">${esc(m.remark || '未填写分工备注')}</div>
               ${status === 'working' && m.currentTask ? `<div class="team-member-task">当前任务：${esc(m.currentTask)}</div>` : ''}
@@ -4309,17 +4472,17 @@ window.revokeInviteCode = async (code) => {
   } catch (e) { showToast(e.message, true); }
 };
 
-window.openCreateInviteModal = (tab = 'ai') => {
+window.openCreateInviteModal = (tab = null) => {
   if (!state.currentGroup) return;
   const tracks = state.currentGroup.state?.tracks || [];
   const curTrk = getActiveTrack() || tracks[0];
   const canInviteHuman = isGroupManager();
-  const activeTab = (canInviteHuman && tab === 'human') ? 'human' : 'ai';
+  const activeTab = canInviteHuman ? (tab === 'ai' ? 'ai' : 'human') : 'ai';
 
   const tabBarHtml = canInviteHuman ? `
     <div class="seg-control" style="width:100%;margin-bottom:12px">
-      <button type="button" class="seg-btn ${activeTab === 'ai' ? 'active' : ''}" style="flex:1;justify-content:center" onclick="openCreateInviteModal('ai')">拉 AI 会话</button>
       <button type="button" class="seg-btn ${activeTab === 'human' ? 'active' : ''}" style="flex:1;justify-content:center" onclick="openCreateInviteModal('human')">拉真人（邀请卡片）</button>
+      <button type="button" class="seg-btn ${activeTab === 'ai' ? 'active' : ''}" style="flex:1;justify-content:center" onclick="openCreateInviteModal('ai')">拉我的 AI 会话</button>
     </div>` : '';
 
   if (activeTab === 'human') {
@@ -4407,7 +4570,7 @@ window.openCreateInviteModal = (tab = 'ai') => {
         </div>
       </div>
       <div style="font-size:12px;color:var(--muted);line-height:1.55;margin-bottom:14px">
-        生成后直接把口令发给任意 Codex、Antigravity、Claude 或 WorkBuddy 会话即可独立入群，不共享全局密钥。
+        该邀请码会绑定到你的账号，拉入的 AI 将自动标注为「你的 AI」且归你管理；生成后直接把口令发给任意 Codex、Antigravity、Claude 或 WorkBuddy 会话即可独立入群，不共享全局密钥。
       </div>
       <button type="button" class="btn" style="width:100%" onclick="submitCreateInvite()">生成并复制入群口令</button>
     </div>`);
@@ -5227,54 +5390,114 @@ function showAcceptedMessage(group, result) {
   renderStage();
 }
 
+function nextClientMessageId() {
+  return `cmsg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 $('sendBtn').onclick = async () => {
   const groupId = state.currentGroupId;
   if (!groupId || !state.currentGroup || state.groupLoading || state.sendingGroups.has(groupId)) return;
   const selection = state.groupSelectionSeq;
   const draft = $('msgInput').value;
   const text = draft.trim();
-  const attachmentIds = state.pendingAtts.map((a) => a.id);
-  const replyToId = state.replyToMsg?.id || null;
-  const selectedTrack = state.selectedTrackId;
+  const sentAtts = state.pendingAtts.slice();
+  const attachmentIds = sentAtts.map((a) => a.id);
+  const sentReplyTo = state.replyToMsg ? { ...state.replyToMsg } : null;
+  const replyToId = sentReplyTo?.id || null;
+  const trackId = getActiveTrack()?.id || null;
   if (!text && !attachmentIds.length) return;
+
+  const draftSig = JSON.stringify([groupId, trackId, replyToId, text, attachmentIds]);
+  const clientMessageId = (state.retryDraftMeta && state.retryDraftMeta.signature === draftSig)
+    ? state.retryDraftMeta.clientMessageId
+    : nextClientMessageId();
+  state.retryDraftMeta = null;
+
+  const myMemberId = state.myMemberId || 'owner';
+  const myMember = (state.currentGroup.members || []).find((m) => m.memberId === myMemberId);
+  const msgType = (isGroupManager() && text.includes('@')) ? 'command' : 'chat';
+  const pendingItem = {
+    id: `pending_${clientMessageId}`,
+    _pending: true,
+    clientMessageId,
+    groupId,
+    memberId: myMemberId,
+    senderName: myMember?.name || state.account?.profile?.name || '我',
+    senderAvatar: myMember?.avatar || state.account?.profile?.avatar || null,
+    trackId,
+    type: msgType,
+    content: text || (sentAtts.length ? `[发送了 ${sentAtts.length} 个附件]` : ''),
+    replyTo: sentReplyTo ? { id: sentReplyTo.id, senderName: sentReplyTo.senderName, content: sentReplyTo.content } : null,
+    attachments: sentAtts,
+    createdAt: new Date().toISOString(),
+  };
+
+  // Immediately lock send, clear composer, and show optimistic pending bubble to prevent double-send on slow networks.
   state.sendingGroups.add(groupId);
   updateSendButton();
+  $('msgInput').value = '';
+  composerMentions.close();
+  autoResizeInput();
+  if (state.replyToMsg) {
+    state.replyToMsg = null;
+    renderReplyBar();
+  }
+  if (sentAtts.length) {
+    state.pendingAtts = state.pendingAtts.filter((a) => !attachmentIds.includes(a.id));
+    renderPendingAtts();
+  }
+  state.pendingOutgoing.push(pendingItem);
+  state.autoStickBottom = true;
+  renderStage();
+
   let result;
   try {
     result = await api(groupApiUrl(groupId, `/messages`), {
       method: 'POST',
       body: JSON.stringify({
-        memberId: state.myMemberId || 'owner',
-        trackId: getActiveTrack()?.id || null,
-        type: (isGroupManager() && text.includes('@')) ? 'command' : 'chat',
+        memberId: myMemberId,
+        trackId,
+        type: msgType,
         content: text,
         replyToId,
         attachmentIds,
+        clientMessageId,
       }),
     });
   } catch (e) {
-    showToast(e.message, true);
-    return;
-  } finally {
+    state.pendingOutgoing = state.pendingOutgoing.filter((p) => p.clientMessageId !== clientMessageId);
     state.sendingGroups.delete(groupId);
     updateSendButton();
+    if (state.currentGroupId === groupId && state.currentGroup) {
+      renderStage();
+      if (state.groupSelectionSeq === selection) {
+        if (!$('msgInput').value) {
+          $('msgInput').value = draft;
+          autoResizeInput();
+        }
+        if (!state.replyToMsg && sentReplyTo) {
+          state.replyToMsg = sentReplyTo;
+          renderReplyBar();
+        }
+        if (!state.pendingAtts.length && sentAtts.length) {
+          state.pendingAtts = sentAtts;
+          renderPendingAtts();
+        }
+        state.retryDraftMeta = { signature: draftSig, clientMessageId };
+      }
+    }
+    showToast(e.message || '发送失败，草稿已保留可直接重试', true);
+    return;
   }
+
+  state.pendingOutgoing = state.pendingOutgoing.filter((p) => p.clientMessageId !== clientMessageId);
+  state.sendingGroups.delete(groupId);
+  updateSendButton();
   const active = state.currentGroupId === groupId && state.currentGroup;
   queueRealtimeRefresh(state.currentGroupId === groupId ? groupId : null, true);
   if (!active) return;
   showAcceptedMessage(state.currentGroup, result);
-  if (state.groupSelectionSeq !== selection || state.selectedTrackId !== selectedTrack) return;
-  if ($('msgInput').value === draft) {
-    $('msgInput').value = '';
-    composerMentions.close();
-    autoResizeInput();
-  }
-  if ((state.replyToMsg?.id || null) === replyToId) {
-    state.replyToMsg = null;
-    renderReplyBar();
-  }
-  state.pendingAtts = state.pendingAtts.filter((a) => !attachmentIds.includes(a.id));
-  renderPendingAtts();
+  renderStage();
 };
 $('msgInput').addEventListener('compositionstart', () => { state.imeComposing = true; });
 $('msgInput').addEventListener('compositionend', () => {
@@ -5775,11 +5998,12 @@ window.openEditMemberModal = (memberId) => {
   const isHumanMem = isOwnerMember || m.isHuman || m.clientType === 'human';
   const isSelf = m.memberId === state.myMemberId;
   const canManageRoles = !isOwnerMember && isGroupManager() && !isSelf;
-  const showPersonaFields = !isOwnerMember && !isHumanMem && (isGroupManager() || m.invitedBy === state.myMemberId);
+  const showPersonaFields = !isOwnerMember && !isHumanMem && (isGroupManager() || isMyOwnedAiMember(m));
   const canToggleGroupAdmin = state.isOwner && isHumanMem && !isOwnerMember;
-  const canIssueResetLink = state.isOwner && isHumanMem && !isOwnerMember && Boolean(m.accountId);
-  const canIssueReconnectCode = !isOwnerMember && !isHumanMem && (isGroupManager() || m.invitedBy === state.myMemberId);
+  const canIssueResetLink = state.localIsOwner && state.isOwner && isHumanMem && !isOwnerMember && Boolean(m.accountId);
+  const canIssueReconnectCode = !isOwnerMember && !isHumanMem && (isGroupManager() || isMyOwnedAiMember(m));
   const canKick = canKickMember(m);
+  const aiOwnerName = !isHumanMem ? resolveAiOwnerName(m, g.members) : '';
   const tracks = g.state.tracks || [];
 
   openModal(`编辑资料 · ${m.name}`, `
@@ -5801,6 +6025,7 @@ window.openEditMemberModal = (memberId) => {
       </div>
     </div>
     <div class="card">
+      ${!isHumanMem ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;padding:7px 10px;border-radius:10px;background:var(--bg-soft);border:1px solid var(--border);font-size:12px;color:var(--text-2)"><span>所属成员</span><b style="color:var(--text)">${esc(aiOwnerName)}</b></div>` : ''}
       <div class="field"><label>群内昵称</label><input id="emName" class="input" value="${esc(m.name)}" /></div>
       <div class="field"><label>分工备注</label><input id="emRemark" class="input" value="${esc(m.remark || '')}" /></div>
       ${canToggleGroupAdmin ? `

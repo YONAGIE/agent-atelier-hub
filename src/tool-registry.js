@@ -288,6 +288,7 @@ export const GROUP_TOOL_DEFINITIONS = [
         replyToId: { type: 'integer', minimum: 1, description: '可选：引用回复的目标消息 ID' },
         attachmentIds: { type: 'array', items: { type: 'string' }, description: '可选：已上传的附件 ID 列表' },
         nextStep: { type: 'string', description: '可选：顺带更新主线下一步说明' },
+        clientMessageId: { type: 'string', maxLength: 96, description: '可选：客户端去重幂等键，网络抖动重试不会重复发消息' },
       },
       required: ['content'],
     },
@@ -307,6 +308,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       const trackId = readOptionalString(args, ['trackId', 'track_id'], { maxLen: 128 }) || null;
       const replyToId = readOptionalInt(args, ['replyToId', 'reply_to_id', 'replyTo'], { min: 1 }) ?? null;
       const nextStep = readOptionalString(args, ['nextStep', 'next_step'], { maxLen: 500 }) || null;
+      const clientMessageId = readOptionalString(args, ['clientMessageId', 'client_message_id'], { maxLen: 96 }) || null;
       const sent = hub.sendMessage(group.meta.id, {
         memberId: actor.memberId,
         trackId,
@@ -316,11 +318,12 @@ export const GROUP_TOOL_DEFINITIONS = [
         replyToId,
         nextStep,
         turnId: actor.turnId,
+        clientMessageId,
       });
       return {
-        status: 201,
+        status: sent.deduplicated ? 200 : 201,
         result: sent,
-        changed: { groupId: group.meta.id, kind: sent.autoCheckpointBlocker ? 'blocker' : 'message' },
+        changed: sent.deduplicated ? null : { groupId: group.meta.id, kind: sent.autoCheckpointBlocker ? 'blocker' : 'message' },
       };
     },
   },
