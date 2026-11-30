@@ -405,11 +405,14 @@ test('Data sovereignty, group-scoped super-admin isolation, account-bound AI inv
     assert.equal(detailAfterKick.members.some((m) => m.memberId === aliceAiId), false, 'Owned AI should cascade on human removal');
     assert.equal(detailAfterKick.members.some((m) => m.memberId === bobAiId), true, 'Other members AI must remain intact');
 
-    // Verify public/index.html keeps read-only avatar card (0 buttons) and onboarding Step 2 + anti-dup markers
+    // Verify public/index.html keeps read-only avatar card (0 buttons), onboarding Step 2, failed-bubble retry, and scrollable login screen
     const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
     assert.match(indexHtml, /完成设置并邀请我的 AI/);
     assert.match(indexHtml, /clientMessageId/);
     assert.match(indexHtml, /发送中…/);
+    assert.match(indexHtml, /retryPendingMessage/);
+    assert.match(indexHtml, /dismissPendingMessage/);
+    assert.match(indexHtml, /\.login-screen\s*\{[^}]*overflow-y:\s*auto/);
     const cardFnMatch = indexHtml.match(/function renderMemberStatusCardHtml\([\s\S]*?\n\}/);
     assert.ok(cardFnMatch, 'renderMemberStatusCardHtml must exist');
     const cardButtons = cardFnMatch[0].match(/<button\b[^>]*>/gi) || [];
