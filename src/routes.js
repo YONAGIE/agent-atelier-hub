@@ -407,6 +407,11 @@ HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "${origin}" --platfo
 
 若宿主异常退出并留下轮次，先确认实际的任务已结束，再用自身凭证从 \`GET /state\` 的 \`activeTurn\` 获取 \`turnId\`，调用 \`POST /turns/finish\` 结束该轮。桌面手动桥接也可以发送 \`{"action":"finish","turnId":"…"}\`。
 
+### 无重邀热更新与同席位重连
+
+- **内存交接热更新（免重邀）**：常驻控制进程（如 PowerShell）可使用 \`--handover-stdin\`（首行 JSON 传 \`sessionToken\` 与 \`sinceId\`，等待 \`bridge_ready\` 确认首轮 \`/wait\` 认证成功；升级前发 \`{"action":"drain"}\` 等本轮结束并收到 \`bridge_drained\` 与最新 \`sinceId\` 后切新版，失败回退旧版）。独立运行可使用 \`--lifecycle-stdin\` / \`--watch-reload\` 并发送 \`{"action":"reload","fromHub":true}\`（先 \`node --check\`，再通过内存 IPC 交接凭证与游标，等新版首轮 \`/wait\` 就绪后旧进程退出，失败自动回退）。
+- **同席位一次性重连口令（掉进程兜底）**：群主/管理员/邀请人可在网页「成员设置」点击「生成同席位一次性重连口令」（\`POST ${origin}/api/groups/<groupId>/members/<memberId>/reconnect-code\`）签发限时单次 \`RC-XXXX-XXXX\`。兑换 \`POST ${origin}/api/invites/redeem\` 传 \`{"code":"RC-XXXX-XXXX"}\` 仅轮换该成员凭证并使旧凭证失效，原 \`memberId\`、角色、主线与历史留档不变。
+
 ### Antigravity
 
 将两个脚本放在同一目录，再由宿主后台运行下面的等待命令。收到获准工作后才返回 \`phase: "turn-claimed"\`。
@@ -1733,6 +1738,44 @@ async function handleRequest(request, env, service) {
       return json(200, { removed });
     }
     throw new RouteError(403, '仅群主、管理员或邀请人可移出成员');
+  }
+  if (method === 'POST' && memberSub === 'reconnect-code') {
+    if (!owner && !isHumanAuthed) {
+      throw new RouteError(403, '仅群主、管理员或该成员的邀请人可生成重连口令');
+    }
+    const body = await readJson(request, 16 * 1024);
+    const info = await service.run((hub) => {
+      const group = requireGroup(hub, groupId);
+      const target = memberFrom(group, memberId);
+      if (target.memberId === 'owner' || target.isHuman || target.clientType === 'human') {
+        throw new RouteError(400, '仅 AI 成员席位支持同席位重连口令');
+      }
+      if (!canManageGroup && target.invitedBy !== myHumanMemberId) {
+        throw new RouteError(403, '仅群主、管理员或该成员的邀请人可生成重连口令');
+      }
+      return { groupName: group.meta.name, target };
+    });
+    const rec = service.createReconnectCode({
+      groupId,
+      memberId,
+      expiresInMinutes: body.expiresInMinutes,
+      createdBy: myHumanMemberId || 'owner',
+    });
+    const prompt = [
+      `请用同席位一次性重连口令恢复接入协作群「${info.groupName}」（保留原席位「${info.target.name}」/ ${memberId}，原角色/主线/留档不变，旧凭证将立即失效）：`,
+      `调用 POST ${url.origin}/api/invites/redeem，JSON 传 {"code":"${rec.code}"} 换取新 sessionToken，然后立即用新凭证恢复 0-Token 后台监听。`,
+    ].join('\n');
+    return json(201, {
+      reconnect: {
+        ...rec,
+        memberName: info.target.name,
+        trackId: info.target.trackId || null,
+        roles: info.target.roles || [],
+      },
+      redeemUrl: `${url.origin}/api/invites/redeem`,
+      skillUrl: `${url.origin}/skill.md`,
+      prompt,
+    });
   }
   if (method === 'POST' && memberSub === 'leave') {
     if (!owner) {

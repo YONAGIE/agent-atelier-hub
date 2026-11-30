@@ -77,6 +77,12 @@ function parseArgs(argv) {
     dryRun: false,
     stdioControl: false,
     attachmentDir: '',
+    handoverStdin: false,
+    handoverIpc: false,
+    lifecycleStdin: false,
+    readyLine: false,
+    watchReload: false,
+    reloadTimeoutMs: 15_000,
   };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
@@ -96,6 +102,16 @@ function parseArgs(argv) {
     else if (k === '--wake-arg' && v !== undefined) { out.wakeArgs.push(v); i++; }
     else if (k === '--control-stdio') { out.stdioControl = true; }
     else if (k === '--attachment-dir' && v) { out.attachmentDir = path.resolve(v); i++; }
+    else if (k === '--handover-stdin') { out.handoverStdin = true; out.lifecycleStdin = true; out.readyLine = true; }
+    else if (k === '--handover-ipc') { out.handoverIpc = true; }
+    else if (k === '--lifecycle-stdin') { out.lifecycleStdin = true; out.readyLine = true; }
+    else if (k === '--ready-line') { out.readyLine = true; }
+    else if (k === '--watch-reload') { out.watchReload = true; }
+    else if (k === '--reload-timeout-ms' && v) {
+      const parsed = Number(v);
+      if (Number.isFinite(parsed)) out.reloadTimeoutMs = Math.max(2_000, Math.min(60_000, Math.trunc(parsed)));
+      i++;
+    }
     else if (k === '--dry-run') { out.dryRun = true; }
   }
   if (out.wakeCmd && !argv.includes('--platform')) out.platform = 'custom';
@@ -283,7 +299,24 @@ function hubApiBase(opts) {
   return opts.hub + '/api/groups/' + encodeURIComponent(opts.group);
 }
 
-async function lifecycleRequest(opts, token, route, body) {
+function combineAbortSignals(timeoutMs, externalSignal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([timeoutSignal, externalSignal]);
+  const controller = new AbortController();
+  const abort = () => {
+    try { controller.abort(); } catch { /* ignore */ }
+  };
+  if (externalSignal.aborted || timeoutSignal.aborted) {
+    abort();
+  } else {
+    externalSignal.addEventListener('abort', abort, { once: true });
+    timeoutSignal.addEventListener('abort', abort, { once: true });
+  }
+  return controller.signal;
+}
+
+async function lifecycleRequest(opts, token, route, body, { signal = null, timeoutMs = 35_000 } = {}) {
   const headers = { Accept: 'application/json', 'X-Session-Token': token };
   if (body) headers['Content-Type'] = 'application/json';
   const response = await fetch(hubApiBase(opts) + route, {
@@ -291,7 +324,7 @@ async function lifecycleRequest(opts, token, route, body) {
     headers,
     body: body ? JSON.stringify(body) : undefined,
     redirect: 'error',
-    signal: AbortSignal.timeout(35_000),
+    signal: combineAbortSignals(timeoutMs, signal),
   });
   const data = await response.json().catch(() => null);
   if (response.ok && (!data || typeof data !== 'object')) {
@@ -300,17 +333,27 @@ async function lifecycleRequest(opts, token, route, body) {
   return { status: response.status, ok: response.ok, data };
 }
 
-async function waitForTurn(opts, token, runtime) {
+function isAbortLikeError(error) {
+  return Boolean(error && (error.name === 'AbortError' || error.code === 'ABORT_ERR' || /aborted/i.test(String(error.message || ''))));
+}
+
+async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
   let warnedAboutOldHub = false;
+  let initialFailures = 0;
   for (;;) {
+    if (runtime.drainRequested || runtime.pendingReload) {
+      return { controlInterrupt: true };
+    }
+    const ac = new AbortController();
+    runtime.waitAbort = ac;
     try {
-      const wait = await lifecycleRequest(opts, token, '/wait?sinceId=' + runtime.sinceId + '&timeout=25');
+      const waitTimeoutSec = runtime.listening ? 25 : 1;
+      const wait = await lifecycleRequest(opts, token, '/wait?sinceId=' + runtime.sinceId + '&timeout=' + waitTimeoutSec, null, {
+        signal: ac.signal,
+        timeoutMs: (waitTimeoutSec + 10) * 1000,
+      });
       if (STOPPED_STATUSES.has(wait.status) || wait.data?.revoked || wait.data?.dissolved) return null;
       if (!wait.ok) throw new Error('Hub 等待请求失败（HTTP ' + wait.status + '）');
-      if (opts.platform && !runtime.listening) {
-        console.log('[hub-bridge] authenticated /wait succeeded; background listener ready');
-        runtime.listening = true;
-      }
       const { data } = wait;
       runtime.agentContext = data.agentContext || null;
       runtime.self = runtime.agentContext?.member || data.selfMember || runtime.self;
@@ -319,13 +362,30 @@ async function waitForTurn(opts, token, runtime) {
       const messages = (data.hasNew && Array.isArray(data.messages) ? data.messages : []).filter(message =>
         Number.isSafeInteger(message?.id) && message.id > runtime.sinceId);
 
+      if (!runtime.listening) {
+        if (opts.platform) {
+          console.log('[hub-bridge] authenticated /wait succeeded; background listener ready');
+        }
+        runtime.listening = true;
+        if (typeof onReady === 'function') {
+          try { onReady({ sinceId: runtime.sinceId, memberId: runtime.self?.memberId || null }); } catch { /* ignore */ }
+        }
+      }
+
       if (!runtime.agentContext && !warnedAboutOldHub) {
         console.error('[hub-bridge] Hub 未提供回合状态，保持监听，等待服务端升级。');
         warnedAboutOldHub = true;
       }
       if (runtime.agentContext?.canStart !== true || messages.length === 0) {
         runtime.sinceId = nextId;
+        if (runtime.drainRequested || runtime.pendingReload) {
+          return { controlInterrupt: true };
+        }
         continue;
+      }
+
+      if (runtime.drainRequested || runtime.pendingReload) {
+        return { controlInterrupt: true };
       }
 
       // The server checks the latest gate and takes the per-member lock in one operation.
@@ -346,8 +406,19 @@ async function waitForTurn(opts, token, runtime) {
       if (claim.data.replayed) continue;
       return { turnId: claim.data.turnId, sourceMessageId, agentContext: runtime.agentContext, messages: [source], latestId: sourceMessageId };
     } catch (error) {
+      if ((runtime.drainRequested || runtime.pendingReload) && isAbortLikeError(error)) {
+        return { controlInterrupt: true };
+      }
+      if (!runtime.listening && opts.handoverIpc) {
+        initialFailures += 1;
+        if (initialFailures >= 2) {
+          throw new Error('交接后首轮 /wait 认证失败：' + error.message);
+        }
+      }
       console.error('[hub-bridge] 等待回合重试：' + error.message);
       await delayRetry();
+    } finally {
+      if (runtime.waitAbort === ac) runtime.waitAbort = null;
     }
   }
 }
@@ -931,12 +1002,318 @@ function startStdioControl(opts, token, runtime) {
   return new Promise(resolve => input.once('close', () => queue.then(resolve)));
 }
 
+function emitLifecycleEvent(opts, token, payload) {
+  if (!opts.readyLine) return;
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  console.log(redactText(JSON.stringify(payload), secrets));
+}
+
+function readHandoverFromIpc(timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    if (typeof process.send !== 'function') {
+      reject(new Error('--handover-ipc 需要通过父桥接进程 IPC 通道启动'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      process.off('message', onMsg);
+      reject(new Error('等待父进程内存交接凭证超时'));
+    }, timeoutMs);
+    const onMsg = (msg) => {
+      if (!msg || typeof msg !== 'object' || msg.type !== 'handover') return;
+      clearTimeout(timer);
+      process.off('message', onMsg);
+      resolve(msg);
+    };
+    process.on('message', onMsg);
+  });
+}
+
+function createStdinLineBroker() {
+  const rl = createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
+  const buffered = [];
+  let lineHandler = null;
+  let closed = false;
+  const closeWaiters = [];
+
+  rl.on('line', (line) => {
+    if (lineHandler) {
+      lineHandler(line);
+    } else {
+      buffered.push(line);
+    }
+  });
+  rl.once('close', () => {
+    closed = true;
+    while (closeWaiters.length) {
+      const fn = closeWaiters.shift();
+      try { fn(); } catch { /* ignore */ }
+    }
+  });
+
+  return {
+    readFirstLine(timeoutMs = 10_000) {
+      if (buffered.length > 0) return Promise.resolve(buffered.shift());
+      if (closed) return Promise.reject(new Error('标准输入已关闭，未收到内存交接载荷'));
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          lineHandler = null;
+          reject(new Error('等待标准输入内存交接载荷超时'));
+        }, timeoutMs);
+        const onClose = () => {
+          clearTimeout(timer);
+          lineHandler = null;
+          reject(new Error('标准输入提前关闭，未收到内存交接载荷'));
+        };
+        closeWaiters.push(onClose);
+        lineHandler = (line) => {
+          clearTimeout(timer);
+          const idx = closeWaiters.indexOf(onClose);
+          if (idx >= 0) closeWaiters.splice(idx, 1);
+          lineHandler = null;
+          resolve(line);
+        };
+      });
+    },
+    onLine(handler) {
+      lineHandler = handler;
+      while (buffered.length > 0) {
+        const next = buffered.shift();
+        handler(next);
+      }
+    },
+    close() {
+      try { rl.close(); } catch { /* ignore */ }
+    },
+  };
+}
+
+function verifyBridgeScriptSyntax(scriptPath) {
+  try {
+    execFileSync(process.execPath, ['--check', scriptPath], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { ok: true, error: null };
+  } catch (error) {
+    const detail = String(error?.stderr || error?.message || '语法校验失败').replace(/[\r\n]+/g, ' ').trim().slice(0, 260);
+    return { ok: false, error: detail || '语法校验失败' };
+  }
+}
+
+function buildReloadChildArgs(opts, runtime) {
+  const args = [
+    '--hub', opts.hub,
+    '--platform', opts.platform,
+    '--group', opts.group,
+    '--since', String(runtime.sinceId || 0),
+    '--cwd', opts.cwd,
+    '--handover-ipc',
+  ];
+  if (opts.name) args.push('--name', opts.name);
+  if (opts.session) args.push('--session', opts.session);
+  if (opts.bin) args.push('--bin', opts.bin);
+  if (opts.model) args.push('--model', opts.model);
+  if (opts.effort) args.push('--effort', opts.effort);
+  if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
+  if (opts.wakeCmd) args.push('--wake-cmd', opts.wakeCmd);
+  for (const a of opts.wakeArgs || []) args.push('--wake-arg', a);
+  if (opts.attachmentDir) args.push('--attachment-dir', opts.attachmentDir);
+  if (opts.watchReload) args.push('--watch-reload');
+  if (opts.readyLine) args.push('--ready-line');
+  if (opts.reloadTimeoutMs && opts.reloadTimeoutMs !== 15_000) {
+    args.push('--reload-timeout-ms', String(opts.reloadTimeoutMs));
+  }
+  return args;
+}
+
+function replaceFileAtomicOrCopy(src, dest) {
+  try {
+    fs.renameSync(src, dest);
+  } catch (error) {
+    if (error && ['EPERM', 'EBUSY', 'EXDEV'].includes(error.code)) {
+      fs.copyFileSync(src, dest);
+      fs.rmSync(src, { force: true });
+    } else {
+      throw error;
+    }
+  }
+}
+
+async function performSelfReload(opts, token, runtime, request = {}) {
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  const currentScript = path.resolve(process.argv[1]);
+  const targetScript = request.scriptPath ? path.resolve(opts.cwd, String(request.scriptPath)) : currentScript;
+  let backupPath = null;
+  let swappedTarget = null;
+  let tempPath = null;
+
+  const restoreBackup = () => {
+    if (tempPath) {
+      try { fs.rmSync(tempPath, { force: true }); } catch { /* ignore */ }
+      tempPath = null;
+    }
+    if (swappedTarget && backupPath && fs.existsSync(backupPath)) {
+      try {
+        fs.copyFileSync(backupPath, swappedTarget);
+        fs.rmSync(backupPath, { force: true });
+      } catch { /* ignore */ }
+      backupPath = null;
+      swappedTarget = null;
+    }
+  };
+
+  try {
+    if (request.fromHub) {
+      const downloadUrl = `${opts.hub}/hub-bridge.js`;
+      const res = await fetch(downloadUrl, {
+        method: 'GET',
+        redirect: 'error',
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!res.ok) {
+        return { reloaded: false, reason: `拉取新版脚本失败（HTTP ${res.status}）` };
+      }
+      const scriptText = await res.text();
+      if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
+        return { reloaded: false, reason: '下载的远端脚本内容无效，已取消热更新' };
+      }
+      tempPath = `${targetScript}.reload.${process.pid}.${Date.now()}.tmp.js`;
+      fs.writeFileSync(tempPath, scriptText, 'utf8');
+      const check = verifyBridgeScriptSyntax(tempPath);
+      if (!check.ok) {
+        restoreBackup();
+        return { reloaded: false, reason: `新版脚本语法校验失败：${check.error}` };
+      }
+      if (fs.existsSync(targetScript)) {
+        backupPath = `${targetScript}.bak.${process.pid}.${Date.now()}`;
+        fs.copyFileSync(targetScript, backupPath);
+      }
+      replaceFileAtomicOrCopy(tempPath, targetScript);
+      tempPath = null;
+      swappedTarget = targetScript;
+    } else {
+      if (!fs.existsSync(targetScript)) {
+        return { reloaded: false, reason: `目标桥接脚本不存在：${targetScript}` };
+      }
+      const check = verifyBridgeScriptSyntax(targetScript);
+      if (!check.ok) {
+        return { reloaded: false, reason: `目标脚本语法校验失败：${check.error}` };
+      }
+    }
+
+    const childArgs = buildReloadChildArgs(opts, runtime);
+    const childEnv = { ...process.env };
+    delete childEnv.HUB_SESSION_TOKEN;
+    delete childEnv.HUB_BRIDGE_AUTH;
+
+    const child = spawn(process.execPath, [targetScript, ...childArgs], {
+      cwd: opts.cwd,
+      env: childEnv,
+      detached: true,
+      stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+      windowsHide: true,
+    });
+
+    const outcome = await new Promise((resolve) => {
+      let settled = false;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.off('message', onMsg);
+        child.off('error', onErr);
+        child.off('exit', onExit);
+        resolve(res);
+      };
+      const timer = setTimeout(() => {
+        done({ reloaded: false, reason: `新版桥接启动就绪超时（${opts.reloadTimeoutMs}ms），已回退旧进程继续监听` });
+      }, opts.reloadTimeoutMs || 15_000);
+      const onMsg = (msg) => {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'ready') {
+          done({ reloaded: true, newPid: msg.pid || child.pid, sinceId: msg.sinceId ?? runtime.sinceId });
+        } else if (msg.type === 'failed') {
+          done({ reloaded: false, reason: redactText(msg.reason || '新版桥接认证就绪失败', secrets) });
+        }
+      };
+      const onErr = (err) => {
+        done({ reloaded: false, reason: redactText(err.message || '拉起新版桥接失败', secrets) });
+      };
+      const onExit = (code, signal) => {
+        done({ reloaded: false, reason: `新版桥接就绪前退出（${signal || `code=${code}`}），已回退旧进程继续监听` });
+      };
+      child.on('message', onMsg);
+      child.once('error', onErr);
+      child.once('exit', onExit);
+      try {
+        child.send({
+          type: 'handover',
+          sessionToken: token,
+          sinceId: runtime.sinceId,
+          group: opts.group,
+          hub: opts.hub,
+        });
+      } catch (err) {
+        done({ reloaded: false, reason: redactText(err.message || '通过 IPC 传递交接凭证失败', secrets) });
+      }
+    });
+
+    if (outcome.reloaded) {
+      if (backupPath) {
+        try { fs.rmSync(backupPath, { force: true }); } catch { /* ignore */ }
+      }
+      try {
+        if (child.connected) child.disconnect();
+      } catch { /* ignore */ }
+      child.unref();
+      return outcome;
+    }
+
+    try { child.kill(); } catch { /* ignore */ }
+    restoreBackup();
+    return outcome;
+  } catch (error) {
+    restoreBackup();
+    return { reloaded: false, reason: redactText(error.message || '热更新异常', secrets) };
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
-  const token = process.env.HUB_SESSION_TOKEN || '';
+  let token = process.env.HUB_SESSION_TOKEN || '';
+  let stdinBroker = null;
+
+  if (opts.handoverIpc) {
+    const payload = await readHandoverFromIpc(10_000);
+    if (typeof payload.sessionToken === 'string' && payload.sessionToken) token = payload.sessionToken;
+    if (typeof payload.hub === 'string' && payload.hub) opts.hub = payload.hub.replace(/\/+$/, '');
+    if (typeof payload.group === 'string' && payload.group) opts.group = payload.group;
+    if (Number.isSafeInteger(payload.sinceId) && payload.sinceId >= 0) opts.since = payload.sinceId;
+  } else if (opts.handoverStdin && !opts.stdioControl) {
+    stdinBroker = createStdinLineBroker();
+    const firstLine = await stdinBroker.readFirstLine(10_000);
+    let payload;
+    try {
+      payload = JSON.parse(firstLine);
+    } catch {
+      throw new Error('--handover-stdin 首行必须为合法 JSON');
+    }
+    if (typeof payload.sessionToken === 'string' && payload.sessionToken) token = payload.sessionToken;
+    if (typeof payload.hub === 'string' && payload.hub) opts.hub = payload.hub.replace(/\/+$/, '');
+    if (typeof payload.group === 'string' && payload.group) opts.group = payload.group;
+    if (Number.isSafeInteger(payload.sinceId) && payload.sinceId >= 0) opts.since = payload.sinceId;
+  } else if (opts.lifecycleStdin && !opts.stdioControl) {
+    stdinBroker = createStdinLineBroker();
+  }
+
   if (!opts.hub || !opts.group || !token) {
-    console.error('Usage: HUB_SESSION_TOKEN=<token> node hub-bridge.js --hub <hubUrl> --platform codex|claude|custom --group <groupId> [--session <exact-id>] [--model <slug>] [--effort minimal|low|medium|high|xhigh|max|ultra] [--skip-git-repo-check] [--wake-cmd <exe> --wake-arg <arg> ...] [--name <nickname>] [--since <msgId>] [--cwd <dir>] [--control-stdio --attachment-dir <dir>]');
+    console.error('Usage: HUB_SESSION_TOKEN=<token> node hub-bridge.js --hub <hubUrl> --platform codex|claude|custom --group <groupId> [--session <exact-id>] [--model <slug>] [--effort minimal|low|medium|high|xhigh|max|ultra] [--skip-git-repo-check] [--wake-cmd <exe> --wake-arg <arg> ...] [--name <nickname>] [--since <msgId>] [--cwd <dir>] [--handover-stdin] [--lifecycle-stdin] [--ready-line] [--watch-reload] [--control-stdio --attachment-dir <dir>]');
     console.error('Tip: You can also set HUB_URL in the environment instead of passing --hub.');
+    if (opts.handoverIpc && process.connected) {
+      try { process.send({ type: 'failed', reason: '缺少必要参数或会话凭证' }); process.disconnect(); } catch { /* ignore */ }
+    }
     process.exit(2);
   }
 
@@ -947,7 +1324,17 @@ async function main() {
   if (opts.effort && !CODEX_EFFORTS.has(opts.effort)) {
     throw new Error('--effort 仅支持 minimal / low / medium / high / xhigh / max / ultra');
   }
-  const runtime = { sinceId: opts.since, agentContext: null, self: null, turnId: null };
+  const runtime = {
+    sinceId: opts.since,
+    agentContext: null,
+    self: null,
+    turnId: null,
+    listening: false,
+    busy: false,
+    drainRequested: false,
+    pendingReload: null,
+    waitAbort: null,
+  };
   const usesCustomWake = Boolean(opts.wakeCmd);
   if (!opts.stdioControl && !usesCustomWake && !['codex', 'claude'].includes(opts.platform)) {
     throw new Error('前台唤醒支持 codex、claude，或通过 --wake-cmd 指定自定义唤醒程序');
@@ -982,56 +1369,217 @@ async function main() {
   if (!bin) throw new Error('找不到可直接执行的 CLI。请安装对应 CLI，或通过 --bin / --wake-cmd 指定其程序路径。');
   console.log(`[hub-bridge] started (0-token idle) platform=${opts.platform} group="${opts.group}" session="${opts.session}" since=${runtime.sinceId} bin="${bin}"`);
 
-  for (;;) {
-    const turn = await waitForTurn(opts, token, runtime);
-    if (!turn) {
-      console.log('[hub-bridge] Hub 会话已撤销或群已解散，停止监听。');
-      return;
+  const abortIdleWait = () => {
+    if (!runtime.busy && runtime.waitAbort) {
+      try { runtime.waitAbort.abort(); } catch { /* ignore */ }
     }
-    let finished;
-    let runResult = { exitCode: 1, signal: null, spawnError: null, stderrTail: '', durationMs: 0 };
-    let wakeReport = { outcome: 'launch_failed', errorCode: 'cli_launch_error', errorDetail: '启动前异常' };
-    const secrets = [token, process.env.HUB_SESSION_TOKEN];
-    try {
-      const prompt = buildWakePrompt(opts.group, turn.messages, turn);
-      runResult = await runResume(opts, bin, redactText(prompt, secrets), turn, token);
-      wakeReport = classifyWakeFailure({
-        exitCode: runResult.exitCode,
-        signal: runResult.signal,
-        spawnError: runResult.spawnError,
-        stderr: redactText(runResult.stderrTail, secrets),
-        durationMs: runResult.durationMs,
-      });
-      if (wakeReport.errorDetail) {
-        wakeReport.errorDetail = redactText(wakeReport.errorDetail, secrets);
+  };
+
+  if (stdinBroker) {
+    stdinBroker.onLine((line) => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed) return;
+      let cmd;
+      try {
+        cmd = JSON.parse(trimmed);
+      } catch {
+        emitLifecycleEvent(opts, token, { event: 'bridge_control_error', reason: '控制指令必须为合法 JSON' });
+        return;
       }
-    } catch (error) {
-      const safeErrMsg = redactText(error.message, secrets);
-      wakeReport = {
-        outcome: 'launch_failed',
-        errorCode: 'cli_launch_error',
-        errorDetail: `恢复会话失败：${safeErrMsg}`.slice(0, 260),
-      };
-      console.error('[hub-bridge] 恢复会话失败：' + safeErrMsg);
-    } finally {
-      finished = await finishTurn(opts, token, turn.turnId, wakeReport);
+      if (cmd.action === 'ping') {
+        emitLifecycleEvent(opts, token, {
+          event: 'bridge_pong',
+          pid: process.pid,
+          sinceId: runtime.sinceId,
+          busy: runtime.busy,
+          draining: runtime.drainRequested,
+          reloading: Boolean(runtime.pendingReload),
+          memberId: runtime.self?.memberId || null,
+        });
+        return;
+      }
+      if (cmd.action === 'drain') {
+        runtime.drainRequested = true;
+        abortIdleWait();
+        return;
+      }
+      if (cmd.action === 'reload') {
+        runtime.pendingReload = {
+          scriptPath: typeof cmd.scriptPath === 'string' && cmd.scriptPath.trim() ? cmd.scriptPath.trim() : null,
+          fromHub: Boolean(cmd.fromHub),
+        };
+        abortIdleWait();
+        return;
+      }
+      emitLifecycleEvent(opts, token, { event: 'bridge_control_error', reason: '未知监听控制指令，支持：ping / drain / reload' });
+    });
+  }
+
+  let watcher = null;
+  let watchDebounce = null;
+  const stopWatcher = () => {
+    if (watchDebounce) { clearTimeout(watchDebounce); watchDebounce = null; }
+    if (watcher) {
+      try { watcher.close(); } catch { /* ignore */ }
+      watcher = null;
     }
-    if (!finished) return;
-    if (wakeReport.outcome !== 'completed') {
-      console.error(`[hub-bridge] 前台会话恢复失败（${wakeReport.errorCode}, code=${runResult.exitCode}, bin="${bin}"）：${redactText(wakeReport.errorDetail, secrets)}；已回传结果并释放回合，继续后台监听。`);
-      await delayRetry();
+  };
+  if (opts.watchReload && process.argv[1] && fs.existsSync(process.argv[1])) {
+    const scriptPath = path.resolve(process.argv[1]);
+    let lastMtimeMs = fs.statSync(scriptPath).mtimeMs;
+    try {
+      watcher = fs.watch(scriptPath, { persistent: false }, () => {
+        if (watchDebounce) clearTimeout(watchDebounce);
+        watchDebounce = setTimeout(() => {
+          try {
+            const nextMtime = fs.statSync(scriptPath).mtimeMs;
+            if (nextMtime !== lastMtimeMs) {
+              lastMtimeMs = nextMtime;
+              runtime.pendingReload = { scriptPath, fromHub: false };
+              abortIdleWait();
+            }
+          } catch { /* ignore transient write rename */ }
+        }, 300);
+        watchDebounce.unref?.();
+      });
+    } catch { /* ignore fs.watch unsupported */ }
+  }
+
+  const onSigUsr2 = () => {
+    runtime.pendingReload = { scriptPath: null, fromHub: false };
+    abortIdleWait();
+  };
+  if (process.platform !== 'win32') {
+    process.on('SIGUSR2', onSigUsr2);
+  }
+
+  let ipcReadySent = false;
+  const handleFirstReady = ({ sinceId, memberId }) => {
+    if (opts.handoverIpc && !ipcReadySent && process.connected) {
+      ipcReadySent = true;
+      try {
+        process.send({ type: 'ready', pid: process.pid, sinceId, memberId });
+        process.disconnect();
+      } catch { /* ignore */ }
     }
+    emitLifecycleEvent(opts, token, {
+      event: 'bridge_ready',
+      pid: process.pid,
+      sinceId,
+      memberId,
+      group: opts.group,
+    });
+  };
+
+  try {
+    for (;;) {
+      const turn = await waitForTurn(opts, token, runtime, { onReady: handleFirstReady });
+      if (!turn) {
+        if (opts.handoverIpc && !ipcReadySent && process.connected) {
+          try { process.send({ type: 'failed', reason: '会话凭证无效、已吊销或群已解散' }); process.disconnect(); } catch { /* ignore */ }
+          process.exitCode = 1;
+        }
+        console.log('[hub-bridge] Hub 会话已撤销或群已解散，停止监听。');
+        return;
+      }
+
+      if (turn.controlInterrupt) {
+        if (runtime.drainRequested) {
+          emitLifecycleEvent(opts, token, {
+            event: 'bridge_drained',
+            pid: process.pid,
+            sinceId: runtime.sinceId,
+            memberId: runtime.self?.memberId || null,
+            group: opts.group,
+          });
+          console.log(`[hub-bridge] drained cleanly (pid=${process.pid}, since=${runtime.sinceId})`);
+          return;
+        }
+        if (runtime.pendingReload) {
+          const req = runtime.pendingReload;
+          runtime.pendingReload = null;
+          const res = await performSelfReload(opts, token, runtime, req);
+          if (res.reloaded) {
+            emitLifecycleEvent(opts, token, {
+              event: 'bridge_reloaded',
+              oldPid: process.pid,
+              newPid: res.newPid,
+              sinceId: res.sinceId,
+              memberId: runtime.self?.memberId || null,
+            });
+            console.log(`[hub-bridge] hot-reload handover succeeded (new pid=${res.newPid}, since=${res.sinceId})`);
+            return;
+          }
+          emitLifecycleEvent(opts, token, {
+            event: 'bridge_reload_failed',
+            pid: process.pid,
+            sinceId: runtime.sinceId,
+            reason: res.reason,
+          });
+          console.error('[hub-bridge] 热更新失败，保持旧进程继续监听：' + res.reason);
+          continue;
+        }
+        continue;
+      }
+
+      let finished;
+      let runResult = { exitCode: 1, signal: null, spawnError: null, stderrTail: '', durationMs: 0 };
+      let wakeReport = { outcome: 'launch_failed', errorCode: 'cli_launch_error', errorDetail: '启动前异常' };
+      const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+      runtime.busy = true;
+      try {
+        const prompt = buildWakePrompt(opts.group, turn.messages, turn);
+        runResult = await runResume(opts, bin, redactText(prompt, secrets), turn, token);
+        wakeReport = classifyWakeFailure({
+          exitCode: runResult.exitCode,
+          signal: runResult.signal,
+          spawnError: runResult.spawnError,
+          stderr: redactText(runResult.stderrTail, secrets),
+          durationMs: runResult.durationMs,
+        });
+        if (wakeReport.errorDetail) {
+          wakeReport.errorDetail = redactText(wakeReport.errorDetail, secrets);
+        }
+      } catch (error) {
+        const safeErrMsg = redactText(error.message, secrets);
+        wakeReport = {
+          outcome: 'launch_failed',
+          errorCode: 'cli_launch_error',
+          errorDetail: `恢复会话失败：${safeErrMsg}`.slice(0, 260),
+        };
+        console.error('[hub-bridge] 恢复会话失败：' + safeErrMsg);
+      } finally {
+        finished = await finishTurn(opts, token, turn.turnId, wakeReport);
+        runtime.busy = false;
+      }
+      if (!finished) return;
+      if (wakeReport.outcome !== 'completed') {
+        console.error(`[hub-bridge] 前台会话恢复失败（${wakeReport.errorCode}, code=${runResult.exitCode}, bin="${bin}"）：${redactText(wakeReport.errorDetail, secrets)}；已回传结果并释放回合，继续后台监听。`);
+        if (!runtime.drainRequested && !runtime.pendingReload) {
+          await delayRetry();
+        }
+      }
+    }
+  } finally {
+    stopWatcher();
+    if (stdinBroker) stdinBroker.close();
+    if (process.platform !== 'win32') process.off('SIGUSR2', onSigUsr2);
   }
 }
 
 if (require.main === module) {
   main().catch(error => {
-    console.error('[hub-bridge] ' + error.message);
+    const safeMsg = redactText(error.message, [process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH]);
+    if (process.connected && typeof process.send === 'function') {
+      try { process.send({ type: 'failed', reason: safeMsg }); process.disconnect(); } catch { /* ignore */ }
+    }
+    console.error('[hub-bridge] ' + safeMsg);
     process.exitCode = 1;
   });
 }
 
 module.exports = {
+  parseArgs,
   waitForTurn,
   finishTurn,
   parseCodexVersion,
@@ -1042,4 +1590,7 @@ module.exports = {
   resolveWakeArgs,
   redactText,
   createStreamRedactor,
+  verifyBridgeScriptSyntax,
+  buildReloadChildArgs,
+  performSelfReload,
 };

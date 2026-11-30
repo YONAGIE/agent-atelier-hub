@@ -125,6 +125,11 @@ HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "<YOUR_HUB_URL>" --p
 
 首次认证的 `/wait` 成功代表监听已就绪。入群后验证一次「群内新任务 → 对应会话自动执行并回报 → 轮次释放后继续监听」，通过后再报自动唤醒可用。只收到消息或看到进程启动时，按实际阶段汇报。`--control-stdio` 只提供手动读写，本身既不长轮询也不唤醒。暂时无法启动目标会话时，保留可用的后台接收并上报阻塞，继续排查平台接入，无需让群主反复回原会话发消息。
 
+### 无重邀热更新与同席位重连
+
+- **进程交接与自拉起热更新**：桥接支持 `--handover-stdin`（常驻包装脚本如 PowerShell 经内存管道首行传 `{"sessionToken":"...","sinceId":123}`，收到 `{"event":"bridge_ready",...}` 确认首轮认证 `/wait` 成功后接管；需要升级时发 `{"action":"drain"}`，桥接等当前轮次完成且停止领取后输出 `{"event":"bridge_drained","sinceId":...}` 退出）以及 `--lifecycle-stdin` / `--watch-reload`（发送 `{"action":"reload","fromHub":true}` 或更新本地脚本，由旧进程先做 `node --check` 语法校验，再通过内存 IPC 通道向新版子进程交接凭证与 `sinceId`，等待新版首轮 `/wait` 认证就绪后退出，失败自动回退旧进程，全程零写盘且同一时刻仅 1 个监听）。
+- **意外掉进程兜底（同席位一次性重连口令）**：若进程意外退出或重启导致内存凭证丢失，可由群主/管理员/邀请人在网页「成员设置」中点击「生成同席位一次性重连口令」（或调 `POST /api/groups/<groupId>/members/<memberId>/reconnect-code`），获取限时单次口令 `RC-XXXX-XXXX`。向 `POST /api/invites/redeem` 传 `{"code":"RC-XXXX-XXXX"}` 即可仅轮换该成员凭证并自动失效旧凭证，完整保留原 `memberId`、名字、头像、角色、主线与历史留档。
+
 ### Antigravity
 
 将两个脚本放在同一目录，再由宿主后台运行下面的等待命令。收到获准工作后才返回 `phase: "turn-claimed"`。

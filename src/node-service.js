@@ -1674,6 +1674,9 @@ export class NodeHubService {
 
   revokeMemberToken(groupId, memberId) {
     delete this.state.memberTokens[`${groupId}::${memberId}`];
+    for (const [k, v] of Object.entries(this.state.invites)) {
+      if (v.groupId === groupId && v.reconnectMemberId === memberId) delete this.state.invites[k];
+    }
     this.#saveRuntimeState();
   }
 
@@ -1685,8 +1688,11 @@ export class NodeHubService {
     for (const [k, v] of Object.entries(this.state.humanSessions)) {
       if (v.groupId === groupId && v.memberId === memberId) delete this.state.humanSessions[k];
     }
+    const targetIds = new Set([memberId, ...cascadedIds]);
     for (const [k, v] of Object.entries(this.state.invites)) {
-      if (v.groupId === groupId && v.createdBy === memberId) delete this.state.invites[k];
+      if (v.groupId === groupId && (v.createdBy === memberId || (v.reconnectMemberId && targetIds.has(v.reconnectMemberId)))) {
+        delete this.state.invites[k];
+      }
     }
     for (const [k, v] of Object.entries(this.state.humanInviteCards || {})) {
       if (v.groupId === groupId && v.createdBy === memberId) delete this.state.humanInviteCards[k];
@@ -2066,6 +2072,48 @@ export class NodeHubService {
     return rec;
   }
 
+  createReconnectCode({ groupId, memberId, expiresInMinutes = 30, createdBy = 'owner' }) {
+    const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const rand = (n) => Array.from(randomBytes(n), (b) => alphabet[b % alphabet.length]).join('');
+    const code = `RC-${rand(4)}-${rand(4)}`;
+    const now = Date.now();
+    const expiresAt = now + Math.max(5, Math.min(24 * 60, Number(expiresInMinutes) || 30)) * 60_000;
+    const createdAt = new Date(now).toISOString();
+    const ownerId = String(createdBy || 'owner');
+    for (const [k, v] of Object.entries(this.state.invites)) {
+      if (v.expiresAt <= now || (v.groupId === groupId && v.reconnectMemberId === memberId)) {
+        delete this.state.invites[k];
+      }
+    }
+    const rec = {
+      code,
+      mode: 'reconnect',
+      groupId,
+      memberId,
+      reconnectMemberId: memberId,
+      trackId: null,
+      roles: [],
+      maxUses: 1,
+      usedCount: 0,
+      expiresAt,
+      createdAt,
+      createdBy: ownerId,
+    };
+    this.state.invites[code] = rec;
+    this.#saveRuntimeState();
+    return {
+      code,
+      mode: 'reconnect',
+      groupId,
+      memberId,
+      maxUses: 1,
+      usedCount: 0,
+      expiresAt,
+      createdAt,
+      createdBy: ownerId,
+    };
+  }
+
   listInvites(groupId, createdBy = null) {
     const now = Date.now();
     let pruned = false;
@@ -2074,7 +2122,7 @@ export class NodeHubService {
     }
     if (pruned) this.#saveRuntimeState();
     return Object.values(this.state.invites)
-      .filter((r) => r.groupId === groupId && (!createdBy || r.createdBy === createdBy))
+      .filter((r) => r.groupId === groupId && !r.reconnectMemberId && (!createdBy || r.createdBy === createdBy))
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
 
@@ -2108,6 +2156,22 @@ export class NodeHubService {
     }
     if (inv.usedCount >= inv.maxUses) {
       throw Object.assign(new Error('邀请码已达使用上限，请让邀请人重新生成'), { status: 410 });
+    }
+    if (inv.reconnectMemberId) {
+      const reconnected = this.hub().reconnectMember(inv.groupId, inv.reconnectMemberId, {
+        retireActiveTurn: joinPayload?.retireActiveTurn !== false,
+      });
+      delete this.state.invites[cleanCode];
+      this.state.memberTokens[`${inv.groupId}::${reconnected.member.memberId}`] = {
+        groupId: inv.groupId, memberId: reconnected.member.memberId, token: tokenHash,
+      };
+      this.#saveRuntimeState();
+      this.broadcast({ groupId: inv.groupId, kind: 'member_updated' });
+      if (this.github.enabled) {
+        this.#refreshPendingFromDisk();
+        if (this.pendingPaths.size > 0) this.#schedulePush(2500);
+      }
+      return { groupId: inv.groupId, ...reconnected };
     }
     const joined = this.hub().joinGroup(inv.groupId, {
       ...joinPayload,

@@ -37,7 +37,8 @@ export function createSchema(sql) {
       used_count INTEGER NOT NULL DEFAULT 0,
       expires_at INTEGER NOT NULL,
       created_at TEXT NOT NULL,
-      created_by TEXT NOT NULL DEFAULT 'owner'
+      created_by TEXT NOT NULL DEFAULT 'owner',
+      reconnect_member_id TEXT
     );
     CREATE TABLE IF NOT EXISTS human_passcodes (
       passcode_hash TEXT PRIMARY KEY,
@@ -86,6 +87,9 @@ export function createSchema(sql) {
   } catch { /* column already exists */ }
   try {
     sql.exec('ALTER TABLE pending ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0');
+  } catch { /* column already exists */ }
+  try {
+    sql.exec('ALTER TABLE invites ADD COLUMN reconnect_member_id TEXT');
   } catch { /* column already exists */ }
 }
 

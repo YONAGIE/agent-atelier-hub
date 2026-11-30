@@ -1723,6 +1723,53 @@ function createHub({
     };
   }
 
+  function reconnectMember(groupId, memberId, { retireActiveTurn = true } = {}) {
+    const g = getGroup(groupId);
+    if (!g) throw Object.assign(new Error(`群组不存在: ${groupId}`), { status: 404 });
+    const { meta, state, members } = g;
+    const member = members.find((m) => m.memberId === memberId);
+    if (!member) throw Object.assign(new Error(`成员不存在: ${memberId}`), { status: 404 });
+    if (member.memberId === 'owner' || member.isHuman || member.clientType === 'human') {
+      throw Object.assign(new Error('仅 AI 成员席位支持同席位重连口令'), { status: 400 });
+    }
+
+    const ts = nowIso();
+    let retiredStaleTurn = false;
+    if (retireActiveTurn !== false && retireTurn(state, member)) {
+      retiredStaleTurn = true;
+      state.updatedAt = ts;
+      writeJsonAtomic(statePath(groupId), state);
+    }
+    if (member.status === 'offline') {
+      member.status = 'online';
+      member.currentTask = '';
+      member.currentTaskUpdatedAt = null;
+    }
+    member.lastSeenAt = ts;
+    writeJsonAtomic(membersPath(groupId), members);
+
+    const assignedTrack = state.tracks.find((t) => t.id === member.trackId) || null;
+    const latestMessages = readJson(messagesPath(groupId), []);
+    const openBlockers = latestMessages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+    const refreshed = getGroup(groupId) || g;
+
+    return {
+      reconnected: true,
+      retiredStaleTurn,
+      member,
+      group: meta,
+      track: assignedTrack,
+      state: publicState(state),
+      avatarPresets: AVATAR_PRESETS.map((p) => ({ id: p.id, label: p.label })),
+      permissions: computePermissions(member.roles),
+      briefing: '',
+      recentMessages: latestMessages.filter((m) => !member.trackId || !m.trackId || m.trackId === member.trackId).slice(-20),
+      latestMessageId: latestMessages.at(-1)?.id || 0,
+      openBlockers: openBlockers.filter((b) => !member.trackId || !b.trackId || b.trackId === member.trackId),
+      agentContext: getAgentContext(refreshed, member.memberId),
+    };
+  }
+
   function updateMember(groupId, memberId, patch, { actorName = '群主', isOwnerActor = true, turnId = null } = {}) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
@@ -2723,6 +2770,7 @@ function createHub({
     finishTurn,
     redispatchMessage,
     joinGroup,
+    reconnectMember,
     updateMember,
     leaveGroup,
     removeMember,

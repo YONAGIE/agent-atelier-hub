@@ -1,0 +1,641 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const readline = require('node:readline');
+const { DatabaseSync } = require('node:sqlite');
+
+function createJsonClient(baseUrl, authHeaders = {}) {
+  return async (urlPath, opts = {}) => {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      ...opts,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+        ...(opts.headers || {}),
+      },
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    return { status: res.status, headers: res.headers, data };
+  };
+}
+
+async function startTestServer(dataDir, ownerPasscode) {
+  const { createHubServer } = require('../server.js');
+  const { server, service } = await createHubServer({
+    dataDir,
+    env: { OWNER_PASSCODE: ownerPasscode },
+    host: '127.0.0.1',
+    port: 0,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return {
+    baseUrl,
+    service,
+    close: async () => {
+      service.dispose();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+function createBridgeHarness(scriptPath, args, env = {}) {
+  const child = spawn(process.execPath, [scriptPath, ...args], {
+    env: { ...process.env, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const events = [];
+  const rawOut = [];
+  const rawErr = [];
+  const waiters = [];
+
+  const notifyWaiters = () => {
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const w = waiters[i];
+      const match = events.find((e) => w.pred(e));
+      if (match) {
+        waiters.splice(i, 1);
+        clearTimeout(w.timer);
+        w.resolve(match);
+      }
+    }
+  };
+
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    rawOut.push(line);
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && parsed.event) {
+        events.push(parsed);
+        notifyWaiters();
+      }
+    } catch { /* plain log line */ }
+  });
+  child.stderr.on('data', (chunk) => rawErr.push(String(chunk)));
+
+  const exitPromise = new Promise((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+
+  const waitForEvent = (pred, timeoutMs = 15_000, label = 'event') => {
+    const existing = events.find(pred);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const entry = {
+        pred,
+        resolve,
+        timer: setTimeout(() => {
+          const idx = waiters.indexOf(entry);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(new Error(`Timeout waiting for ${label}. stdout=${rawOut.join(' | ')} stderr=${rawErr.join(' | ')}`));
+        }, timeoutMs),
+      };
+      waiters.push(entry);
+    });
+  };
+
+  return {
+    child,
+    events,
+    rawOut,
+    rawErr,
+    exitPromise,
+    waitForEvent,
+    sendLine(obj) {
+      child.stdin.write(JSON.stringify(obj) + '\n');
+    },
+    kill() {
+      try { rl.close(); } catch {}
+      try { child.kill(); } catch {}
+    },
+  };
+}
+
+async function waitForFileContent(filePath, pred, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      const content = fs.readFileSync(filePath, 'utf8');
+      if (pred(content)) return content;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timeout waiting for file ${filePath}`);
+}
+
+test('Same-seat one-time reconnect code rotates token, retires stale turn, preserves seat/history, enforces guards and single-use', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-reconnect-'));
+  const ownerPasscode = 'reconnect-owner-2026';
+  const srv = await startTestServer(tmpDir, ownerPasscode);
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const login = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: ownerPasscode }),
+    });
+    assert.equal(login.status, 200);
+    const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
+
+    const created = await owner('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: '重连测试群', trackTitle: '主线一', trackGoal: '验收同席位重连口令' }),
+    });
+    assert.equal(created.status, 201);
+    const groupId = created.data.meta.id;
+    const trackId = created.data.state.tracks[0].id;
+    const gPath = `/api/groups/${encodeURIComponent(groupId)}`;
+
+    const inv = await owner(`${gPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, roles: ['worker', 'reviewer'], maxUses: 1 }),
+    });
+    assert.equal(inv.status, 201);
+
+    const joined = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: inv.data.invite.code,
+        name: '青松Codex',
+        remark: '负责热更新联调',
+        clientType: 'codex',
+      }),
+    });
+    assert.equal(joined.status, 201);
+    const memberId = joined.data.member.memberId;
+    const oldToken = joined.data.sessionToken;
+    const oldAgent = createJsonClient(srv.baseUrl, { 'X-Session-Token': oldToken });
+
+    // Sync session history & claim an active turn to simulate a mid-turn crash.
+    const syncRes = await oldAgent(`${gPath}/members/${encodeURIComponent(memberId)}/session`, {
+      method: 'POST',
+      body: JSON.stringify({ mode: 'replace', turns: [{ role: 'user', text: '历史任务' }, { role: 'assistant', text: '已留档' }] }),
+    });
+    assert.equal(syncRes.status, 200);
+
+    const cmd = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@青松Codex 请处理首轮任务' }),
+    });
+    assert.equal(cmd.status, 201);
+
+    const claimed = await oldAgent(`${gPath}/turns/claim`, {
+      method: 'POST',
+      body: JSON.stringify({ sourceMessageId: cmd.data.message.id }),
+    });
+    assert.equal(claimed.status, 200);
+    assert.equal(claimed.data.agentContext.member.status, 'working');
+
+    // Guard checks: AI cannot issue reconnect codes; owner seat cannot get reconnect code.
+    const aiAttempt = await oldAgent(`${gPath}/members/${encodeURIComponent(memberId)}/reconnect-code`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(aiAttempt.status, 403);
+
+    const ownerSeatAttempt = await owner(`${gPath}/members/owner/reconnect-code`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(ownerSeatAttempt.status, 400);
+
+    // Owner issues one-time reconnect code.
+    const issued = await owner(`${gPath}/members/${encodeURIComponent(memberId)}/reconnect-code`, {
+      method: 'POST',
+      body: JSON.stringify({ expiresInMinutes: 30 }),
+    });
+    assert.equal(issued.status, 201);
+    const rc = issued.data.reconnect.code;
+    assert.match(rc, /^RC-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    assert.equal(issued.data.reconnect.memberId, memberId);
+    assert.equal(issued.data.reconnect.mode, 'reconnect');
+    assert.ok(issued.data.prompt.includes(rc));
+
+    // Normal invite list must not be polluted by reconnect codes.
+    const invList = await owner(`${gPath}/invites`);
+    assert.equal(invList.status, 200);
+    assert.equal(invList.data.invites.some((x) => x.code === rc), false);
+
+    // Redeem reconnect code without providing name; keeps exact memberId/roles/track/history and retires stale turn.
+    const redeemed = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: rc }),
+    });
+    assert.equal(redeemed.status, 201);
+    assert.equal(redeemed.data.reconnected, true);
+    assert.equal(redeemed.data.retiredStaleTurn, true);
+    assert.equal(redeemed.data.member.memberId, memberId);
+    assert.equal(redeemed.data.member.name, '青松Codex');
+    assert.equal(redeemed.data.member.remark, '负责热更新联调');
+    assert.deepEqual(redeemed.data.member.roles, ['worker', 'reviewer']);
+    assert.equal(redeemed.data.member.trackId, trackId);
+    assert.equal(redeemed.data.member.status, 'online');
+    assert.equal(redeemed.data.member.currentTask, '');
+    const newToken = redeemed.data.sessionToken;
+    assert.ok(newToken && newToken !== oldToken);
+
+    // Single-use: redeeming the same RC code again must fail.
+    const replay = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: rc }),
+    });
+    assert.equal(replay.status, 404);
+
+    // Old token is immediately invalidated; new token works and preserves session history.
+    const oldState = await oldAgent(`${gPath}/state`);
+    assert.equal(oldState.status, 401);
+
+    const newAgent = createJsonClient(srv.baseUrl, { 'X-Session-Token': newToken });
+    const newState = await newAgent(`${gPath}/state`);
+    assert.equal(newState.status, 200);
+    assert.equal(newState.data.agentContext.member.memberId, memberId);
+    assert.equal(newState.data.agentContext.canStart, true);
+
+    const hist = await newAgent(`${gPath}/members/${encodeURIComponent(memberId)}/session`);
+    assert.equal(hist.status, 200);
+    assert.equal(hist.data.history.turns.length, 2);
+
+    // Removing the member immediately revokes any pending unused reconnect code.
+    const issued2 = await owner(`${gPath}/members/${encodeURIComponent(memberId)}/reconnect-code`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(issued2.status, 201);
+    const rc2 = issued2.data.reconnect.code;
+    const removed = await owner(`${gPath}/members/${encodeURIComponent(memberId)}`, { method: 'DELETE' });
+    assert.equal(removed.status, 200);
+    const afterRemove = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: rc2 }),
+    });
+    assert.equal(afterRemove.status, 404);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SQLite schema migration adds reconnect_member_id column idempotently', async () => {
+  const { createSchema } = await import('../src/storage.js');
+  const db = new DatabaseSync(':memory:');
+  const sqlAdapter = {
+    exec(query, ...params) {
+      if (params.length === 0) {
+        db.exec(query);
+        return { toArray: () => [] };
+      }
+      const stmt = db.prepare(query);
+      const rows = stmt.all(...params);
+      return { toArray: () => rows };
+    },
+  };
+  // Simulate legacy invites table without reconnect_member_id first.
+  db.exec(`
+    CREATE TABLE invites (
+      code TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL,
+      track_id TEXT,
+      roles TEXT NOT NULL,
+      max_uses INTEGER NOT NULL,
+      used_count INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      created_by TEXT NOT NULL DEFAULT 'owner'
+    );
+  `);
+  createSchema(sqlAdapter);
+  createSchema(sqlAdapter);
+  const cols = db.prepare('PRAGMA table_info(invites)').all().map((c) => c.name);
+  assert.ok(cols.includes('reconnect_member_id'));
+  db.close();
+});
+
+test('hub-bridge.js --handover-stdin + drain hands over cursor cleanly (including while busy) without losing messages or leaking token', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-handover-stdin-'));
+  const ownerPasscode = 'handover-owner-2026';
+  const srv = await startTestServer(tmpDir, ownerPasscode);
+  const wakeLog = path.join(tmpDir, 'wake.log');
+  const wakeScript = path.join(tmpDir, 'wake.js');
+  fs.writeFileSync(wakeScript, `
+const fs = require('fs');
+const delayMs = Number(process.env.TEST_WAKE_DELAY_MS || 0);
+setTimeout(() => {
+  fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
+    sourceMessageId: Number(process.env.HUB_SOURCE_MESSAGE_ID || 0),
+    turnId: process.env.HUB_TURN_ID || '',
+    hasBridgeAuth: Boolean(process.env.HUB_BRIDGE_AUTH),
+    tag: process.argv[2] || '',
+  }) + '\\n');
+}, delayMs);
+`, 'utf8');
+
+  let b1 = null;
+  let b2 = null;
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const login = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: ownerPasscode }),
+    });
+    const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    const created = await owner('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: '交接管道测试群', trackTitle: '主线一', trackGoal: '测试内存管道交接' }),
+    });
+    const groupId = created.data.meta.id;
+    const trackId = created.data.state.tracks[0].id;
+    const gPath = `/api/groups/${encodeURIComponent(groupId)}`;
+
+    const inv = await owner(`${gPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, roles: ['worker'], maxUses: 1 }),
+    });
+    const joined = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: inv.data.invite.code, name: '交接助手', clientType: 'codex' }),
+    });
+    const token = joined.data.sessionToken;
+    const bridgeScript = path.resolve(__dirname, '..', 'hub-bridge.js');
+    const cleanEnv = { ...process.env, TEST_WAKE_DELAY_MS: '600' };
+    delete cleanEnv.HUB_SESSION_TOKEN;
+    delete cleanEnv.HUB_BRIDGE_AUTH;
+
+    // 1. Start bridge v1 via --handover-stdin (token only via stdin pipe, never env/CLI).
+    b1 = createBridgeHarness(bridgeScript, [
+      '--hub', srv.baseUrl,
+      '--group', groupId,
+      '--cwd', tmpDir,
+      '--handover-stdin',
+      '--wake-cmd', process.execPath,
+      '--wake-arg', wakeScript,
+      '--wake-arg', 'v1',
+    ], cleanEnv);
+
+    b1.sendLine({ sessionToken: token, sinceId: 0 });
+    const ready1 = await b1.waitForEvent((e) => e.event === 'bridge_ready', 10_000, 'bridge_ready v1');
+    assert.equal(ready1.pid, b1.child.pid);
+    assert.equal(ready1.memberId, joined.data.member.memberId);
+
+    // Ping check
+    b1.sendLine({ action: 'ping' });
+    const pong1 = await b1.waitForEvent((e) => e.event === 'bridge_pong', 5_000, 'bridge_pong');
+    assert.equal(pong1.busy, false);
+
+    // 2. Trigger turn #1 and send drain WHILE busy; post turn #2 before drain finishes.
+    const msg1 = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@交接助手 第一条任务' }),
+    });
+    // Wait briefly so v1 claims msg1 and enters wake delay (600ms), then request drain + post msg2.
+    await new Promise((r) => setTimeout(r, 250));
+    b1.sendLine({ action: 'drain' });
+    const msg2 = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@交接助手 第二条任务应由新版处理' }),
+    });
+
+    const drained = await b1.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'bridge_drained');
+    const exit1 = await b1.exitPromise;
+    assert.equal(exit1.code, 0);
+    // Drained cursor must stop at msg1 (never claiming msg2!).
+    assert.equal(drained.sinceId, msg1.data.message.id);
+    assert.equal(b1.rawOut.join('\n').includes(token), false, 'stdout must never leak sessionToken');
+
+    const logAfterV1 = fs.readFileSync(wakeLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(logAfterV1.length, 1);
+    assert.equal(logAfterV1[0].sourceMessageId, msg1.data.message.id);
+    assert.equal(logAfterV1[0].tag, 'v1');
+    assert.equal(logAfterV1[0].hasBridgeAuth, true);
+
+    // 3. Hand off RAM token + drained sinceId to bridge v2; verify v2 automatically picks up msg2!
+    b2 = createBridgeHarness(bridgeScript, [
+      '--hub', srv.baseUrl,
+      '--group', groupId,
+      '--cwd', tmpDir,
+      '--handover-stdin',
+      '--wake-cmd', process.execPath,
+      '--wake-arg', wakeScript,
+      '--wake-arg', 'v2',
+    ], { ...cleanEnv, TEST_WAKE_DELAY_MS: '50' });
+    b2.sendLine({ sessionToken: token, sinceId: drained.sinceId });
+    const ready2 = await b2.waitForEvent((e) => e.event === 'bridge_ready', 10_000, 'bridge_ready v2');
+    assert.equal(ready2.pid, b2.child.pid);
+
+    const logAfterV2Raw = await waitForFileContent(wakeLog, (txt) => txt.trim().split('\n').length >= 2, 10_000);
+    const logAfterV2 = logAfterV2Raw.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(logAfterV2[1].sourceMessageId, msg2.data.message.id);
+    assert.equal(logAfterV2[1].tag, 'v2');
+
+    b2.sendLine({ action: 'drain' });
+    await b2.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'bridge_drained v2');
+    assert.equal((await b2.exitPromise).code, 0);
+    assert.equal(b2.rawOut.join('\n').includes(token), false, 'v2 stdout must never leak sessionToken');
+  } finally {
+    b1?.kill();
+    b2?.kill();
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('hub-bridge.js self-exec hot-reload via IPC validates syntax, rolls back on failure, and hands over cleanly to new PID', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-self-reload-'));
+  const ownerPasscode = 'self-reload-owner-2026';
+  const srv = await startTestServer(tmpDir, ownerPasscode);
+  const wakeLog = path.join(tmpDir, 'wake-reload.log');
+  const wakeScript = path.join(tmpDir, 'wake.js');
+  fs.writeFileSync(wakeScript, `
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
+  sourceMessageId: Number(process.env.HUB_SOURCE_MESSAGE_ID || 0),
+  hasEnvSessionToken: Boolean(process.env.HUB_SESSION_TOKEN),
+  hasBridgeAuth: Boolean(process.env.HUB_BRIDGE_AUTH),
+}) + '\\n');
+`, 'utf8');
+
+  const srcBridge = path.resolve(__dirname, '..', 'hub-bridge.js');
+  const v1Script = path.join(tmpDir, 'bridge-v1.js');
+  const v2Script = path.join(tmpDir, 'bridge-v2.js');
+  const brokenSyntaxScript = path.join(tmpDir, 'bridge-broken-syntax.js');
+  const crashingScript = path.join(tmpDir, 'bridge-crash.js');
+  fs.copyFileSync(srcBridge, v1Script);
+  fs.copyFileSync(srcBridge, v2Script);
+  fs.writeFileSync(brokenSyntaxScript, 'function broken( { return 1;', 'utf8');
+  fs.writeFileSync(crashingScript, 'process.exit(9);', 'utf8');
+
+  let b1 = null;
+  let newPidToKill = null;
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const login = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: ownerPasscode }),
+    });
+    const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    const created = await owner('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: '自拉起热更新测试群', trackTitle: '主线一', trackGoal: '验收 IPC 热更新与回退' }),
+    });
+    const groupId = created.data.meta.id;
+    const trackId = created.data.state.tracks[0].id;
+    const gPath = `/api/groups/${encodeURIComponent(groupId)}`;
+
+    const inv = await owner(`${gPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, roles: ['worker'], maxUses: 1 }),
+    });
+    const joined = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: inv.data.invite.code, name: '热更助手', clientType: 'codex' }),
+    });
+    const token = joined.data.sessionToken;
+
+    b1 = createBridgeHarness(v1Script, [
+      '--hub', srv.baseUrl,
+      '--group', groupId,
+      '--cwd', tmpDir,
+      '--lifecycle-stdin',
+      '--ready-line',
+      '--reload-timeout-ms', '4000',
+      '--wake-cmd', process.execPath,
+      '--wake-arg', wakeScript,
+    ], { HUB_SESSION_TOKEN: token });
+
+    const ready1 = await b1.waitForEvent((e) => e.event === 'bridge_ready', 10_000, 'v1 bridge_ready');
+    assert.equal(ready1.pid, b1.child.pid);
+
+    // Rollback 1: syntax error caught by node --check; v1 stays alive.
+    b1.sendLine({ action: 'reload', scriptPath: brokenSyntaxScript });
+    const fail1 = await b1.waitForEvent((e) => e.event === 'bridge_reload_failed', 10_000, 'syntax fail');
+    assert.match(fail1.reason, /语法校验失败/);
+
+    // Rollback 2: child exits before ready; v1 stays alive.
+    b1.sendLine({ action: 'reload', scriptPath: crashingScript });
+    const fail2 = await b1.waitForEvent((e) => e.event === 'bridge_reload_failed' && e !== fail1, 10_000, 'crash fail');
+    assert.match(fail2.reason, /就绪前退出|回退/);
+
+    b1.sendLine({ action: 'ping' });
+    const pong = await b1.waitForEvent((e) => e.event === 'bridge_pong', 5_000, 'pong after rollback');
+    assert.equal(pong.pid, b1.child.pid);
+
+    // Success: self-exec hot-reload to v2 via in-memory IPC handover.
+    b1.sendLine({ action: 'reload', scriptPath: v2Script });
+    const reloaded = await b1.waitForEvent((e) => e.event === 'bridge_reloaded', 12_000, 'bridge_reloaded');
+    assert.equal(reloaded.oldPid, b1.child.pid);
+    assert.ok(Number.isInteger(reloaded.newPid) && reloaded.newPid !== b1.child.pid);
+    newPidToKill = reloaded.newPid;
+
+    const exit1 = await b1.exitPromise;
+    assert.equal(exit1.code, 0);
+
+    // Post a new message; verify the detached v2 process (with IPC token, zero HUB_SESSION_TOKEN env!) wakes up and handles it.
+    const msg = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@热更助手 验证热更后自动唤醒' }),
+    });
+    const rawLog = await waitForFileContent(wakeLog, (txt) => txt.trim().length > 0, 10_000);
+    const entry = JSON.parse(rawLog.trim().split('\n')[0]);
+    assert.equal(entry.sourceMessageId, msg.data.message.id);
+    assert.equal(entry.hasEnvSessionToken, false, 'child env must not carry HUB_SESSION_TOKEN when handed over via IPC');
+    assert.equal(entry.hasBridgeAuth, true, 'wake child must still receive HUB_BRIDGE_AUTH');
+    assert.equal(b1.rawOut.join('\n').includes(token), false, 'no sessionToken leak in bridge output');
+  } finally {
+    if (newPidToKill) {
+      try { process.kill(newPidToKill); } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    b1?.kill();
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
+
+test('hub-bridge.js self-exec hot-reload fromHub downloads /hub-bridge.js, verifies syntax, swaps file, and hands over cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-fromhub-reload-'));
+  const ownerPasscode = 'fromhub-owner-2026';
+  const srv = await startTestServer(tmpDir, ownerPasscode);
+  const wakeLog = path.join(tmpDir, 'wake-fromhub.log');
+  const wakeScript = path.join(tmpDir, 'wake.js');
+  fs.writeFileSync(wakeScript, `
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({
+  sourceMessageId: Number(process.env.HUB_SOURCE_MESSAGE_ID || 0),
+}) + '\\n');
+`, 'utf8');
+
+  const srcBridge = path.resolve(__dirname, '..', 'hub-bridge.js');
+  const localScript = path.join(tmpDir, 'hub-bridge-local.js');
+  // Add a harmless marker comment to prove fromHub actually replaced the local file with server's /hub-bridge.js.
+  fs.writeFileSync(localScript, fs.readFileSync(srcBridge, 'utf8') + '\n// LOCAL_OLD_MARKER_V1\n', 'utf8');
+
+  let b1 = null;
+  let newPidToKill = null;
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const login = await anon('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode: ownerPasscode }),
+    });
+    const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    const created = await owner('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: '远端拉取热更新群', trackTitle: '主线一', trackGoal: '验证 fromHub 热更新' }),
+    });
+    const groupId = created.data.meta.id;
+    const trackId = created.data.state.tracks[0].id;
+    const gPath = `/api/groups/${encodeURIComponent(groupId)}`;
+
+    const inv = await owner(`${gPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, roles: ['worker'], maxUses: 1 }),
+    });
+    const joined = await anon('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: inv.data.invite.code, name: '远端热更助手', clientType: 'codex' }),
+    });
+    const token = joined.data.sessionToken;
+
+    b1 = createBridgeHarness(localScript, [
+      '--hub', srv.baseUrl,
+      '--group', groupId,
+      '--cwd', tmpDir,
+      '--lifecycle-stdin',
+      '--ready-line',
+      '--reload-timeout-ms', '5000',
+      '--wake-cmd', process.execPath,
+      '--wake-arg', wakeScript,
+    ], { HUB_SESSION_TOKEN: token });
+
+    await b1.waitForEvent((e) => e.event === 'bridge_ready', 10_000, 'fromHub v1 ready');
+    b1.sendLine({ action: 'reload', fromHub: true });
+    const reloaded = await b1.waitForEvent((e) => e.event === 'bridge_reloaded', 12_000, 'fromHub reloaded');
+    newPidToKill = reloaded.newPid;
+    assert.equal((await b1.exitPromise).code, 0);
+
+    const updatedContent = fs.readFileSync(localScript, 'utf8');
+    assert.equal(updatedContent.includes('LOCAL_OLD_MARKER_V1'), false, 'local script should be replaced by /hub-bridge.js from Hub');
+
+    const msg = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'command', content: '@远端热更助手 验证 fromHub 热更后接活' }),
+    });
+    const rawLog = await waitForFileContent(wakeLog, (txt) => txt.trim().length > 0, 10_000);
+    assert.equal(JSON.parse(rawLog.trim().split('\n')[0]).sourceMessageId, msg.data.message.id);
+  } finally {
+    if (newPidToKill) {
+      try { process.kill(newPidToKill); } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    b1?.kill();
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});

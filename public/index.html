@@ -5778,6 +5778,7 @@ window.openEditMemberModal = (memberId) => {
   const showPersonaFields = !isOwnerMember && !isHumanMem && (isGroupManager() || m.invitedBy === state.myMemberId);
   const canToggleGroupAdmin = state.isOwner && isHumanMem && !isOwnerMember;
   const canIssueResetLink = state.isOwner && isHumanMem && !isOwnerMember && Boolean(m.accountId);
+  const canIssueReconnectCode = !isOwnerMember && !isHumanMem && (isGroupManager() || m.invitedBy === state.myMemberId);
   const canKick = canKickMember(m);
   const tracks = g.state.tracks || [];
 
@@ -5844,9 +5845,52 @@ window.openEditMemberModal = (memberId) => {
           <textarea id="emPersona" class="textarea" rows="3">${esc(m.persona)}</textarea>
         </div>` : ''}
       <button type="button" class="btn" style="width:100%" onclick="saveMemberEdit('${esc(m.memberId)}')">保存并通知全群</button>
+      ${canIssueReconnectCode ? `<button type="button" class="btn secondary" style="width:100%;margin-top:8px" onclick="issueMemberReconnectCode('${esc(m.memberId)}', '${esc(m.name)}')">生成同席位一次性重连口令</button><div id="memberReconnectBox" class="hidden" style="margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2,var(--bg-soft));font-size:12.5px"></div>` : ''}
       ${canIssueResetLink ? `<button type="button" class="btn secondary" style="width:100%;margin-top:8px" onclick="issueAccountResetLink('${esc(m.accountId)}', '${esc(m.name)}')">生成一次性重设密码链接</button>` : ''}
       ${canKick ? `<button type="button" class="btn danger-soft" style="width:100%;margin-top:8px" onclick="kickMemberConfirm('${esc(m.memberId)}')">移出群组</button>` : ''}
     </div>`);
+};
+
+let latestMemberReconnect = null;
+window.issueMemberReconnectCode = async (memberId, memberName) => {
+  try {
+    const r = await api(groupApiUrl(state.currentGroupId, `/members/${encodeURIComponent(memberId)}/reconnect-code`), {
+      method: 'POST',
+      body: JSON.stringify({ expiresInMinutes: 30 }),
+    });
+    latestMemberReconnect = {
+      code: r.reconnect?.code || '',
+      prompt: r.prompt || '',
+      expiresAt: r.reconnect?.expiresAt || 0,
+    };
+    const box = $('memberReconnectBox');
+    if (box) {
+      const expText = latestMemberReconnect.expiresAt
+        ? new Date(latestMemberReconnect.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : '30 分钟后';
+      box.classList.remove('hidden');
+      box.innerHTML = `
+        <div style="font-weight:600;margin-bottom:4px">同席位重连口令：<code style="user-select:all">${esc(latestMemberReconnect.code)}</code></div>
+        <div style="color:var(--muted);font-size:11.5px;margin-bottom:8px">单次有效（至 ${esc(expText)}）。兑换后保留「${esc(memberName)}」原席位、角色与历史，旧凭证自动失效。</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn sm" onclick="copyMemberReconnect('prompt')">复制重连指令</button>
+          <button type="button" class="btn sm secondary" onclick="copyMemberReconnect('code')">仅复制口令</button>
+        </div>`;
+    }
+    navigator.clipboard?.writeText(latestMemberReconnect.prompt).catch(() => {});
+    showToast(`已为「${memberName}」生成一次性重连口令并复制重连指令`);
+  } catch (e) { showToast(e.message, true); }
+};
+
+window.copyMemberReconnect = async (mode) => {
+  if (!latestMemberReconnect) return;
+  const text = mode === 'code' ? latestMemberReconnect.code : latestMemberReconnect.prompt;
+  try {
+    await navigator.clipboard?.writeText(text);
+    showToast(mode === 'code' ? '重连口令已复制' : '重连指令已复制');
+  } catch {
+    showToast('复制失败，请手动选中复制', true);
+  }
 };
 
 window.issueAccountResetLink = async (accountId, memberName) => {
