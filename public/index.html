@@ -2020,9 +2020,11 @@ function activeHubOrigin(groupKey = state.currentGroupId) {
 function renderAvatar(avatar, groupId, cls = '') {
   if (avatar && avatar.type === 'image' && avatar.value) {
     const src = avatar.value.startsWith('att_')
-      ? groupApiUrl(groupId, `/attachments/${encodeURIComponent(avatar.value)}`)
+      ? (groupId
+        ? groupApiUrl(groupId, `/attachments/${encodeURIComponent(avatar.value)}`)
+        : `/api/auth/avatar/${encodeURIComponent(avatar.value)}`)
       : avatar.value;
-    return `<span class="av ${cls}"><img src="${esc(src)}" alt="头像" /></span>`;
+    return `<span class="av ${cls}"><img src="${esc(src)}" alt="头像" onerror="this.onerror=null;this.parentElement.innerHTML=renderPresetPortrait('moss-calm')" /></span>`;
   }
   const presetId = (avatar && avatar.value) ? avatar.value : 'moss-calm';
   return `<span class="av ${cls}">${renderPresetPortrait(presetId)}</span>`;
@@ -6758,14 +6760,20 @@ window.pickAvatar = (id, el) => {
 window.uploadAvatarFile = async (e) => {
   const file = e.target.files?.[0]; e.target.value = '';
   if (!file || !state.currentGroupId) return;
-  const isSelfAccount = Boolean(state.account && editingMemberId && editingMemberId === state.myMemberId);
-  if (isSelfAccount) {
+  const targetMem = state.currentGroup?.members?.find((x) => x.memberId === editingMemberId);
+  const isHumanTarget = Boolean(
+    editingMemberId === 'owner'
+    || editingMemberId === state.myMemberId
+    || targetMem?.isHuman
+    || targetMem?.clientType === 'human',
+  );
+  if (isHumanTarget) {
     try {
       const dataUrl = await compressImageFileToAvatarDataUrl(file);
       editingAvatar = { type: 'image', value: dataUrl };
       $('editAvPreview').innerHTML = renderAvatar(editingAvatar, state.currentGroupId, 'lg');
       document.querySelectorAll('#avGrid .av-opt').forEach((n) => n.classList.remove('active'));
-      showToast('自定义头像已处理，保存后将跨群同步生效');
+      showToast('自定义头像已处理，保存后将全局同步到全部群');
     } catch (err) {
       showToast(err.message || '头像处理失败', true);
     }

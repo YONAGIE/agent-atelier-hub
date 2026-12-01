@@ -1052,6 +1052,20 @@ async function handleRequest(request, env, service) {
     return json(200, { ok: true, account: out.account, member: out.member, token }, { 'Set-Cookie': ownerCookie(token, secure) });
   }
 
+  // Serve own account's legacy attachment-backed avatar outside a specific group context
+  const authAvatarRoute = /^\/api\/auth\/avatar\/([^/]+)$/.exec(pathname);
+  if (method === 'GET' && authAvatarRoute) {
+    const attachmentId = readId(authAvatarRoute[1]);
+    const targetAccId = memberAccount?.accountId
+      || (owner ? (await service.run((hub) => hub.getOwnerAccount()))?.accountId : null);
+    if (!targetAccId) throw new RouteError(404, '头像不存在');
+    const found = await service.run((hub) => hub.getAccountAvatarAttachment(targetAccId, attachmentId));
+    if (!found) throw new RouteError(404, '头像不存在');
+    const contents = await service.readAttachment(found);
+    if (contents == null) throw new RouteError(404, '头像不存在');
+    return responseAttachment(found, contents, false);
+  }
+
   // Update own account profile (syncs across all joined groups) and/or password
   if (method === 'PATCH' && pathname === '/api/auth/profile') {
     const body = await readJson(request, 384 * 1024);
@@ -1803,7 +1817,10 @@ async function handleRequest(request, env, service) {
   const attachmentRoute = /^attachments\/([^/]+)$/.exec(sub);
   if (attachmentRoute && method === 'GET') {
     const attachmentId = readId(attachmentRoute[1]);
-    const found = await service.run((hub) => hub.getAttachmentFile(groupId, attachmentId));
+    const found = await service.run((hub) => (
+      hub.getAttachmentFile(groupId, attachmentId)
+      || hub.getHumanAvatarAttachmentFallback(groupId, attachmentId)
+    ));
     if (!found) throw new RouteError(404, '附件不存在');
     const contents = await service.readAttachment(found);
     if (contents == null) throw new RouteError(404, '附件不存在');

@@ -1075,7 +1075,19 @@ function createHub({
 
   function enrichMembersWithOwnership(group, membersOverride = null) {
     const list = Array.isArray(membersOverride) ? membersOverride : (group?.members || []);
-    return list.map((m) => ({ ...m, ...resolveMemberOwnerInfo(group, m) }));
+    const groupOwnerAccId = getGroupOwnerAccountId(group);
+    return list.map((m) => {
+      const enriched = { ...m, ...resolveMemberOwnerInfo(group, m) };
+      const isHumanMem = enriched.memberId === 'owner' || enriched.isHuman || enriched.clientType === 'human';
+      if (isHumanMem) {
+        const accId = enriched.accountId || (enriched.memberId === 'owner' ? groupOwnerAccId : null);
+        const acc = accId ? getAccount(accId) : null;
+        if (acc?.profile?.avatar?.type && acc.profile.avatar.value) {
+          enriched.avatar = acc.profile.avatar;
+        }
+      }
+      return enriched;
+    });
   }
 
   function createGroup({
@@ -2614,6 +2626,61 @@ function createHub({
     return { record: rec, fullPath };
   }
 
+  function findRasterAvatarAttachmentAcrossGroups(attId) {
+    if (typeof attId !== 'string' || !attId.startsWith('att_')) return null;
+    const RASTER_IMAGE_MIME_RE = /^image\/(?:png|jpeg|jpg|webp|gif|bmp|avif)$/i;
+    for (const summary of listGroups()) {
+      const found = getAttachmentFile(summary.id, attId);
+      if (!found) continue;
+      const mime = String(found.record?.mimeType || '').split(';')[0].trim().toLowerCase();
+      if (RASTER_IMAGE_MIME_RE.test(mime)) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  function getHumanAvatarAttachmentFallback(groupId, attId) {
+    if (typeof attId !== 'string' || !attId.startsWith('att_')) return null;
+    const g = getGroup(groupId);
+    if (!g) return null;
+    const groupOwnerAccId = getGroupOwnerAccountId(g);
+    let referencedByGroupHuman = false;
+    for (const m of g.members || []) {
+      const isHumanMem = m.memberId === 'owner' || m.isHuman || m.clientType === 'human';
+      if (!isHumanMem) continue;
+      if (m.avatar?.type === 'image' && m.avatar.value === attId) {
+        referencedByGroupHuman = true;
+        break;
+      }
+      const accId = m.accountId || (m.memberId === 'owner' ? groupOwnerAccId : null);
+      const acc = accId ? getAccount(accId) : null;
+      if (acc?.profile?.avatar?.type === 'image' && acc.profile.avatar.value === attId) {
+        referencedByGroupHuman = true;
+        break;
+      }
+    }
+    if (!referencedByGroupHuman) {
+      const humanIds = new Set((g.members || [])
+        .filter((m) => m.memberId === 'owner' || m.isHuman || m.clientType === 'human')
+        .map((m) => m.memberId));
+      referencedByGroupHuman = (g.messages || []).some((msg) => (
+        humanIds.has(msg.memberId) && msg.senderAvatar?.type === 'image' && msg.senderAvatar.value === attId
+      ));
+    }
+    if (!referencedByGroupHuman) return null;
+    return findRasterAvatarAttachmentAcrossGroups(attId);
+  }
+
+  function getAccountAvatarAttachment(accountId, attId) {
+    if (!accountId || typeof attId !== 'string' || !attId.startsWith('att_')) return null;
+    const acc = getAccount(accountId);
+    if (!acc || acc.profile?.avatar?.type !== 'image' || acc.profile.avatar.value !== attId) {
+      return null;
+    }
+    return findRasterAvatarAttachmentAcrossGroups(attId);
+  }
+
   function blockerNextStep(messageId) {
     return `等待群主拍板置顶卡点 #${messageId}。`;
   }
@@ -3164,10 +3231,10 @@ function createHub({
       if (!g) continue;
       let changed = false;
       for (const m of g.members) {
-        const matchOwner = account.role === 'owner' && m.memberId === 'owner';
+        const matchOwner = m.memberId === 'owner' && isGroupOwnerAccount(g, account.accountId);
         const matchMember = m.accountId && m.accountId === account.accountId;
         if (!matchOwner && !matchMember) continue;
-        if (account.role === 'owner' && !m.accountId) {
+        if (matchOwner && !m.accountId) {
           m.accountId = account.accountId;
           changed = true;
         }
@@ -3361,6 +3428,8 @@ function createHub({
     removeMember,
     addAttachment,
     getAttachmentFile,
+    getHumanAvatarAttachmentFallback,
+    getAccountAvatarAttachment,
     sendMessage,
     resolveBlocker,
     getMessages,

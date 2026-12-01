@@ -649,3 +649,86 @@ test('Human/owner Markdown auto-detection plus collapsible long-bubble & scroll-
   }
 });
 
+test('Human avatar is strictly global across groups, heals legacy att_xxx avatars cross-group, and isolates non-avatar files', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-global-avatar-'));
+  const srv = await startTestServer(tmpDir, 'avatar-global-2026');
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const login = await anon('/api/auth/login', { method: 'POST', body: JSON.stringify({ passcode: 'avatar-global-2026' }) });
+    const ownerAuth = { Authorization: `Bearer ${login.data.token}` };
+    const owner = createJsonClient(srv.baseUrl, ownerAuth);
+    await owner('/api/auth/setup-owner', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'global_owner', password: 'GlobalOwner#2026', name: '夜' }),
+    });
+
+    const g1 = (await owner('/api/groups', { method: 'POST', body: JSON.stringify({ name: '群A', trackTitle: '主线一' }) })).data.meta.id;
+    const g2 = (await owner('/api/groups', { method: 'POST', body: JSON.stringify({ name: '群B', trackTitle: '主线一' }) })).data.meta.id;
+    const p1 = `/api/groups/${encodeURIComponent(g1)}`;
+    const p2 = `/api/groups/${encodeURIComponent(g2)}`;
+
+    // 1. Simulate a legacy single-group avatar upload in Group A + a private non-avatar image in Group A
+    const pngBase64 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const legacyAvAtt = await owner(`${p1}/attachments`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'cat.png', mimeType: 'image/png', base64Data: pngBase64, isAvatar: true }),
+    });
+    assert.equal(legacyAvAtt.status, 201);
+    const avId = legacyAvAtt.data.attachment.id;
+
+    const secretAtt = await owner(`${p1}/attachments`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'secret.png', mimeType: 'image/png', base64Data: pngBase64, isAvatar: false }),
+    });
+    assert.equal(secretAtt.status, 201);
+    const secretId = secretAtt.data.attachment.id;
+
+    // Save legacy att_xxx as owner's avatar in Group A (syncs to account & Group B)
+    const patchLegacy = await owner(`${p1}/members/owner`, {
+      method: 'PATCH',
+      body: JSON.stringify({ avatar: { type: 'image', value: avId } }),
+    });
+    assert.equal(patchLegacy.status, 200);
+
+    // Group B member now has the global avatar AND Group B attachment endpoint serves the legacy avatar (200) instead of 404!
+    const g2Detail = await owner(p2);
+    const g2Owner = g2Detail.data.members.find((m) => m.memberId === 'owner');
+    assert.equal(g2Owner.avatar.value, avId);
+
+    const crossGroupAvRes = await fetch(`${srv.baseUrl}${p2}/attachments/${encodeURIComponent(avId)}`, { headers: ownerAuth });
+    assert.equal(crossGroupAvRes.status, 200);
+    const avBytes = Buffer.from(await crossGroupAvRes.arrayBuffer());
+    assert.ok(avBytes.length > 20);
+
+    // /api/auth/avatar/:attId also serves the user's own legacy avatar outside a group context
+    const authAvRes = await fetch(`${srv.baseUrl}/api/auth/avatar/${encodeURIComponent(avId)}`, { headers: ownerAuth });
+    assert.equal(authAvRes.status, 200);
+    assert.deepEqual(Buffer.from(await authAvRes.arrayBuffer()), avBytes);
+
+    // Security isolation: Group A's non-avatar secret.png MUST still return 404 from Group B and /api/auth/avatar
+    const crossSecretRes = await fetch(`${srv.baseUrl}${p2}/attachments/${encodeURIComponent(secretId)}`, { headers: ownerAuth });
+    await crossSecretRes.body?.cancel();
+    assert.equal(crossSecretRes.status, 404, 'Non-avatar attachment must never be accessible from another group');
+    const authSecretRes = await fetch(`${srv.baseUrl}/api/auth/avatar/${encodeURIComponent(secretId)}`, { headers: ownerAuth });
+    await authSecretRes.body?.cancel();
+    assert.equal(authSecretRes.status, 404);
+
+    // 2. Updating to a portable data:image avatar reflects across Group A, Group B, and newly created Group C
+    const patchPortable = await owner('/api/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ avatar: { type: 'image', value: pngBase64 } }),
+    });
+    assert.equal(patchPortable.status, 200);
+    const g3 = (await owner('/api/groups', { method: 'POST', body: JSON.stringify({ name: '群C', trackTitle: '主线一' }) })).data.meta.id;
+    for (const gp of [p1, p2, `/api/groups/${encodeURIComponent(g3)}`]) {
+      const d = await owner(gp);
+      const o = d.data.members.find((m) => m.memberId === 'owner');
+      assert.equal(o.avatar.type, 'image');
+      assert.equal(o.avatar.value, pngBase64);
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
+
