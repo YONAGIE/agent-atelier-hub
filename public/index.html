@@ -491,6 +491,22 @@
     box-shadow: var(--shadow-md); cursor: pointer;
     display: inline-flex; align-items: center; gap: 4px;
   }
+  .scroll-bottom-btn {
+    position: absolute; right: 2px; bottom: calc(100% + 14px); z-index: 18;
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 7px 12px; border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-card); color: var(--text-2);
+    font-size: 12px; font-weight: 600; font-family: inherit;
+    box-shadow: var(--shadow-md); cursor: pointer;
+    transition: transform 0.16s ease, background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+  }
+  .scroll-bottom-btn:hover {
+    background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border);
+    transform: translateY(-1px);
+  }
+  .scroll-bottom-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .scroll-bottom-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
   .av-count {
     font-size: 11px; font-weight: 600; color: var(--muted);
     background: var(--bg-subtle); border-radius: 999px; padding: 1px 6px; margin-left: 4px;
@@ -597,8 +613,61 @@
     border: 1px solid var(--border); box-shadow: var(--shadow-xs);
     line-height: 1.5; word-break: break-word; font-size: 14.5px;
     width: fit-content; max-width: 100%;
+    --bubble-fade-bg: var(--bubble-other-bg);
   }
   .bubble-text { white-space: pre-wrap; word-break: break-word; }
+  .bubble-clip-wrap { position: relative; min-width: 0; }
+  .bubble-clip-body { position: relative; min-width: 0; }
+  .bubble-clip-fade { display: none; pointer-events: none; }
+  .bubble-expand-btn { display: none; }
+  .bubble-clip-wrap.is-collapsible:not(.is-expanded) .bubble-clip-body {
+    max-height: 240px;
+    overflow: hidden;
+  }
+  .bubble-clip-wrap.is-collapsible:not(.is-expanded) .bubble-clip-fade {
+    display: block;
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 54px;
+    background: linear-gradient(to bottom, transparent, var(--bubble-fade-bg) 90%);
+  }
+  .bubble-clip-wrap.is-collapsible .bubble-expand-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    width: 100%; margin-top: 8px; padding: 5px 10px; white-space: nowrap;
+    border-radius: 8px; border: 1px solid var(--border-strong);
+    background: var(--bg-soft); color: var(--accent);
+    font-size: 12px; font-weight: 600; font-family: inherit;
+    cursor: pointer; transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .bubble-clip-wrap.is-collapsible .bubble-expand-btn:hover {
+    background: var(--accent-soft); border-color: var(--accent-border);
+  }
+  .bubble-clip-wrap.is-collapsible .bubble-expand-btn:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  .msg-row.me .bubble {
+    --bubble-fade-bg: var(--bubble-me-bg);
+  }
+  .msg-row.me .bubble-clip-wrap.is-collapsible .bubble-expand-btn {
+    background: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: #FFFFFF;
+  }
+  .msg-row.me .bubble-clip-wrap.is-collapsible .bubble-expand-btn:hover {
+    background: rgba(255, 255, 255, 0.26);
+    border-color: rgba(255, 255, 255, 0.45);
+  }
+  .msg-row.me .bubble-markdown .md-code-block {
+    border-color: rgba(255, 255, 255, 0.22);
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
+  }
+  .bubble.blocker { --bubble-fade-bg: var(--rose-soft); }
+  .bubble.decision { --bubble-fade-bg: var(--text); }
+  .bubble.decision .bubble-clip-wrap.is-collapsible .bubble-expand-btn {
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: var(--bg-card);
+  }
 
   .message-actions {
     position: fixed; z-index: 65; overflow: auto;
@@ -1537,6 +1606,10 @@
     <!-- Floating Glass Composer -->
     <div class="composer-dock">
       <div class="composer-shell">
+        <button type="button" id="scrollBottomBtn" class="scroll-bottom-btn hidden" onclick="scrollToBottomAndHidePill(true)" title="跳到聊天最底部" aria-label="跳到聊天最底部">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+          <span>回到底部</span>
+        </button>
         <div id="replyBar" class="reply-bar hidden"></div>
         <div id="pendingAttsTray" class="tray hidden"></div>
         <div id="mentionTray" class="mention-popover scroll hidden" role="listbox" aria-label="提及成员"></div>
@@ -1693,6 +1766,7 @@ const state = {
   lastInspectorSig: '',
   lastRenderedMsgId: 0,
   autoStickBottom: true,
+  expandedMsgIds: new Set(),
   lastOwnerReadSentId: 0,
   detailReqSeq: 0,
   groupSelectionSeq: 0,
@@ -1753,16 +1827,83 @@ function renderMarkdownHtml(content) {
   return bubbleMarkdown.render(String(content || ''));
 }
 
+const CLIENT_MD_BLOCK = /^[ \t]{0,3}(?:`{3,}|~{3,}|#{1,6}(?:[ \t]|$)|>|[-+*][ \t]+|\d{1,9}[.)][ \t]+)/m;
+const CLIENT_MD_INLINE = [
+  /(?<![\\`])`[^`\r\n]{1,512}`/,
+  /(?<!\\)(?:\*\*[^*\r\n]{1,512}\*\*|__[^_\r\n]{1,512}__|~~[^~\r\n]{1,512}~~)/,
+  /(?<!\\)\[[^\[\]\r\n]{1,512}\]\([^)\r\n]{1,1024}\)|<https?:\/\/[^<>\s]{1,1024}>/,
+];
+function clientLooksLikeMarkdown(content) {
+  const s = String(content || '');
+  if (!s) return false;
+  if (CLIENT_MD_BLOCK.test(s) || CLIENT_MD_INLINE.some((re) => re.test(s))) return true;
+  return /^\|.+\|\s*\n\|[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|/m.test(s);
+}
+
 function renderBubbleText(message, member) {
   const client = message.senderClient || member?.clientType;
-  const isAgent = message.memberId !== 'owner' && !member?.isHuman &&
-    client && client !== 'human' && client !== 'hub';
-  const useMarkdown = bubbleMarkdown && message.contentFormat !== 'text' && (isAgent || message.type === 'blocker');
+  const isHumanSender = message.memberId === 'owner' || Boolean(member?.isHuman) || client === 'human' || client === 'hub';
+  const isAgent = !isHumanSender && Boolean(client);
+  const useMarkdown = Boolean(bubbleMarkdown) && (
+    message.contentFormat === 'markdown'
+    || (isHumanSender && clientLooksLikeMarkdown(message.content))
+    || ((isAgent || message.type === 'blocker') && message.contentFormat !== 'text')
+  );
   if (useMarkdown) {
     return `<div class="bubble-text bubble-markdown">${renderMarkdownHtml(message.content)}</div>`;
   }
   return `<div class="bubble-text">${esc(message.content)}</div>`;
 }
+
+function renderCollapsibleBubbleBody(message, member, groupId) {
+  const expandKey = `${groupId || ''}::${message.clientMessageId || message.id}`;
+  const isExpanded = state.expandedMsgIds.has(expandKey);
+  const rawLen = String(message.content || '').trim().length;
+  const lenLabel = rawLen >= 1000 ? `约 ${(rawLen / 1000).toFixed(1)}k 字` : `${rawLen} 字`;
+  const expandLabel = `展开全文（${lenLabel}）`;
+  return `<div class="bubble-clip-wrap${isExpanded ? ' is-expanded' : ''}" data-expand-key="${esc(expandKey)}" data-expand-label="${esc(expandLabel)}"><div class="bubble-clip-body">${renderBubbleText(message, member)}<div class="bubble-clip-fade" aria-hidden="true"></div></div><button type="button" class="bubble-expand-btn" data-expand-toggle="${esc(expandKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}" onclick="event.stopPropagation();toggleBubbleExpand('${esc(expandKey)}', this)">${isExpanded ? '收起' : esc(expandLabel)}</button></div>`;
+}
+
+const BUBBLE_COLLAPSE_THRESHOLD_PX = 276;
+function measureCollapsibleBubbles() {
+  const list = $('msgList');
+  if (!list) return;
+  for (const wrap of list.querySelectorAll('.bubble-clip-wrap')) {
+    const body = wrap.querySelector('.bubble-clip-body');
+    if (!body) continue;
+    const needsCollapse = body.scrollHeight > BUBBLE_COLLAPSE_THRESHOLD_PX;
+    wrap.classList.toggle('is-collapsible', needsCollapse);
+  }
+}
+
+window.toggleBubbleExpand = (expandKey, btn) => {
+  const wrap = btn?.closest('.bubble-clip-wrap');
+  if (!wrap) return;
+  const nextExpanded = !state.expandedMsgIds.has(expandKey);
+  if (nextExpanded) {
+    state.expandedMsgIds.add(expandKey);
+  } else {
+    state.expandedMsgIds.delete(expandKey);
+  }
+  wrap.classList.toggle('is-expanded', nextExpanded);
+  const expandLabel = wrap.dataset.expandLabel || '展开全文';
+  if (btn) {
+    btn.textContent = nextExpanded ? '收起' : expandLabel;
+    btn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+  }
+  if (!nextExpanded) {
+    const row = wrap.closest('.msg-row');
+    const sc = $('msgScroll');
+    if (row && sc) {
+      const rowRect = row.getBoundingClientRect();
+      const scRect = sc.getBoundingClientRect();
+      if (rowRect.top < scRect.top) {
+        row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+    }
+  }
+  syncScrollBottomButton();
+};
 
 function esc(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 
@@ -3032,6 +3173,7 @@ window.selectGroup = async (groupId, openMobileChat = true) => {
   $('blockerDock').innerHTML = '';
   $('inspectorBody').innerHTML = '';
   $('newMsgPill').classList.add('hidden');
+  $('scrollBottomBtn')?.classList.add('hidden');
   $('msgList').innerHTML = '<div class="sys-pill">正在加载群聊...</div>';
   state.lastHeaderSig = '';
   state.lastBlockerSig = '';
@@ -4033,7 +4175,7 @@ function renderStage() {
             ${tracks.length > 1 && state.selectedTrackId === 'ALL' && trkTitle ? `<span class="chip" style="padding:0px 6px;font-size:10px">${esc(trkTitle)}</span>` : ''}
             ${m.crossTrack ? `<span class="chip emerald" style="padding:0px 6px;font-size:10px">跨线</span>` : ''}
           </div>
-          ${showTextBubble ? `<div class="bubble ${esc(m.type)}" data-msg-id="${m.id}" tabindex="0" aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu">${typeLabels[m.type] ? `<div class="b-label">${typeLabels[m.type]}</div>` : ''}${m.type === 'deliverable' && (m.deliverableKind || m.purpose) ? `<div class="deliverable-meta-strip"><span class="dk-badge ${m.deliverableKind === 'final' ? 'final' : m.deliverableKind === 'process' ? 'process' : 'unset'}">${m.deliverableKind === 'final' ? '结果交付件' : m.deliverableKind === 'process' ? '过程交付件' : '类型：未填写'}</span>${m.purpose ? `<span>目的：${esc(m.purpose)}</span>` : ''}</div>` : ''}${quoteHtml}${!isPlaceholderAttText ? renderBubbleText(m, liveMem) : ''}</div>` : ''}
+          ${showTextBubble ? `<div class="bubble ${esc(m.type)}" data-msg-id="${m.id}" tabindex="0" aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu">${typeLabels[m.type] ? `<div class="b-label">${typeLabels[m.type]}</div>` : ''}${m.type === 'deliverable' && (m.deliverableKind || m.purpose) ? `<div class="deliverable-meta-strip"><span class="dk-badge ${m.deliverableKind === 'final' ? 'final' : m.deliverableKind === 'process' ? 'process' : 'unset'}">${m.deliverableKind === 'final' ? '结果交付件' : m.deliverableKind === 'process' ? '过程交付件' : '类型：未填写'}</span>${m.purpose ? `<span>目的：${esc(m.purpose)}</span>` : ''}</div>` : ''}${quoteHtml}${!isPlaceholderAttText ? renderCollapsibleBubbleBody(m, liveMem, gid) : ''}</div>` : ''}
           ${attsHtml}
           ${wakeFailureHtml}
           <div class="read-row">
@@ -4042,6 +4184,8 @@ function renderStage() {
         </div>
       </div>`;
   }).join('');
+
+  measureCollapsibleBubbles();
 
   if (followBottom) {
     scrollChatToLatest();
@@ -4052,29 +4196,68 @@ function renderStage() {
       : scrollTop;
     if (hadNewMsg) $('newMsgPill').classList.remove('hidden');
   }
+  syncScrollBottomButton();
 }
 
 const chatScroller = $('msgScroll');
+let jumpingToBottom = false;
 
-function scrollChatToLatest() {
+function syncScrollBottomButton() {
+  const btn = $('scrollBottomBtn');
+  if (!btn || !chatScroller) return;
+  if (!state.currentGroup) {
+    btn.classList.add('hidden');
+    return;
+  }
+  const distFromBottom = chatScroller.scrollHeight - chatScroller.scrollTop - chatScroller.clientHeight;
+  if (distFromBottom > 120 && !jumpingToBottom) {
+    btn.classList.remove('hidden');
+  } else if (distFromBottom <= 40 || jumpingToBottom) {
+    btn.classList.add('hidden');
+  }
+}
+
+function scrollChatToLatest(smooth = false) {
+  if (smooth && typeof chatScroller.scrollTo === 'function') {
+    jumpingToBottom = true;
+    $('newMsgPill').classList.add('hidden');
+    $('scrollBottomBtn')?.classList.add('hidden');
+    chatScroller.scrollTo({ top: chatScroller.scrollHeight, behavior: 'smooth' });
+    clearTimeout(scrollChatToLatest._timer);
+    scrollChatToLatest._timer = setTimeout(() => {
+      if (!jumpingToBottom) return;
+      jumpingToBottom = false;
+      chatScroller.scrollTop = chatScroller.scrollHeight;
+      state.autoStickBottom = true;
+      syncScrollBottomButton();
+    }, 550);
+    return;
+  }
+  jumpingToBottom = false;
   chatScroller.scrollTop = chatScroller.scrollHeight;
   $('newMsgPill').classList.add('hidden');
+  $('scrollBottomBtn')?.classList.add('hidden');
 }
 
 if (typeof ResizeObserver !== 'undefined') {
   const chatResizeObserver = new ResizeObserver(() => {
+    measureCollapsibleBubbles();
     if (state.autoStickBottom) scrollChatToLatest();
+    syncScrollBottomButton();
   });
   chatResizeObserver.observe($('msgList'));
   chatResizeObserver.observe(chatScroller);
 }
 
-window.scrollToBottomAndHidePill = () => {
+window.scrollToBottomAndHidePill = (smooth = false) => {
   state.autoStickBottom = true;
-  scrollChatToLatest();
+  scrollChatToLatest(Boolean(smooth));
 };
 chatScroller.addEventListener('wheel', (event) => {
-  if (event.deltaY < 0) state.autoStickBottom = false;
+  if (event.deltaY < 0) {
+    jumpingToBottom = false;
+    state.autoStickBottom = false;
+  }
 }, { passive: true });
 let chatTouchY = null;
 chatScroller.addEventListener('touchstart', (event) => {
@@ -4082,12 +4265,26 @@ chatScroller.addEventListener('touchstart', (event) => {
 }, { passive: true });
 chatScroller.addEventListener('touchmove', (event) => {
   const y = event.touches[0]?.clientY;
-  if (y != null && chatTouchY != null && y > chatTouchY) state.autoStickBottom = false;
+  if (y != null && chatTouchY != null && y > chatTouchY) {
+    jumpingToBottom = false;
+    state.autoStickBottom = false;
+  }
   chatTouchY = y ?? null;
 }, { passive: true });
 chatScroller.addEventListener('scroll', () => {
-  state.autoStickBottom = chatScroller.scrollHeight - chatScroller.scrollTop - chatScroller.clientHeight <= 4;
+  const distFromBottom = chatScroller.scrollHeight - chatScroller.scrollTop - chatScroller.clientHeight;
+  if (jumpingToBottom) {
+    if (distFromBottom <= 8) {
+      jumpingToBottom = false;
+      state.autoStickBottom = true;
+      $('newMsgPill').classList.add('hidden');
+      $('scrollBottomBtn')?.classList.add('hidden');
+    }
+    return;
+  }
+  state.autoStickBottom = distFromBottom <= 4;
   if (state.autoStickBottom) $('newMsgPill').classList.add('hidden');
+  syncScrollBottomButton();
 }, { passive: true });
 
 // ===== RIGHT INSPECTOR (Desktop) & MOBILE SHEETS =====

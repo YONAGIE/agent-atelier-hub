@@ -598,3 +598,54 @@ test('Explicit @mention wake rule: unmentioned messages wake 0 AIs; @AI / @所�
   }
 });
 
+test('Human/owner Markdown auto-detection plus collapsible long-bubble & scroll-to-bottom UI markers', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-human-md-'));
+  const srv = await startTestServer(tmpDir, 'md-pass-2026');
+  try {
+    const anon = createJsonClient(srv.baseUrl);
+    const login = await anon('/api/auth/login', { method: 'POST', body: JSON.stringify({ passcode: 'md-pass-2026' }) });
+    const owner = createJsonClient(srv.baseUrl, { Authorization: `Bearer ${login.data.token}` });
+    const grp = await owner('/api/groups', { method: 'POST', body: JSON.stringify({ name: 'MD与折叠测试群', trackTitle: '主线一' }) });
+    const gid = grp.data.meta.id;
+    const gPath = `/api/groups/${encodeURIComponent(gid)}`;
+    const trackId = grp.data.state.tracks[0].id;
+
+    // 1. Owner plain chat stays 'text'
+    const plainRes = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'chat', content: '晚上一起看看进度' }),
+    });
+    assert.equal(plainRes.status, 201);
+    assert.equal(plainRes.data.message.contentFormat, 'text');
+
+    // 2. Owner Markdown message auto-detects as 'markdown'
+    const mdRes = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        trackId,
+        type: 'chat',
+        content: '# 需求清单\n\n- **第一项**：支持 `Markdown` 编译\n- **第二项**：超长气泡自动折叠',
+      }),
+    });
+    assert.equal(mdRes.status, 201);
+    assert.equal(mdRes.data.message.contentFormat, 'markdown');
+
+    // 3. Explicit contentFormat override for human works too
+    const explicitText = await owner(`${gPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ trackId, type: 'chat', content: '**强制纯文本**', contentFormat: 'text' }),
+    });
+    assert.equal(explicitText.status, 201);
+    assert.equal(explicitText.data.message.contentFormat, 'text');
+
+    // 4. Verify UI markers exist in public/index.html
+    const html = fs.readFileSync(path.resolve(__dirname, '../public/index.html'), 'utf8');
+    for (const marker of ['clientLooksLikeMarkdown', 'renderCollapsibleBubbleBody', 'toggleBubbleExpand', 'scrollBottomBtn', 'syncScrollBottomButton']) {
+      assert.ok(html.includes(marker), `public/index.html missing marker: ${marker}`);
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
+

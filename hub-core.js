@@ -485,7 +485,13 @@ function createHub({
   }
 
   function resolveContentFormat(sender, content, requestedFormat) {
-    if (sender.memberId === 'owner' || sender.isHuman || ['human', 'hub'].includes(sender.clientType)) return 'text';
+    if (sender.memberId === 'owner' || sender.isHuman || ['human', 'hub'].includes(sender.clientType)) {
+      if (requestedFormat !== undefined) {
+        if (!CONTENT_FORMATS.has(requestedFormat)) throw new Error('消息格式 contentFormat 只支持 text 或 markdown');
+        return requestedFormat;
+      }
+      return looksLikeMarkdown(content) ? 'markdown' : 'text';
+    }
     if (sender.replyMode === 'chat') return 'text';
     if (sender.replyMode === 'work') return 'markdown';
     if (requestedFormat !== undefined) {
