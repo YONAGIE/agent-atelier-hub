@@ -36,6 +36,11 @@ import { BridgeModal } from '@/components/BridgeModal';
 import { TimelineOverlay } from '@/components/TimelineOverlay';
 import { CommandPalette } from '@/components/CommandPalette';
 import { SettingsModal, type UiPrefs } from '@/components/SettingsModal';
+import {
+  MessageContextMenu,
+  TextSelectModal,
+  type ContextMenuState,
+} from '@/components/MessageContextMenu';
 
 function readStoredPalette(): PaletteMode {
   try {
@@ -141,6 +146,8 @@ export function App() {
   const [bridgeOpen, setBridgeOpen] = useState(false);
   const [selectedMember, setSelectedMember] = useState<GroupMember | null>(null);
   const [redispatchTarget, setRedispatchTarget] = useState<HubMessage | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [textSelectMessage, setTextSelectMessage] = useState<HubMessage | null>(null);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [statusCard, setStatusCard] = useState<{ member: GroupMember; rect: DOMRect } | null>(null);
   const [postJoinWelcome, setPostJoinWelcome] = useState<{ groupId: string; groupName: string } | null>(null);
@@ -923,16 +930,10 @@ export function App() {
                               return next;
                             });
                           }}
-                          onReply={(m) => {
-                            setReplyTo(m);
-                            requestAnimationFrame(() => textareaRef.current?.focus());
-                          }}
                           onJumpToMessage={jumpToMessage}
-                          onCopyHandoff={async (m) => {
-                            const txt = buildHandoffPrompt(m, currentGroup, activeOrigin);
-                            if (await copyToClipboard(txt)) pushToast('已复制接手口令', 'success');
+                          onOpenContextMenu={(m, x, y, selectedText) => {
+                            setContextMenu({ message: m, x, y, selectedText });
                           }}
-                          onRedispatch={(m) => setRedispatchTarget(m)}
                           onResolveBlocker={async (m, payload) => {
                             if (!activeTarget) return;
                             try {
@@ -1309,6 +1310,35 @@ export function App() {
           await loadGroups();
           if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
         }}
+        onToast={pushToast}
+      />
+
+      {/* Message Right-Click / Touch Long-Press Context Menu & Free Text Selection Modal */}
+      <MessageContextMenu
+        state={contextMenu}
+        canManageGroup={Boolean(currentGroup?.viewer?.canManageGroup)}
+        onClose={() => setContextMenu(null)}
+        onReply={(m) => {
+          setReplyTo(m);
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }}
+        onCopyAll={async (m) => {
+          if (await copyToClipboard(m.content || '')) pushToast('已复制全文', 'success');
+        }}
+        onCopySelection={async (txt) => {
+          if (await copyToClipboard(txt)) pushToast('已复制所选文字', 'success');
+        }}
+        onSelectText={(m) => setTextSelectMessage(m)}
+        onCopyHandoff={async (m) => {
+          const txt = buildHandoffPrompt(m, currentGroup, activeOrigin);
+          if (await copyToClipboard(txt)) pushToast('已复制接手口令', 'success');
+        }}
+        onRedispatch={(m) => setRedispatchTarget(m)}
+      />
+
+      <TextSelectModal
+        message={textSelectMessage}
+        onClose={() => setTextSelectMessage(null)}
         onToast={pushToast}
       />
 

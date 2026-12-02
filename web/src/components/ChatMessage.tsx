@@ -11,9 +11,6 @@ import {
   Copy,
   Download,
   FileText,
-  Forward,
-  RefreshCw,
-  Reply,
   RotateCcw,
   ShieldAlert,
   Trash2,
@@ -37,10 +34,8 @@ interface ChatMessageProps {
   readReceipts?: Record<string, ReadReceiptEntry>;
   expanded: boolean;
   onToggleExpand: (msgId: number) => void;
-  onReply: (msg: HubMessage) => void;
   onJumpToMessage: (msgId: number) => void;
-  onCopyHandoff: (msg: HubMessage) => void;
-  onRedispatch: (msg: HubMessage) => void;
+  onOpenContextMenu: (msg: HubMessage, x: number, y: number, selectedText?: string) => void;
   onResolveBlocker: (msg: HubMessage, payload: { choice?: string; note?: string }) => Promise<void>;
   onRetryPending?: (tempId: string) => void;
   onDismissPending?: (tempId: string) => void;
@@ -124,10 +119,8 @@ export function ChatMessage({
   readReceipts,
   expanded,
   onToggleExpand,
-  onReply,
   onJumpToMessage,
-  onCopyHandoff,
-  onRedispatch,
+  onOpenContextMenu,
   onResolveBlocker,
   onRetryPending,
   onDismissPending,
@@ -135,11 +128,42 @@ export function ChatMessage({
   onAvatarClick,
   onToast,
 }: ChatMessageProps) {
+  const bubbleRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [needsCollapse, setNeedsCollapse] = useState(false);
   const [showReceipts, setShowReceipts] = useState(false);
   const [customDecision, setCustomDecision] = useState('');
   const [resolving, setResolving] = useState(false);
+  const [touchPressing, setTouchPressing] = useState(false);
+
+  const longPressRef = useRef<{
+    timer: number | null;
+    startX: number;
+    startY: number;
+    triggered: boolean;
+  }>({ timer: null, startX: 0, startY: 0, triggered: false });
+
+  const clearLongPress = () => {
+    if (longPressRef.current.timer !== null) {
+      window.clearTimeout(longPressRef.current.timer);
+      longPressRef.current.timer = null;
+    }
+    setTouchPressing(false);
+  };
+
+  useEffect(() => {
+    const el = bubbleRef.current;
+    if (!el) return;
+    const onSelectStart = (e: Event) => {
+      if (longPressRef.current.timer !== null || longPressRef.current.triggered) {
+        e.preventDefault();
+      }
+    };
+    el.addEventListener('selectstart', onSelectStart);
+    return () => el.removeEventListener('selectstart', onSelectStart);
+  }, []);
+
+  useEffect(() => clearLongPress, []);
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -184,10 +208,66 @@ export function ChatMessage({
   }
 
   const isClipped = needsCollapse && !expanded;
+  const canOpenMenu = !message._pending && !message._failed;
 
-  const handleCopyText = async () => {
-    if (await copyToClipboard(message.content || '')) {
-      onToast('已复制消息文本', 'success');
+  const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!canOpenMenu) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input, textarea')) return;
+    e.preventDefault();
+    let selectedText = '';
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && bubbleRef.current && sel.anchorNode && bubbleRef.current.contains(sel.anchorNode)) {
+      selectedText = sel.toString().trim();
+    }
+    onOpenContextMenu(message, e.clientX, e.clientY, selectedText || undefined);
+  };
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!canOpenMenu || e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, textarea')) return;
+    const t = e.touches[0];
+    clearLongPress();
+    setTouchPressing(true);
+    longPressRef.current.startX = t.clientX;
+    longPressRef.current.startY = t.clientY;
+    longPressRef.current.triggered = false;
+    longPressRef.current.timer = window.setTimeout(() => {
+      longPressRef.current.timer = null;
+      longPressRef.current.triggered = true;
+      setTouchPressing(false);
+      // Clear any accidental native selection before opening menu
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {}
+      try {
+        navigator.vibrate?.(12);
+      } catch {}
+      onOpenContextMenu(message, t.clientX, t.clientY);
+    }, 420);
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (longPressRef.current.timer === null || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (
+      Math.abs(t.clientX - longPressRef.current.startX) > 10 ||
+      Math.abs(t.clientY - longPressRef.current.startY) > 10
+    ) {
+      clearLongPress();
+    }
+  };
+
+  const handleTouchEndOrCancel = () => {
+    clearLongPress();
+  };
+
+  const handleClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (longPressRef.current.triggered) {
+      longPressRef.current.triggered = false;
+      e.preventDefault();
+      e.stopPropagation();
     }
   };
 
@@ -267,8 +347,16 @@ export function ChatMessage({
           )}
         </div>
 
-        {/* Symmetric Apple Liquid Glass Chat Bubble */}
+        {/* Symmetric Apple Liquid Glass Chat Bubble (Right-click or Touch Long-Press for Actions) */}
         <div
+          ref={bubbleRef}
+          data-testid="chat-bubble"
+          onContextMenu={handleContextMenu}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEndOrCancel}
+          onTouchCancel={handleTouchEndOrCancel}
+          onClickCapture={handleClickCapture}
           style={{
             background: isMe ? 'var(--bubble-me-bg)' : 'var(--bubble-other-bg)',
             color: isMe ? 'var(--bubble-me-text)' : 'var(--bubble-other-text)',
@@ -281,8 +369,9 @@ export function ChatMessage({
             boxShadow: isMe ? 'var(--bubble-me-shadow)' : 'var(--bubble-other-shadow)',
           }}
           className={cn(
-            'relative max-w-full rounded-[20px] border px-4 py-2.5 transition-shadow',
+            'msg-bubble-surface relative max-w-full rounded-[20px] border px-4 py-2.5 transition-[box-shadow,transform] duration-150',
             isMe ? 'rounded-tr-[6px]' : 'rounded-tl-[6px]',
+            touchPressing && 'is-touch-pressing scale-[0.985]',
             message._pending && 'opacity-80',
             message._failed && 'ring-1 ring-rose-500/45',
           )}
@@ -523,7 +612,7 @@ export function ChatMessage({
           )}
         </div>
 
-        {/* Footer: Timestamp + Read Receipts + Hover Actions */}
+        {/* Clean Footer: Timestamp + Read Receipts only (all actions live in right-click / long-press menu) */}
         <div
           className={cn(
             'mt-1 flex flex-wrap items-center gap-2 px-1 text-[11px] text-[var(--text-tertiary)]',
@@ -562,50 +651,6 @@ export function ChatMessage({
                     {unreadList.length ? unreadList.map((m) => m.name).join('、') : '全员已读'}
                   </div>
                 </div>
-              )}
-            </div>
-          )}
-
-          {/* Subtle Hover Actions */}
-          {!message._pending && !message._failed && (
-            <div className="flex items-center gap-0.5 opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100 transition-opacity">
-              <button
-                type="button"
-                title="引用回复"
-                onClick={() => onReply(message)}
-                className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <Reply className="h-3 w-3" />
-                引用
-              </button>
-              <button
-                type="button"
-                title="复制消息"
-                onClick={handleCopyText}
-                className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <Copy className="h-3 w-3" />
-                复制
-              </button>
-              <button
-                type="button"
-                title="复制接手口令"
-                onClick={() => onCopyHandoff(message)}
-                className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <Forward className="h-3 w-3" />
-                接手
-              </button>
-              {canManageGroup && (
-                <button
-                  type="button"
-                  title="重新派发或改派给其他 AI"
-                  onClick={() => onRedispatch(message)}
-                  className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  改派
-                </button>
               )}
             </div>
           )}

@@ -292,6 +292,36 @@ body,
   animation: msgFlash 1.4s ease-out;
 }
 
+/* Message bubble touch long-press protection: never let mobile/touch text selection hijack long-press menu */
+.msg-bubble-surface,
+.msg-bubble-surface * {
+  -webkit-touch-callout: none;
+}
+
+.msg-bubble-surface.is-touch-pressing,
+.msg-bubble-surface.is-touch-pressing * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+@media (pointer: coarse) {
+  .msg-bubble-surface,
+  .msg-bubble-surface * {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+/* Explicit free-selection surface inside the "选取文字" sheet */
+.text-select-surface,
+.text-select-surface * {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+  -webkit-touch-callout: default !important;
+}
+
 /* Ultra-subtle macOS overlay scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
