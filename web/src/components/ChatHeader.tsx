@@ -62,10 +62,10 @@ export const ChatHeader = React.memo(function ChatHeader({
   ];
 
   return (
-    <header className="@container relative z-20 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-glass)] apple-glass">
-      <div className="relative flex h-[56px] items-center justify-between gap-2 px-3 sm:px-4">
+    <header className="@container mobile-safe-top relative z-20 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-glass)] apple-glass">
+      <div className="relative flex h-[52px] sm:h-[56px] items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-4">
         {/* Left: Navigation & Group Identity */}
-        <div className="flex min-w-0 items-center gap-2 z-10">
+        <div className="flex min-w-0 flex-1 items-center gap-1 sm:gap-2 z-10">
           <button
             type="button"
             onClick={onMobileBack}
@@ -86,25 +86,25 @@ export const ChatHeader = React.memo(function ChatHeader({
             </button>
           </Tooltip>
 
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="truncate max-w-[160px] sm:max-w-[210px] text-[15px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h2 className="min-w-0 truncate text-[14.5px] sm:text-[15px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
                 {group.meta.name}
               </h2>
               {group.meta.paused && (
-                <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-amber-600 dark:text-amber-300">
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-amber-500/15 px-1.5 sm:px-2 py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-amber-600 dark:text-amber-300">
                   已暂停
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            <div className="flex items-center gap-1.5 whitespace-nowrap overflow-hidden text-[11px] sm:text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
               <span>{onlineCount} 在线</span>
               {workingCount > 0 && (
-                <>
+                <span className="hidden sm:inline-flex items-center gap-1.5">
                   <span>·</span>
                   <span className="text-[var(--accent)]">{workingCount} 工作中</span>
-                </>
+                </span>
               )}
             </div>
           </div>
@@ -126,19 +126,20 @@ export const ChatHeader = React.memo(function ChatHeader({
         )}
 
         {/* Right: Single #groupStatusBtn + Timeline + Pause + Command + Inspector */}
-        <div className="flex shrink-0 items-center gap-1 z-10">
+        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1 z-10">
           <button
             id="groupStatusBtn"
             type="button"
             onClick={onOpenGroupStatus}
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-3 text-[12px] font-medium text-[var(--text-primary)] transition-colors cursor-pointer"
+            className="inline-flex h-8 shrink-0 items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-2 sm:px-3 text-[11.5px] sm:text-[12px] font-medium text-[var(--text-primary)] transition-colors cursor-pointer"
           >
-            <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
             <span>群状态</span>
             {workingCount > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-sky-600 dark:text-sky-300 tabular-nums">
+              <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-sky-600 dark:text-sky-300 tabular-nums">
                 <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse" />
-                {workingCount} 干活中
+                <span>{workingCount}</span>
+                <span className="hidden sm:inline">干活中</span>
               </span>
             )}
           </button>
@@ -203,14 +204,16 @@ export const ChatHeader = React.memo(function ChatHeader({
 
       {/* Compact Secondary Track Strip when center stage < 820px */}
       {tracks.length > 0 && (
-        <div className="flex @[820px]:hidden items-center justify-center overflow-x-auto border-t border-[var(--border-hairline)] px-3 py-1.5">
-          <LiquidGlassSegmented
-            size="sm"
-            ariaLabel="主线筛选切换"
-            value={selectedTrackId}
-            onChange={onSelectTrack}
-            options={trackOptions}
-          />
+        <div className="no-scrollbar flex @[820px]:hidden items-center overflow-x-auto border-t border-[var(--border-hairline)] px-2.5 py-1.5">
+          <div className="mx-auto w-max">
+            <LiquidGlassSegmented
+              size="sm"
+              ariaLabel="主线筛选切换"
+              value={selectedTrackId}
+              onChange={onSelectTrack}
+              options={trackOptions}
+            />
+          </div>
         </div>
       )}
     </header>

@@ -147,7 +147,7 @@ export function MessageContextMenu({
             exit={{ opacity: 0, scale: 0.95, y: -4 }}
             transition={{ duration: 0.15, ease: APPLE_EASE }}
             style={{ left: pos.left, top: pos.top, boxShadow: 'var(--shadow-popover)' }}
-            className="fixed z-[70] min-w-[186px] rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] apple-glass p-1.5 text-[var(--text-primary)] select-none"
+            className="fixed z-[70] min-w-[186px] max-w-[calc(100vw-24px)] rounded-[16px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass p-1.5 text-[var(--text-primary)] select-none"
           >
             {actions.map((act) => (
               <button

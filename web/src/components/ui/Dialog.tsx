@@ -39,7 +39,7 @@ export function Modal({
                 className="fixed inset-0 z-50 bg-black/28 dark:bg-black/58 backdrop-blur-[4px]"
               />
             </RadixDialog.Overlay>
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 pointer-events-none">
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-6 pointer-events-none">
               <RadixDialog.Content asChild>
                 <motion.div
                   initial={{ opacity: 0, scale: 0.97, y: 10 }}
@@ -48,7 +48,7 @@ export function Modal({
                   transition={{ duration: 0.22, ease: APPLE_EASE }}
                   style={{ boxShadow: 'var(--shadow-modal)' }}
                   className={cn(
-                    'pointer-events-auto relative w-full max-h-[90dvh] flex flex-col rounded-[22px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] apple-glass text-[var(--text-primary)] overflow-hidden focus:outline-none',
+                    'pointer-events-auto relative w-full max-h-[calc(var(--app-vh,100dvh)-20px)] sm:max-h-[90dvh] flex flex-col rounded-[20px] sm:rounded-[22px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass text-[var(--text-primary)] overflow-hidden focus:outline-none',
                     maxWidthClass,
                     contentClassName,
                   )}

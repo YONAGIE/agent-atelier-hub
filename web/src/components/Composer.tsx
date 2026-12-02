@@ -386,7 +386,7 @@ export const Composer = React.memo(
     const canSend = !disabled && !uploading && (Boolean(value.trim()) || pendingAttachments.length > 0);
 
     return (
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-3 sm:px-6 pb-3 sm:pb-4 pt-6 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)]/70 to-transparent">
+      <div className="mobile-safe-bottom pointer-events-none relative shrink-0 md:absolute md:inset-x-0 md:bottom-0 z-20 px-2.5 sm:px-6 pb-2.5 sm:pb-4 pt-1.5 md:pt-6 bg-[var(--bg-canvas-solid)] md:bg-transparent md:bg-gradient-to-t md:from-[var(--bg-canvas)] md:via-[var(--bg-canvas)]/70 md:to-transparent">
         <div className="relative mx-auto max-w-[820px]">
           {/* Floating Jump-to-Bottom Pill */}
           <AnimatePresence>
@@ -403,7 +403,7 @@ export const Composer = React.memo(
                   type="button"
                   onClick={onScrollToBottom}
                   style={{ boxShadow: 'var(--shadow-popover)' }}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-rim)] bg-[var(--bg-elevated)] apple-glass px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-rim)] bg-white/95 dark:bg-[#1c1e27]/95 apple-glass px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors cursor-pointer"
                 >
                   <ArrowDown className="h-3.5 w-3.5 text-[var(--accent)]" />
                   {unreadBelowCount > 0 ? `${unreadBelowCount} 条新消息` : '回到底部'}
@@ -422,16 +422,16 @@ export const Composer = React.memo(
                 exit={{ opacity: 0, y: 6 }}
                 transition={{ duration: 0.15, ease: APPLE_EASE }}
                 style={{ boxShadow: 'var(--shadow-popover)' }}
-                className="pointer-events-auto absolute bottom-full left-0 z-30 mb-2 w-[260px] max-h-[240px] overflow-y-auto rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] apple-glass p-1.5"
+                className="pointer-events-auto absolute bottom-full left-0 z-30 mb-2 w-[260px] max-w-[calc(100vw-24px)] max-h-[220px] sm:max-h-[240px] overflow-y-auto rounded-[16px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass p-1.5"
               >
                 <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-tertiary)]">
-                  点名成员（↑↓ 选择，Enter 确认）
+                  点名成员（点击或 Enter 选择）
                 </div>
                 {mentionCandidates.map((cand, idx) => (
                   <button
                     key={cand.id}
                     type="button"
-                    onMouseDown={(e) => {
+                    onPointerDown={(e) => {
                       e.preventDefault();
                       insertMentionCandidate(cand.name);
                     }}
@@ -518,8 +518,8 @@ export const Composer = React.memo(
                 </div>
               )}
 
-              {/* Row 1: Generous Textarea */}
-              <div className="px-4 pt-3 pb-1.5">
+              {/* Row 1: Generous Textarea (16px on mobile prevents iOS Safari auto-zoom!) */}
+              <div className="px-3.5 sm:px-4 pt-2.5 sm:pt-3 pb-1 sm:pb-1.5">
                 <textarea
                   ref={taRef}
                   rows={1}
@@ -532,9 +532,9 @@ export const Composer = React.memo(
                   placeholder={
                     disabled
                       ? disabledReason || '当前群组已暂停'
-                      : '发消息、@点名某位 AI、或直接粘贴截图（Enter 发送，Shift+Enter 换行）'
+                      : '发消息、@点名 AI 或粘贴截图…'
                   }
-                  className="block w-full resize-none bg-transparent text-[14.2px] leading-[1.58] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] disabled:opacity-60"
+                  className="block w-full resize-none bg-transparent text-[16px] md:text-[14.2px] leading-[1.52] md:leading-[1.58] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] disabled:opacity-60"
                 />
               </div>
 

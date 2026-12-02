@@ -257,13 +257,23 @@ export function SettingsModal({
       hideHeader
       maxWidthClass="max-w-[780px]"
     >
-      <div className="flex min-h-[480px] max-h-[82dvh] flex-col sm:flex-row">
+      <div className="flex min-h-0 max-h-[calc(var(--app-vh,100dvh)-24px)] sm:min-h-[480px] sm:max-h-[82dvh] flex-col sm:flex-row">
         {/* Left Navigation Pane */}
         <div className="shrink-0 border-b sm:border-b-0 sm:border-r border-[var(--border-hairline)] bg-[var(--bg-subtle)]/55 p-3 sm:w-[210px]">
-          <div className="px-2.5 pt-1 pb-2.5 text-[14px] font-semibold tracking-[-0.018em] text-[var(--text-primary)]">
-            偏好设置
+          <div className="flex items-center justify-between gap-2 px-2 pt-0.5 pb-2">
+            <span className="text-[14.5px] font-semibold tracking-[-0.018em] text-[var(--text-primary)]">
+              偏好设置
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenChange(false)}
+              aria-label="关闭设置"
+              className="flex sm:hidden h-7 w-7 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              ×
+            </button>
           </div>
-          <nav className="flex sm:flex-col gap-1 overflow-x-auto">
+          <nav className="no-scrollbar flex sm:flex-col gap-1 overflow-x-auto">
             {navItems
               .filter((x) => x.show)
               .map((item) => (

@@ -286,10 +286,10 @@ export const ChatMessage = React.memo(function ChatMessage({
   // System event pill
   if (message.type === 'system') {
     return (
-      <div data-msg-id={message.id} className="my-2.5 flex justify-center px-4">
-        <div className="inline-flex max-w-[85%] items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-1 text-[11.5px] text-[var(--text-secondary)]">
+      <div data-msg-id={message.id} className="my-2 flex justify-center px-3 sm:px-4">
+        <div className="inline-flex max-w-[92%] sm:max-w-[85%] items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 sm:px-3.5 py-1 text-[11px] sm:text-[11.5px] text-[var(--text-secondary)]">
           <span className="truncate">{message.content}</span>
-          <span className="shrink-0 text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
+          <span className="shrink-0 text-[10px] sm:text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
             {formatTime(message.createdAt)}
           </span>
         </div>
@@ -431,7 +431,7 @@ export const ChatMessage = React.memo(function ChatMessage({
     <div
       data-msg-id={message.id > 0 ? message.id : undefined}
       className={cn(
-        'chat-msg-row group/msg flex w-full gap-2.5 px-4 sm:px-6 py-2',
+        'chat-msg-row group/msg flex w-full max-w-full gap-2 sm:gap-2.5 px-2.5 sm:px-6 py-2',
         isMe ? 'flex-row-reverse' : 'flex-row',
       )}
     >
@@ -456,15 +456,15 @@ export const ChatMessage = React.memo(function ChatMessage({
       </div>
 
       {/* Column */}
-      <div className={cn('flex min-w-0 max-w-[84%] sm:max-w-[74%] flex-col', isMe ? 'items-end' : 'items-start')}>
+      <div className={cn('flex min-w-0 max-w-[85%] sm:max-w-[74%] flex-col', isMe ? 'items-end' : 'items-start')}>
         {/* Header meta */}
         <div
           className={cn(
-            'mb-1 flex flex-wrap items-center gap-1.5 text-[12px]',
+            'mb-1 flex max-w-full flex-wrap items-center gap-1 sm:gap-1.5 text-[11.5px] sm:text-[12px]',
             isMe ? 'flex-row-reverse' : 'flex-row',
           )}
         >
-          <span className="font-semibold text-[var(--text-primary)]">{displayName}</span>
+          <span className="max-w-[160px] sm:max-w-none truncate font-semibold text-[var(--text-primary)]">{displayName}</span>
           {senderMember?.status === 'working' && (
             <span
               title={senderMember.currentTask || '正在执行任务'}
@@ -525,7 +525,7 @@ export const ChatMessage = React.memo(function ChatMessage({
               boxShadow: isMe ? 'var(--bubble-me-shadow)' : 'var(--bubble-other-shadow)',
             }}
             className={cn(
-              'msg-bubble-surface relative max-w-full rounded-[20px] border px-4 py-2.5 transition-[box-shadow,transform] duration-150',
+              'msg-bubble-surface relative max-w-full rounded-[18px] sm:rounded-[20px] border px-3 py-2 sm:px-4 sm:py-2.5 transition-[box-shadow,transform] duration-150',
               isMe ? 'rounded-tr-[6px]' : 'rounded-tl-[6px]',
               touchPressing && 'is-touch-pressing scale-[0.985]',
               message._pending && 'opacity-80',
@@ -652,7 +652,7 @@ export const ChatMessage = React.memo(function ChatMessage({
                         ))}
                       </div>
                     )}
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
                       <input
                         type="text"
                         value={customDecision}
@@ -664,7 +664,7 @@ export const ChatMessage = React.memo(function ChatMessage({
                           }
                         }}
                         placeholder={isCheckpointBlocker ? '输入说明并拍板续批…' : '或输入自定义拍板说明…'}
-                        className="min-w-0 flex-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)]"
+                        className="min-w-[140px] flex-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)]"
                       />
                       <button
                         type="button"
@@ -738,17 +738,17 @@ export const ChatMessage = React.memo(function ChatMessage({
                     <div
                       key={att.id}
                       style={{ boxShadow: 'var(--shadow-card)' }}
-                      className="group/img relative overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
+                      className="group/img relative max-w-full overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
                     >
                       <button
                         type="button"
                         onClick={() => onOpenLightbox(url)}
-                        className="block cursor-zoom-in"
+                        className="block max-w-full cursor-zoom-in"
                       >
                         <img
                           src={url}
                           alt={att.name}
-                          className="max-h-[260px] max-w-[300px] object-cover block"
+                          className="max-h-[240px] sm:max-h-[260px] max-w-full sm:max-w-[300px] object-cover block"
                           loading="lazy"
                         />
                       </button>
@@ -786,13 +786,13 @@ export const ChatMessage = React.memo(function ChatMessage({
                       target="_blank"
                       rel="noopener noreferrer"
                       style={{ boxShadow: 'var(--shadow-card)' }}
-                      className="inline-flex items-center gap-2.5 self-start rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)] hover:border-[var(--accent)]/45 transition-colors"
+                      className="inline-flex max-w-full items-center gap-2.5 self-start rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 sm:px-3.5 py-2 sm:py-2.5 text-[12.5px] text-[var(--text-primary)] hover:border-[var(--accent)]/45 transition-colors"
                     >
                       <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] bg-[var(--accent-soft)] text-[var(--accent)]">
                         <FileText className="h-4 w-4" />
                       </span>
                       <div className="min-w-0">
-                        <div className="max-w-[200px] truncate font-medium">{att.name}</div>
+                        <div className="max-w-[160px] sm:max-w-[200px] truncate font-medium">{att.name}</div>
                         {att.size ? (
                           <div className="text-[11px] text-[var(--text-tertiary)] tabular-nums">{formatBytes(att.size)}</div>
                         ) : null}
@@ -832,7 +832,7 @@ export const ChatMessage = React.memo(function ChatMessage({
                   data-testid="read-receipts-popover"
                   style={{ boxShadow: 'var(--shadow-popover)' }}
                   className={cn(
-                    'absolute bottom-full z-40 mb-1.5 w-[216px] rounded-[14px] border border-[var(--border-subtle)] bg-white/96 dark:bg-[#1c1e27]/96 apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]',
+                    'absolute bottom-full z-40 mb-1.5 w-[216px] max-w-[calc(100vw-28px)] rounded-[14px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]',
                     isMe ? 'right-0' : 'left-0',
                   )}
                 >

@@ -90,13 +90,15 @@ export function MemberStatusPopover({
     };
   }, [member?.memberId, member?.status, member?.lastSeenAt, isHumanMember, groupId, remoteHubId]);
 
-  const cardWidth = 308;
+  const vpW = window.visualViewport?.width || window.innerWidth;
+  const vpH = window.visualViewport?.height || window.innerHeight;
+  const cardWidth = Math.min(308, Math.max(248, vpW - 24));
   const estHeight = 310;
-  let left = 24;
-  let top = 80;
+  let left = 12;
+  let top = 72;
   if (anchorRect) {
-    left = Math.min(window.innerWidth - cardWidth - 16, Math.max(16, anchorRect.left));
-    top = Math.min(window.innerHeight - estHeight - 16, Math.max(16, anchorRect.bottom + 8));
+    left = Math.min(vpW - cardWidth - 12, Math.max(12, anchorRect.left));
+    top = Math.min(vpH - estHeight - 12, Math.max(12, anchorRect.bottom + 8));
   }
 
   const trackTitle = member?.trackId ? tracks.find((t) => t.id === member.trackId)?.title : '';
@@ -133,7 +135,7 @@ export function MemberStatusPopover({
             exit={{ opacity: 0, scale: 0.97, y: -4 }}
             transition={{ duration: 0.16, ease: APPLE_EASE }}
             style={{ left, top, width: cardWidth, boxShadow: 'var(--shadow-popover)' }}
-            className="fixed z-50 rounded-[20px] border border-[var(--border-subtle)] bg-white/96 dark:bg-[#1c1e27]/96 apple-glass p-4 text-[var(--text-primary)] select-text"
+            className="fixed z-50 rounded-[20px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass p-4 text-[var(--text-primary)] select-text"
           >
             {/* Header */}
             <div className="flex items-start gap-3">

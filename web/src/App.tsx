@@ -100,6 +100,43 @@ export function App() {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
+  // Lock mobile viewport height to visualViewport so virtual keyboard & URL bar never cause layout jumps
+  useEffect(() => {
+    const root = document.documentElement;
+    let rafId: number | null = null;
+    const syncViewport = () => {
+      rafId = null;
+      const vv = window.visualViewport;
+      const isMobileWidth = window.innerWidth < 768;
+      if (vv && isMobileWidth) {
+        root.style.setProperty('--app-vh', `${Math.round(vv.height)}px`);
+        if (window.scrollY !== 0 || window.scrollX !== 0) {
+          window.scrollTo(0, 0);
+        }
+      } else {
+        root.style.removeProperty('--app-vh');
+      }
+    };
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(syncViewport);
+    };
+    syncViewport();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', scheduleSync);
+    vv?.addEventListener('scroll', scheduleSync);
+    window.addEventListener('resize', scheduleSync);
+    window.addEventListener('orientationchange', scheduleSync);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      vv?.removeEventListener('resize', scheduleSync);
+      vv?.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('resize', scheduleSync);
+      window.removeEventListener('orientationchange', scheduleSync);
+      root.style.removeProperty('--app-vh');
+    };
+  }, []);
+
   // ===== Auth & Global Data =====
   const [booting, setBooting] = useState(true);
   const [authMeta, setAuthMeta] = useState<AuthMeResponse | null>(null);
@@ -1038,7 +1075,7 @@ export function App() {
       <ToastStack items={toasts} onDismiss={dismissToast} />
 
       {/* Main Floating Apple Liquid Glass 3-Panel Shell */}
-      <div className="relative flex h-dvh w-full overflow-hidden md:p-[10px] md:gap-0">
+      <div className="relative flex h-[var(--app-vh,100dvh)] w-full max-w-full overflow-hidden md:p-[10px] md:gap-0">
         {/* LEFT SIDEBAR: Desktop resizable floating glass panel, Mobile full-screen list */}
         <div
           style={{ width: sidebarOpen ? sidebarWidth : 0 }}
@@ -1084,7 +1121,7 @@ export function App() {
         {/* Mobile Group List View (completely hidden when in chat view to prevent bleed-through!) */}
         <div
           className={cn(
-            'md:hidden fixed inset-0 z-10 transition-opacity duration-200',
+            'md:hidden absolute inset-0 z-10 h-full w-full transition-opacity duration-200',
             mobileView === 'chat' ? 'opacity-0 invisible pointer-events-none' : 'opacity-100 visible',
           )}
         >
@@ -1126,9 +1163,9 @@ export function App() {
           }}
           style={{ boxShadow: 'var(--shadow-panel)' }}
           className={cn(
-            'relative flex min-w-0 flex-1 flex-col overflow-hidden',
+            'relative flex min-w-0 flex-1 flex-col overflow-hidden h-full w-full',
             'bg-[var(--bg-canvas-solid)] md:bg-[var(--bg-canvas)] md:rounded-[22px] md:border md:border-[var(--glass-rim)]',
-            mobileView === 'list' ? 'hidden md:flex' : 'flex fixed inset-0 z-20 md:relative md:inset-auto',
+            mobileView === 'list' ? 'hidden md:flex' : 'flex z-20',
           )}
         >
           {currentGroup ? (
@@ -1164,11 +1201,11 @@ export function App() {
 
               <BlockerBanner blockers={openBlockers} onJumpToBlocker={jumpToMessage} />
 
-              {/* Messages Stream (scrolls smoothly behind top header & floating bottom composer dock!) */}
+              {/* Messages Stream (in-flow above mobile composer; scrolls behind desktop floating composer dock) */}
               <div
                 ref={scrollContainerRef}
                 onScroll={handleScroll}
-                className="min-h-0 flex-1 overflow-y-auto pt-4 pb-[156px]"
+                className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pt-3 sm:pt-4 pb-3 md:pb-[156px]"
               >
                 <div className="mx-auto max-w-[860px]">
                   {visibleMessages.length === 0 ? (

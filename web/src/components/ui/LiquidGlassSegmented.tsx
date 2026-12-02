@@ -321,7 +321,7 @@ export function LiquidGlassSegmented<T extends string>({
             )}
           >
             {opt.dotClass && <span className={cn('h-2 w-2 shrink-0 rounded-full', opt.dotClass)} />}
-            <span className="truncate max-w-[120px]">{opt.label}</span>
+            <span className="truncate max-w-[92px] sm:max-w-[120px]">{opt.label}</span>
             {typeof opt.badge === 'number' && opt.badge > 0 && (
               <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-semibold text-white tabular-nums">
                 {opt.badge}

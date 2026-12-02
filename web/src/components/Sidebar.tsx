@@ -159,7 +159,7 @@ export const Sidebar = React.memo(function Sidebar({
       )}
     >
       {/* Top Brand + New Group */}
-      <div className="flex shrink-0 items-center justify-between gap-2 px-4 pt-4 pb-3">
+      <div className="mobile-safe-top flex shrink-0 items-center justify-between gap-2 px-4 pt-4 pb-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <div
             style={{ background: 'var(--cta-bg)', boxShadow: 'var(--cta-shadow)' }}
@@ -243,7 +243,7 @@ export const Sidebar = React.memo(function Sidebar({
       </div>
 
       {/* Bottom Dock: Draggable Liquid Glass Palette + User Profile */}
-      <div className="shrink-0 border-t border-[var(--border-hairline)] px-3 pt-2.5 pb-3 space-y-2.5">
+      <div className="mobile-safe-bottom shrink-0 border-t border-[var(--border-hairline)] px-3 pt-2.5 pb-3 space-y-2.5">
         <LiquidGlassSegmented
           fullWidth
           size="sm"
