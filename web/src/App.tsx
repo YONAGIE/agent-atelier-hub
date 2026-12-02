@@ -1125,6 +1125,7 @@ export function App() {
                 ref={composerRef}
                 groupId={currentGroup.meta.id}
                 remoteHubId={activeTarget?.remoteHubId}
+                myMemberId={currentGroup.viewer?.memberId}
                 onSend={handleSend}
                 sending={sending}
                 disabled={false}

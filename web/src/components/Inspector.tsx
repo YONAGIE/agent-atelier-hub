@@ -128,17 +128,19 @@ export const Inspector = React.memo(function Inspector({
       </div>
 
       <div className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover/row:opacity-100 focus-within:opacity-100 transition-opacity">
-        <button
-          type="button"
-          title={`@${m.name}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onMentionMember(m.name);
-          }}
-          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
-        >
-          <AtSign className="h-3.5 w-3.5" />
-        </button>
+        {m.memberId !== group.viewer?.memberId && (
+          <button
+            type="button"
+            title={`@${m.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onMentionMember(m.name);
+            }}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
+          >
+            <AtSign className="h-3.5 w-3.5" />
+          </button>
+        )}
         <ChevronRight className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
       </div>
     </div>

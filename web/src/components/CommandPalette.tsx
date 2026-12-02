@@ -103,7 +103,9 @@ export function CommandPalette({
         });
       }
 
-      for (const m of (currentGroup.members || []).filter((x) => x.status !== 'left')) {
+      for (const m of (currentGroup.members || []).filter(
+        (x) => x.status !== 'left' && x.memberId !== currentGroup.viewer?.memberId,
+      )) {
         list.push({
           id: `mem-${m.memberId}`,
           section: '点名成员',

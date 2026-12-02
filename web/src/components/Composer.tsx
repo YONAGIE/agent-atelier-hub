@@ -14,6 +14,7 @@ export interface ComposerHandle {
 interface ComposerProps {
   groupId: string;
   remoteHubId?: string | null;
+  myMemberId?: string | null;
   onSend: (text: string) => void;
   sending?: boolean;
   disabled?: boolean;
@@ -35,6 +36,7 @@ export const Composer = React.memo(
     {
       groupId,
       remoteHubId,
+      myMemberId,
       onSend,
       sending = false,
       disabled = false,
@@ -83,10 +85,18 @@ export const Composer = React.memo(
       clear: () => setValue(''),
     }));
 
-    const activeMembers = members.filter((m) => m.status !== 'left');
-    const mentionCandidates = activeMembers.filter((m) =>
-      mentionQuery ? m.name.toLowerCase().includes(mentionQuery.toLowerCase()) : true,
+    const mentionableMembers = members.filter(
+      (m) => m.status !== 'left' && (!myMemberId || m.memberId !== myMemberId),
     );
+    const mentionCandidates: Array<{ id: string; name: string; member?: GroupMember }> = [
+      ...mentionableMembers
+        .filter((m) => (mentionQuery ? m.name.toLowerCase().includes(mentionQuery.toLowerCase()) : true))
+        .map((m) => ({ id: m.memberId, name: m.name, member: m })),
+      ...(mentionableMembers.length >= 2 &&
+      (!mentionQuery || '所有人'.includes(mentionQuery) || 'all'.includes(mentionQuery.toLowerCase()))
+        ? [{ id: '__all__', name: '所有人' }]
+        : []),
+    ];
 
     // Auto-grow textarea height smoothly up to 160px
     useEffect(() => {
@@ -114,12 +124,12 @@ export const Composer = React.memo(
       }
     };
 
-    const insertMentionCandidate = (member: GroupMember) => {
+    const insertMentionCandidate = (targetName: string) => {
       const ta = taRef.current;
       const pos = ta?.selectionStart ?? value.length;
       const before = value.slice(0, pos);
       const after = value.slice(pos);
-      const replaced = before.replace(/(^|\s)@([^\s@]*)$/, `$1@${member.name} `);
+      const replaced = before.replace(/(^|\s)@([^\s@]*)$/, `$1@${targetName} `);
       const next = replaced + after;
       setValue(next);
       setMentionOpen(false);
@@ -164,7 +174,8 @@ export const Composer = React.memo(
         }
         if (e.key === 'Enter' || e.key === 'Tab') {
           e.preventDefault();
-          insertMentionCandidate(mentionCandidates[mentionIndex] || mentionCandidates[0]);
+          const chosen = mentionCandidates[mentionIndex] || mentionCandidates[0];
+          if (chosen) insertMentionCandidate(chosen.name);
           return;
         }
         if (e.key === 'Escape') {
@@ -251,29 +262,35 @@ export const Composer = React.memo(
                 <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-tertiary)]">
                   点名成员（↑↓ 选择，Enter 确认）
                 </div>
-                {mentionCandidates.map((m, idx) => (
+                {mentionCandidates.map((cand, idx) => (
                   <button
-                    key={m.memberId}
+                    key={cand.id}
                     type="button"
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      insertMentionCandidate(m);
+                      insertMentionCandidate(cand.name);
                     }}
                     className={cn(
                       'flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors cursor-pointer',
                       idx === mentionIndex ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'hover:bg-[var(--bg-hover)]',
                     )}
                   >
-                    <HubAvatar
-                      avatar={m.avatar}
-                      name={m.name}
-                      groupId={groupId}
-                      remoteHubId={remoteHubId}
-                      status={m.status}
-                      size="xs"
-                    />
+                    {cand.member ? (
+                      <HubAvatar
+                        avatar={cand.member.avatar}
+                        name={cand.member.name}
+                        groupId={groupId}
+                        remoteHubId={remoteHubId}
+                        status={cand.member.status}
+                        size="xs"
+                      />
+                    ) : (
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[11px] font-semibold text-[var(--accent)]">
+                        @
+                      </span>
+                    )}
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">{m.name}</div>
+                      <div className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">{cand.name}</div>
                     </div>
                   </button>
                 ))}
