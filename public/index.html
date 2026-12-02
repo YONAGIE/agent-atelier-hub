@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-palette="glass">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
@@ -1499,6 +1499,548 @@
     .tl-body { padding: 12px 12px 24px; }
   }
 
+  /* ===== APPLE LIQUID GLASS STUDIO OVERHAUL (glass | studio | midnight) ===== */
+  :root,
+  [data-palette="glass"] {
+    --app-backdrop:
+      radial-gradient(ellipse 64% 56% at 8% 4%, rgba(125, 196, 255, 0.44), transparent 58%),
+      radial-gradient(ellipse 58% 52% at 92% 8%, rgba(182, 192, 255, 0.40), transparent 56%),
+      radial-gradient(ellipse 54% 48% at 54% 98%, rgba(154, 224, 255, 0.32), transparent 60%),
+      radial-gradient(ellipse 42% 40% at 32% 48%, rgba(255, 255, 255, 0.72), transparent 64%),
+      linear-gradient(155deg, #e7effa 0%, #f3f6fc 48%, #eaf1fa 100%);
+    --bg-app: #eef3fa;
+    --bg-sidebar: rgba(255, 255, 255, 0.58);
+    --bg-canvas: rgba(255, 255, 255, 0.82);
+    --bg-canvas-solid: #f7faff;
+    --bg-card: rgba(255, 255, 255, 0.86);
+    --bg-soft: rgba(255, 255, 255, 0.72);
+    --bg-subtle: rgba(118, 130, 152, 0.10);
+    --bg-hover: rgba(15, 23, 42, 0.048);
+    --bg-glass: rgba(255, 255, 255, 0.62);
+    --glass-rim: rgba(255, 255, 255, 0.90);
+    --border: rgba(15, 23, 42, 0.072);
+    --border-strong: rgba(15, 23, 42, 0.125);
+
+    --text: #1d1d1f;
+    --text-2: #525257;
+    --muted: #6e6e73;
+    --muted-2: #8e8e93;
+
+    --accent: #007aff;
+    --accent-2: #0066d6;
+    --accent-soft: rgba(0, 122, 255, 0.11);
+    --accent-border: rgba(0, 122, 255, 0.24);
+    --accent-grad: linear-gradient(145deg, #5ac8fa 0%, #007aff 58%, #5856d6 100%);
+
+    --bubble-me-bg: linear-gradient(145deg, rgba(0, 122, 255, 0.11) 0%, rgba(90, 200, 250, 0.15) 100%);
+    --bubble-me-text: #1d1d1f;
+    --bubble-me-border: rgba(0, 122, 255, 0.18);
+    --bubble-me-shadow: 0 4px 16px rgba(0, 122, 255, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+    --bubble-me-fade: #ebf5ff;
+    --bubble-other-bg: transparent;
+
+    --cta-bg: linear-gradient(180deg, #2490ff 0%, #007aff 100%);
+    --cta-shadow: 0 3px 12px rgba(0, 122, 255, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.42);
+    --shadow-panel: 0 12px 40px rgba(15, 23, 42, 0.065), 0 1px 3px rgba(15, 23, 42, 0.03), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+    --shadow-dock: 0 10px 32px rgba(15, 23, 42, 0.09), 0 1px 3px rgba(15, 23, 42, 0.04), inset 0 1.5px 0 rgba(255, 255, 255, 0.98);
+    --shadow-sm: 0 3px 12px rgba(15, 23, 42, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    --shadow-md: 0 12px 34px rgba(15, 23, 42, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --shadow-lg: 0 28px 80px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.06);
+  }
+
+  [data-palette="studio"] {
+    --app-backdrop: linear-gradient(180deg, #f2f2f5 0%, #f5f5f7 100%);
+    --bg-app: #f5f5f7;
+    --bg-sidebar: rgba(255, 255, 255, 0.88);
+    --bg-canvas: #ffffff;
+    --bg-canvas-solid: #ffffff;
+    --bg-card: #ffffff;
+    --bg-soft: #f5f5f7;
+    --bg-subtle: #f0f0f5;
+    --bg-hover: rgba(0, 0, 0, 0.04);
+    --bg-glass: rgba(255, 255, 255, 0.86);
+    --glass-rim: rgba(0, 0, 0, 0.07);
+    --border: rgba(0, 0, 0, 0.068);
+    --border-strong: rgba(0, 0, 0, 0.12);
+
+    --text: #1d1d1f;
+    --text-2: #525257;
+    --muted: #6e6e73;
+    --muted-2: #86868b;
+
+    --accent: #0071e3;
+    --accent-2: #0062c4;
+    --accent-soft: rgba(0, 113, 227, 0.09);
+    --accent-border: rgba(0, 113, 227, 0.24);
+    --accent-grad: linear-gradient(145deg, #2997ff 0%, #0071e3 100%);
+
+    --bubble-me-bg: #f5f5f7;
+    --bubble-me-text: #1d1d1f;
+    --bubble-me-border: rgba(0, 0, 0, 0.07);
+    --bubble-me-shadow: 0 1px 3px rgba(0, 0, 0, 0.03), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    --bubble-me-fade: #f5f5f7;
+    --bubble-other-bg: transparent;
+
+    --cta-bg: #1d1d1f;
+    --cta-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+    --shadow-panel: 0 6px 24px rgba(0, 0, 0, 0.045), 0 1px 2px rgba(0, 0, 0, 0.025);
+    --shadow-dock: 0 6px 24px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.03);
+  }
+
+  [data-palette="midnight"],
+  [data-theme="dark"] {
+    --app-backdrop:
+      radial-gradient(ellipse 65% 52% at 12% 0%, rgba(41, 151, 255, 0.20), transparent 60%),
+      radial-gradient(ellipse 60% 50% at 88% 8%, rgba(120, 110, 255, 0.18), transparent 58%),
+      radial-gradient(ellipse 55% 48% at 50% 100%, rgba(56, 189, 248, 0.11), transparent 64%),
+      linear-gradient(160deg, #06070b 0%, #0a0c12 52%, #07080d 100%);
+    --bg-app: #07080d;
+    --bg-sidebar: rgba(24, 26, 33, 0.68);
+    --bg-canvas: rgba(18, 20, 26, 0.80);
+    --bg-canvas-solid: #12141a;
+    --bg-card: rgba(30, 32, 41, 0.88);
+    --bg-soft: rgba(255, 255, 255, 0.05);
+    --bg-subtle: rgba(255, 255, 255, 0.078);
+    --bg-hover: rgba(255, 255, 255, 0.06);
+    --bg-glass: rgba(18, 20, 26, 0.72);
+    --glass-rim: rgba(255, 255, 255, 0.115);
+    --border: rgba(255, 255, 255, 0.085);
+    --border-strong: rgba(255, 255, 255, 0.155);
+
+    --text: #f5f5f7;
+    --text-2: #d1d1d6;
+    --muted: #a1a1a6;
+    --muted-2: #6e6e73;
+
+    --accent: #2997ff;
+    --accent-2: #47a6ff;
+    --accent-soft: rgba(41, 151, 255, 0.16);
+    --accent-border: rgba(41, 151, 255, 0.34);
+    --accent-grad: linear-gradient(145deg, #5ac8fa 0%, #0a84ff 60%, #5e5ce6 100%);
+
+    --bubble-me-bg: linear-gradient(145deg, rgba(41, 151, 255, 0.22) 0%, rgba(94, 92, 230, 0.18) 100%);
+    --bubble-me-text: #f5f5f7;
+    --bubble-me-border: rgba(120, 190, 255, 0.26);
+    --bubble-me-shadow: 0 4px 20px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    --bubble-me-fade: #182334;
+    --bubble-other-bg: transparent;
+
+    --cta-bg: linear-gradient(180deg, #3da2ff 0%, #0a84ff 100%);
+    --cta-shadow: 0 2px 14px rgba(10, 132, 255, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    --shadow-panel: 0 16px 48px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    --shadow-dock: 0 10px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --shadow-md: 0 14px 44px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    --shadow-lg: 0 32px 96px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+
+  html, body { background: var(--app-backdrop); }
+  .login-screen { background: var(--app-backdrop); }
+  .login-card {
+    background: var(--bg-card);
+    backdrop-filter: blur(34px) saturate(190%);
+    -webkit-backdrop-filter: blur(34px) saturate(190%);
+    border: 1px solid var(--glass-rim);
+  }
+
+  /* Desktop Floating 3-Panel Liquid Glass Shell + Draggable Splitters */
+  @media (min-width: 1024px) {
+    .shell {
+      background: var(--app-backdrop);
+      padding: 10px;
+      gap: 0;
+      grid-template-columns:
+        var(--hub-left-column, var(--hub-left-w, 272px))
+        var(--hub-left-split, 10px)
+        minmax(0, 1fr)
+        var(--hub-right-split, 10px)
+        var(--hub-right-column, var(--hub-right-w, 344px));
+    }
+    .shell.sidebar-closed {
+      --hub-left-column: 0px !important;
+      --hub-left-split: 0px !important;
+    }
+    .shell.inspector-closed {
+      --hub-right-column: 0px !important;
+      --hub-right-split: 0px !important;
+      grid-template-columns:
+        var(--hub-left-column, var(--hub-left-w, 272px))
+        var(--hub-left-split, 10px)
+        minmax(0, 1fr)
+        0px
+        0px;
+    }
+    .shell.sidebar-closed > #leftSplitter,
+    .shell.inspector-closed > #rightSplitter {
+      pointer-events: none;
+      opacity: 0;
+    }
+    .sidebar, .stage, .inspector {
+      border-radius: 22px;
+      border: 1px solid var(--glass-rim);
+      backdrop-filter: blur(34px) saturate(190%);
+      -webkit-backdrop-filter: blur(34px) saturate(190%);
+      box-shadow: var(--shadow-panel);
+    }
+    .shell.sidebar-closed > .sidebar,
+    .shell.inspector-closed > .inspector {
+      border-color: transparent;
+      box-shadow: none;
+    }
+    .shell.is-resizing { cursor: col-resize; user-select: none; }
+    .shell.is-resizing .inspector { transition: none; }
+  }
+
+  .panel-splitter {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+    z-index: 18;
+  }
+  @media (min-width: 1024px) { .panel-splitter { display: flex; } }
+  .panel-splitter::after {
+    content: "";
+    width: 3px;
+    height: 36px;
+    border-radius: 999px;
+    background: var(--muted-2);
+    opacity: 0;
+    transition: opacity 0.18s ease, height 0.18s ease, background 0.18s ease;
+  }
+  .panel-splitter:hover::after { opacity: 0.45; }
+  .panel-splitter.is-dragging::after { opacity: 0.92; height: 64px; background: var(--accent); }
+
+  /* Sidebar & Inspector Polish */
+  .side-logo { border-radius: 11px; box-shadow: 0 3px 12px rgba(0, 122, 255, 0.25), inset 0 1px 1px rgba(255, 255, 255, 0.45); }
+  .group-tile { border-radius: 13px; padding: 10px 12px; }
+  .group-tile.active {
+    background: var(--bg-card);
+    border-color: var(--glass-rim);
+    box-shadow: var(--shadow-sm);
+  }
+  .unread-badge { background: var(--accent); }
+  .side-foot {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 11px 12px 12px;
+    background: transparent;
+  }
+  .side-foot-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .app-settings-trigger {
+    width: 100%;
+    max-width: none;
+    justify-content: center;
+    padding: 7px 12px;
+    border-radius: 12px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-xs);
+  }
+
+  /* Draggable Apple Liquid Glass Segmented Lens */
+  .lg-seg {
+    position: relative;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    align-items: center;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05);
+    touch-action: none;
+    user-select: none;
+    cursor: grab;
+  }
+  .lg-seg:active { cursor: grabbing; }
+  .lg-seg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .lg-lens {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    left: 0;
+    border-radius: 999px;
+    pointer-events: none;
+    will-change: transform, width;
+    transition: background 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease, backdrop-filter 0.16s ease;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.96);
+    box-shadow:
+      0 2px 8px rgba(15, 23, 42, 0.08),
+      0 0.5px 1px rgba(15, 23, 42, 0.05),
+      inset 0 1px 0 rgba(255, 255, 255, 1);
+    z-index: 1;
+  }
+  .lg-lens.is-lifted {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.46) 0%, rgba(255, 255, 255, 0.16) 52%, rgba(210, 234, 255, 0.28) 100%);
+    backdrop-filter: blur(0.6px) brightness(1.06) contrast(1.06) saturate(1.95);
+    -webkit-backdrop-filter: blur(0.6px) brightness(1.06) contrast(1.06) saturate(1.95);
+    border: 1px solid rgba(255, 255, 255, 0.95);
+    box-shadow:
+      0 8px 22px rgba(15, 23, 42, 0.14),
+      0 2px 6px rgba(0, 122, 255, 0.14),
+      inset 0 1.5px 1.5px rgba(255, 255, 255, 1),
+      inset 0 -1.5px 2px rgba(0, 122, 255, 0.24),
+      inset 1px 0 1px rgba(255, 255, 255, 0.72),
+      inset -1px 0 1px rgba(255, 255, 255, 0.72);
+    z-index: 3;
+  }
+  [data-theme="dark"] .lg-lens {
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.20);
+  }
+  [data-theme="dark"] .lg-lens.is-lifted {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.26) 0%, rgba(255, 255, 255, 0.08) 52%, rgba(41, 151, 255, 0.20) 100%);
+    backdrop-filter: blur(1px) brightness(1.14) saturate(1.85);
+    -webkit-backdrop-filter: blur(1px) brightness(1.14) saturate(1.85);
+    border: 1px solid rgba(255, 255, 255, 0.32);
+    box-shadow:
+      0 10px 28px rgba(0, 0, 0, 0.48),
+      0 0 14px rgba(41, 151, 255, 0.24),
+      inset 0 1.5px 1.5px rgba(255, 255, 255, 0.42),
+      inset 0 -1.5px 2px rgba(41, 151, 255, 0.32);
+  }
+  .lg-seg-btn {
+    position: relative;
+    z-index: 2;
+    border: 0;
+    background: transparent;
+    padding: 5px 8px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted);
+    cursor: inherit;
+    white-space: nowrap;
+    transition: color 0.15s ease, transform 0.15s ease;
+  }
+  .lg-seg-btn.is-active { color: var(--text); font-weight: 600; }
+  .lg-seg.is-lifted .lg-seg-btn.is-active { transform: scale(1.03); }
+  .lg-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .lg-dot.glass { background: linear-gradient(135deg, #5ac8fa, #007aff); }
+  .lg-dot.studio { background: #d1d1d6; }
+  .lg-dot.midnight { background: linear-gradient(135deg, #2c2c2e, #0a84ff); }
+
+  /* Pass-Through Translucent Stage Header & Floating Liquid Glass Composer Dock */
+  .stage-header {
+    background: var(--bg-glass);
+    backdrop-filter: blur(32px) saturate(190%);
+    -webkit-backdrop-filter: blur(32px) saturate(190%);
+    padding: 10px 16px 9px;
+  }
+  .chat-scroll {
+    padding: 16px 20px 116px;
+  }
+  .chat-inner { max-width: 760px; }
+  .composer-dock {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    background: transparent;
+    border-top: none;
+    padding: 8px 18px calc(14px + env(safe-area-inset-bottom));
+    pointer-events: none;
+  }
+  .composer-shell {
+    max-width: 760px;
+    pointer-events: auto;
+  }
+  .composer-pill {
+    position: relative;
+    overflow: hidden;
+    background: var(--bg-card);
+    backdrop-filter: blur(34px) saturate(190%);
+    -webkit-backdrop-filter: blur(34px) saturate(190%);
+    border: 1px solid var(--glass-rim);
+    border-radius: 24px;
+    padding: 6px 7px 6px 9px;
+    box-shadow: var(--shadow-dock);
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+  }
+  .composer-pill::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.28s ease;
+    background: radial-gradient(240px circle at var(--glare-x, 50%) var(--glare-y, 0%), rgba(255, 255, 255, 0.36), transparent 65%);
+  }
+  [data-theme="dark"] .composer-pill::before {
+    background: radial-gradient(240px circle at var(--glare-x, 50%) var(--glare-y, 0%), rgba(160, 210, 255, 0.12), transparent 65%);
+  }
+  .composer-pill:hover::before { opacity: 1; }
+  .composer-pill:focus-within {
+    background: var(--bg-card);
+    border-color: var(--accent-border);
+    box-shadow: var(--shadow-dock), 0 0 0 4px var(--accent-soft);
+  }
+  .composer-pill textarea:focus-visible { outline: none; }
+  .send-circle {
+    background: var(--cta-bg);
+    box-shadow: var(--cta-shadow);
+    width: 34px;
+    height: 34px;
+  }
+  .scroll-bottom-btn, .new-msg-pill {
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    background: var(--bg-card);
+    border: 1px solid var(--glass-rim);
+    box-shadow: var(--shadow-md);
+  }
+  .new-msg-pill { bottom: 90px; }
+
+  /* Serene Borderless AI Messages + Airy Apple Ice-Blue Glass Owner Bubbles */
+  .msg-row:not(.me) .bubble:not(.blocker):not(.deliverable):not(.review_pass):not(.review_reject):not(.decision) {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    padding: 2px 2px 4px;
+    --bubble-fade-bg: var(--bg-canvas-solid);
+  }
+  .msg-row.me .bubble {
+    background: var(--bubble-me-bg);
+    color: var(--bubble-me-text);
+    border: 1px solid var(--bubble-me-border);
+    border-radius: 20px;
+    border-top-right-radius: 6px;
+    padding: 10px 15px;
+    box-shadow: var(--bubble-me-shadow);
+    --bubble-fade-bg: var(--bubble-me-fade);
+  }
+  .msg-row.me .bubble-markdown {
+    --md-tint: rgba(0, 122, 255, 0.08);
+    --md-code-bg: rgba(15, 23, 42, 0.065);
+    --md-code-border: rgba(15, 23, 42, 0.10);
+    --md-code-text: var(--text);
+    --md-quote-bg: rgba(0, 122, 255, 0.06);
+    --md-quote-bar: var(--accent);
+    --md-quote-text: var(--text-2);
+    --md-marker: var(--muted);
+    --md-link: var(--accent);
+  }
+  [data-theme="dark"] .msg-row.me .bubble-markdown {
+    --md-tint: rgba(255, 255, 255, 0.10);
+    --md-code-bg: rgba(255, 255, 255, 0.12);
+    --md-code-border: rgba(255, 255, 255, 0.18);
+    --md-code-text: #f5f5f7;
+    --md-quote-bg: rgba(255, 255, 255, 0.08);
+    --md-quote-bar: rgba(120, 190, 255, 0.78);
+    --md-quote-text: rgba(245, 245, 247, 0.9);
+    --md-marker: rgba(245, 245, 247, 0.72);
+    --md-link: #7cc4ff;
+  }
+  .msg-row.me .bubble-clip-wrap.is-collapsible .bubble-expand-btn {
+    background: var(--bg-subtle);
+    border-color: var(--border-strong);
+    color: var(--accent);
+  }
+  .msg-row.me .bubble-clip-wrap.is-collapsible .bubble-expand-btn:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+  .msg-row.me .bubble-markdown .md-code-block {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-xs);
+  }
+  .att-file-card, .att-img-card, .card, .modal {
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+  }
+  .modal {
+    border-radius: 22px;
+    border: 1px solid var(--glass-rim);
+  }
+
+  /* Zero-Pill Breathable Apple Member List */
+  .insp-head { background: transparent; border-bottom: 1px solid var(--border); }
+  .mem-row {
+    border: 1px solid transparent;
+    background: transparent;
+    border-radius: 14px;
+    padding: 9px 10px;
+    margin-bottom: 4px;
+    transition: background 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+  }
+  .mem-row:hover {
+    background: var(--bg-card);
+    border-color: var(--border);
+    box-shadow: var(--shadow-xs);
+  }
+  .team-member-title { margin-bottom: 2px; }
+  .team-member-subline {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.4;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .team-member-remark {
+    font-size: 12px;
+    color: var(--text-2);
+    margin-top: 3px;
+    line-height: 1.45;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .team-member-dot-warn {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--amber);
+    margin-left: 5px;
+    vertical-align: middle;
+  }
+  .team-member-actions { margin-top: 6px; gap: 5px; }
+  .team-member-actions .btn.sm {
+    padding: 3px 9px;
+    font-size: 11.5px;
+    border-radius: 999px;
+  }
+  @media (min-width: 1024px) {
+    .mem-row .team-member-actions {
+      opacity: 0.76;
+      transition: opacity 0.16s ease;
+    }
+    .mem-row:hover .team-member-actions,
+    .mem-row:focus-within .team-member-actions {
+      opacity: 1;
+    }
+  }
+
+  @media (max-width: 1023px) {
+    .chat-scroll { padding: 12px 12px 106px; }
+    .composer-dock { padding: 6px 10px calc(10px + env(safe-area-inset-bottom)); }
+    .sidebar, .stage { border-radius: 0; border: none; box-shadow: none; }
+    .stage { background: var(--bg-canvas-solid); }
+    .shell.mobile-in-chat .sidebar { opacity: 0; visibility: hidden; }
+    .modal { border-radius: 24px 24px 0 0; }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
@@ -1569,9 +2111,19 @@
     <div class="group-list scroll" id="groupList"></div>
 
     <div class="side-foot">
-      <button type="button" class="app-settings-trigger" id="appSettingsBtn" aria-haspopup="dialog">设置</button>
+      <div class="lg-seg" id="paletteLiquidSeg" role="tablist" aria-label="外观材质切换（支持拖拽液态玻璃滑块）" tabindex="0">
+        <div class="lg-lens" aria-hidden="true"></div>
+        <button type="button" class="lg-seg-btn" role="tab" data-lg-val="glass" aria-selected="true"><span class="lg-dot glass"></span><span>液态</span></button>
+        <button type="button" class="lg-seg-btn" role="tab" data-lg-val="studio" aria-selected="false"><span class="lg-dot studio"></span><span>纯白</span></button>
+        <button type="button" class="lg-seg-btn" role="tab" data-lg-val="midnight" aria-selected="false"><span class="lg-dot midnight"></span><span>深空</span></button>
+      </div>
+      <div class="side-foot-row">
+        <button type="button" class="app-settings-trigger" id="appSettingsBtn" aria-haspopup="dialog">设置</button>
+      </div>
     </div>
   </aside>
+
+  <div class="panel-splitter" id="leftSplitter" role="separator" aria-orientation="vertical" aria-label="拖动调整左侧栏宽度"></div>
 
   <!-- Center Stage: Active Group Chat & Multi-Track Control -->
   <main class="stage" id="chatStage">
@@ -1626,6 +2178,8 @@
     <!-- Expandable Full-Stage Visual Timeline Overlay (preserves chat scroll & draft) -->
     <section id="timelineOverlay" class="timeline-overlay hidden" role="region" aria-label="群时间线视图"></section>
   </main>
+
+  <div class="panel-splitter" id="rightSplitter" role="separator" aria-orientation="vertical" aria-label="拖动调整右侧栏宽度"></div>
 
   <!-- Right Inspector Panel (Desktop) -->
   <aside class="inspector" id="groupInspector">
@@ -1907,14 +2461,338 @@ window.toggleBubbleExpand = (expandKey, btn) => {
 
 function esc(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 
-// Apply theme
-function applyTheme(t) {
-  state.theme = t;
-  document.documentElement.setAttribute('data-theme', t);
-  localStorage.setItem('hub_theme', t);
-  if ($('themeToggleBtn')) $('themeToggleBtn').innerHTML = t === 'dark' ? ICONS.sun : ICONS.moon;
+// Apply Apple Liquid Glass Palette (glass | studio | midnight) + legacy light/dark compatibility
+let paletteSegController = null;
+function resolveInitialPalette() {
+  const saved = localStorage.getItem('hub_palette');
+  if (saved === 'glass' || saved === 'studio' || saved === 'midnight') return saved;
+  return state.theme === 'dark' ? 'midnight' : 'glass';
 }
-applyTheme(state.theme);
+state.palette = resolveInitialPalette();
+
+function applyPalette(p) {
+  const clean = (p === 'studio' || p === 'midnight') ? p : 'glass';
+  const theme = clean === 'midnight' ? 'dark' : 'light';
+  state.palette = clean;
+  state.theme = theme;
+  document.documentElement.setAttribute('data-palette', clean);
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem('hub_palette', clean);
+  localStorage.setItem('hub_theme', theme);
+  if ($('themeToggleBtn')) $('themeToggleBtn').innerHTML = theme === 'dark' ? ICONS.sun : ICONS.moon;
+  paletteSegController?.sync(clean);
+}
+function applyTheme(t) {
+  applyPalette(t === 'dark' ? 'midnight' : (state.palette === 'studio' ? 'studio' : 'glass'));
+}
+
+/**
+ * Draggable Apple Liquid Glass Segmented Lens Controller:
+ * Pointer Capture + mid-flight takeover + rubber-band overscroll + velocity stretch + lifted refractive glass droplet.
+ */
+function initLiquidGlassSegmented(trackEl, { getValue, onChange }) {
+  if (!trackEl) return null;
+  const lens = trackEl.querySelector('.lg-lens');
+  const btns = [...trackEl.querySelectorAll('.lg-seg-btn')];
+  if (!lens || !btns.length) return null;
+
+  const reducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let metrics = [];
+  let curX = 0;
+  let curW = 0;
+  let targetX = 0;
+  let targetW = 0;
+  let velX = 0;
+  let rafId = null;
+  let isPressed = false;
+  let isDragging = false;
+  let previewIdx = null;
+  let drag = { active: false, pointerId: null, startX: 0, startLensX: 0, lastX: 0, lastT: 0, moved: false, downIdx: 0, instVel: 0 };
+
+  function activeIdx() {
+    const val = getValue();
+    const idx = btns.findIndex((b) => b.dataset.lgVal === val);
+    return idx >= 0 ? idx : 0;
+  }
+
+  function paintActiveLabels(idx) {
+    btns.forEach((b, i) => {
+      b.classList.toggle('is-active', i === idx);
+      b.setAttribute('aria-selected', b.dataset.lgVal === getValue() ? 'true' : 'false');
+    });
+  }
+
+  function applyLensTransform() {
+    const lifted = isPressed || isDragging;
+    let sx = 1;
+    let sy = 1;
+    if (lifted && !reducedMotion()) {
+      const speed = Math.min(1, Math.abs(drag.instVel) / 1200);
+      sx = 1.05 + speed * 0.09;
+      sy = 1.07 - speed * 0.06;
+    }
+    lens.style.width = `${Math.max(24, curW)}px`;
+    lens.style.transform = `translate3d(${curX.toFixed(2)}px, 0, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
+    lens.classList.toggle('is-lifted', lifted);
+    trackEl.classList.toggle('is-lifted', lifted);
+  }
+
+  function stepSpring() {
+    rafId = null;
+    if (isDragging) {
+      applyLensTransform();
+      return;
+    }
+    if (reducedMotion()) {
+      curX = targetX;
+      curW = targetW;
+      velX = 0;
+      applyLensTransform();
+      return;
+    }
+    // Critically crisp spring physics (~60fps)
+    const stiffness = 0.24;
+    const damping = 0.68;
+    const force = (targetX - curX) * stiffness;
+    velX = (velX + force) * damping;
+    curX += velX;
+    curW += (targetW - curW) * 0.28;
+    applyLensTransform();
+    if (Math.abs(targetX - curX) > 0.2 || Math.abs(velX) > 0.15 || Math.abs(targetW - curW) > 0.2) {
+      rafId = requestAnimationFrame(stepSpring);
+    } else {
+      curX = targetX;
+      curW = targetW;
+      velX = 0;
+      applyLensTransform();
+    }
+  }
+
+  function kickSpring() {
+    if (!rafId) rafId = requestAnimationFrame(stepSpring);
+  }
+
+  function measure(jump = false) {
+    const tr = trackEl.getBoundingClientRect();
+    if (!tr.width) return;
+    metrics = btns.map((b) => {
+      const r = b.getBoundingClientRect();
+      return { left: r.left - tr.left, width: r.width };
+    });
+    const idx = previewIdx !== null ? previewIdx : activeIdx();
+    const m = metrics[idx] || metrics[0];
+    if (!m) return;
+    targetX = m.left;
+    targetW = m.width;
+    if (jump || curW === 0) {
+      curX = m.left;
+      curW = m.width;
+      velX = 0;
+      applyLensTransform();
+    } else {
+      kickSpring();
+    }
+    paintActiveLabels(idx);
+  }
+
+  function nearestIdx(left, width) {
+    const center = left + width / 2;
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < metrics.length; i++) {
+      const c = metrics[i].left + metrics[i].width / 2;
+      const d = Math.abs(center - c);
+      if (d < bestDist) { bestDist = d; best = i; }
+    }
+    return best;
+  }
+
+  function rubberBand(val, min, max) {
+    if (val < min) return min - (min - val) * 0.24;
+    if (val > max) return max + (val - max) * 0.24;
+    return val;
+  }
+
+  trackEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    measure(false);
+    if (!metrics.length) return;
+    trackEl.setPointerCapture(e.pointerId);
+    const tr = trackEl.getBoundingClientRect();
+    const relX = e.clientX - tr.left;
+    let downIdx = activeIdx();
+    for (let i = 0; i < metrics.length; i++) {
+      if (relX >= metrics[i].left && relX <= metrics[i].left + metrics[i].width) { downIdx = i; break; }
+    }
+    const insideLens = relX >= curX - 6 && relX <= curX + curW + 6;
+    const minL = metrics[0].left;
+    const last = metrics[metrics.length - 1];
+    const startLensX = insideLens
+      ? curX
+      : Math.max(minL, Math.min(last.left + last.width - metrics[downIdx].width, relX - metrics[downIdx].width / 2));
+
+    drag = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startLensX,
+      lastX: e.clientX,
+      lastT: performance.now(),
+      moved: false,
+      downIdx,
+      instVel: 0,
+    };
+    isPressed = true;
+    previewIdx = insideLens ? activeIdx() : downIdx;
+    paintActiveLabels(previewIdx);
+    applyLensTransform();
+  });
+
+  trackEl.addEventListener('pointermove', (e) => {
+    if (!drag.active || drag.pointerId !== e.pointerId || !metrics.length) return;
+    const dx = e.clientX - drag.startX;
+    if (!drag.moved && Math.abs(dx) > 4) {
+      drag.moved = true;
+      isDragging = true;
+    }
+    if (drag.moved) {
+      const now = performance.now();
+      const dt = Math.max(8, now - drag.lastT);
+      drag.instVel = ((e.clientX - drag.lastX) / dt) * 1000;
+      drag.lastX = e.clientX;
+      drag.lastT = now;
+
+      const minL = metrics[0].left;
+      const last = metrics[metrics.length - 1];
+      const maxL = last.left + last.width - curW;
+      curX = rubberBand(drag.startLensX + dx, minL, maxL);
+      const near = nearestIdx(curX, curW);
+      curW += (metrics[near].width - curW) * 0.35;
+      previewIdx = near;
+      paintActiveLabels(near);
+      applyLensTransform();
+    }
+  });
+
+  function finishDrag(e, cancelled) {
+    if (!drag.active || drag.pointerId !== e.pointerId) return;
+    drag.active = false;
+    drag.pointerId = null;
+    if (trackEl.hasPointerCapture(e.pointerId)) trackEl.releasePointerCapture(e.pointerId);
+    const wasMoved = drag.moved;
+    const downIdx = drag.downIdx;
+    drag.instVel = 0;
+    isPressed = false;
+    isDragging = false;
+    previewIdx = null;
+    if (!cancelled && metrics.length) {
+      const finalIdx = wasMoved ? nearestIdx(curX, curW) : downIdx;
+      const targetBtn = btns[finalIdx];
+      targetX = metrics[finalIdx].left;
+      targetW = metrics[finalIdx].width;
+      paintActiveLabels(finalIdx);
+      if (targetBtn && targetBtn.dataset.lgVal !== getValue()) {
+        onChange(targetBtn.dataset.lgVal);
+      }
+    } else if (metrics.length) {
+      const idx = activeIdx();
+      targetX = metrics[idx].left;
+      targetW = metrics[idx].width;
+      paintActiveLabels(idx);
+    }
+    kickSpring();
+  }
+
+  trackEl.addEventListener('pointerup', (e) => finishDrag(e, false));
+  trackEl.addEventListener('pointercancel', (e) => finishDrag(e, true));
+  trackEl.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const idx = activeIdx();
+    const next = e.key === 'ArrowRight' ? (idx + 1) % btns.length : (idx - 1 + btns.length) % btns.length;
+    onChange(btns[next].dataset.lgVal);
+  });
+
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => measure(false)).observe(trackEl);
+  }
+  requestAnimationFrame(() => measure(true));
+
+  return {
+    sync() {
+      measure(false);
+    },
+  };
+}
+
+paletteSegController = initLiquidGlassSegmented($('paletteLiquidSeg'), {
+  getValue: () => state.palette,
+  onChange: (val) => applyPalette(val),
+});
+applyPalette(state.palette);
+
+// Pointer-tracking subtle specular glare on Liquid Glass composer pill
+const composerPillEl = document.querySelector('.composer-pill');
+if (composerPillEl) {
+  composerPillEl.addEventListener('pointermove', (e) => {
+    const r = composerPillEl.getBoundingClientRect();
+    composerPillEl.style.setProperty('--glare-x', `${(e.clientX - r.left).toFixed(1)}px`);
+    composerPillEl.style.setProperty('--glare-y', `${(e.clientY - r.top).toFixed(1)}px`);
+  });
+}
+
+// Draggable Desktop Glass Panel Resize Splitters
+(function initGlassPanelSplitters() {
+  const shell = $('studioShell');
+  const leftSplit = $('leftSplitter');
+  const rightSplit = $('rightSplitter');
+  if (!shell) return;
+
+  const savedLeft = Number(localStorage.getItem('hub_left_col') || 0);
+  const savedRight = Number(localStorage.getItem('hub_right_col') || 0);
+  if (savedLeft >= 220 && savedLeft <= 340) shell.style.setProperty('--hub-left-w', `${savedLeft}px`);
+  if (savedRight >= 280 && savedRight <= 440) shell.style.setProperty('--hub-right-w', `${savedRight}px`);
+
+  function bindSplitter(el, side) {
+    if (!el) return;
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || window.innerWidth < 1024) return;
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      const startX = e.clientX;
+      const pane = side === 'left' ? $('groupSidebar') : $('groupInspector');
+      const initialW = pane ? pane.getBoundingClientRect().width : (side === 'left' ? 272 : 344);
+      el.classList.add('is-dragging');
+      shell.classList.add('is-resizing');
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX;
+        if (side === 'left') {
+          const next = Math.max(220, Math.min(340, Math.round(initialW + dx)));
+          shell.style.setProperty('--hub-left-w', `${next}px`);
+        } else {
+          const next = Math.max(280, Math.min(440, Math.round(initialW - dx)));
+          shell.style.setProperty('--hub-right-w', `${next}px`);
+        }
+      };
+      const onUp = () => {
+        el.classList.remove('is-dragging');
+        shell.classList.remove('is-resizing');
+        const finalW = pane ? Math.round(pane.getBoundingClientRect().width) : 0;
+        if (side === 'left' && finalW >= 220) localStorage.setItem('hub_left_col', String(finalW));
+        if (side === 'right' && finalW >= 280) localStorage.setItem('hub_right_col', String(finalW));
+        el.removeEventListener('pointermove', onMove);
+        el.removeEventListener('pointerup', onUp);
+        el.removeEventListener('pointercancel', onUp);
+      };
+      el.addEventListener('pointermove', onMove);
+      el.addEventListener('pointerup', onUp);
+      el.addEventListener('pointercancel', onUp);
+    });
+  }
+  bindSplitter(leftSplit, 'left');
+  bindSplitter(rightSplit, 'right');
+})();
 
 // Mount icons
 $('loginLogo').innerHTML = ICONS.logo;
@@ -4995,21 +5873,28 @@ function renderTeamInspectorHtml({ includeSummaryBar = false } = {}) {
         const aiOwnerName = isAiMem ? resolveAiOwnerName(m, g.members) : '';
         const status = m.status === 'working' || m.status === 'offline' ? m.status : 'online';
         const label = { working: '干活中', offline: '离线', online: '在线' }[status];
+        const metaParts = [];
+        if (m.memberId === 'owner') metaParts.push('超级管理员');
+        else if (isHumanMem) metaParts.push(m.isGroupAdmin ? '群管理员' : '真人');
+        if (isAiMem) {
+          const roleLabels = (m.roles || []).map((r) => state.roles[r]?.label || r).filter(Boolean);
+          if (roleLabels.length) metaParts.push(roleLabels.join(' · '));
+          metaParts.push(trk ? trk.title : '待分配');
+          if (aiOwnerName) metaParts.push(`${aiOwnerName} 的 AI`);
+          if (m.bridge?.reportedVersion) metaParts.push(`v${m.bridge.reportedVersion}`);
+          else if (m.bridge?.status === 'legacy') metaParts.push('旧版桥接');
+        }
+        const bridgeNeedsAttention = Boolean(isAiMem && m.bridge && ['outdated', 'failed', 'legacy'].includes(m.bridge.status));
         return `
           <div class="mem-row">
             ${renderMemberAvatar(m.avatar, state.currentGroupId, m)}
             <div style="flex:1;min-width:0">
-              <div class="team-member-title"><b>${esc(m.name)}</b><span class="team-member-status" data-status="${status}">${label}</span></div>
-              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-                ${m.memberId === 'owner' ? `<span class="chip accent" style="padding:1px 6px;font-size:10px">超级管理员</span>` : ''}
-                ${isHumanMem && m.isGroupAdmin ? `<span class="chip amber" style="padding:1px 6px;font-size:10px">群管理员</span>` : ''}
-                ${isHumanMem && !m.isGroupAdmin ? `<span class="chip emerald" style="padding:1px 6px;font-size:10px">真人</span>` : ''}
-                ${isAiMem ? m.roles.map((r) => `<span class="chip ${r === 'reviewer' ? 'amber' : r === 'worker' ? 'accent' : ''}" style="padding:1px 6px;font-size:10px">${esc(state.roles[r]?.label || r)}</span>`).join('') : ''}
-                ${isAiMem ? `<span class="chip" style="padding:1px 6px;font-size:10px">${trk ? esc(trk.title) : '待分配'}</span>` : ''}
-                ${aiOwnerName ? `<span class="chip emerald" style="padding:1px 6px;font-size:10px">${esc(aiOwnerName)} 的 AI</span>` : ''}
-                ${isAiMem && m.bridge ? formatBridgeStatusChip(m.bridge) : ''}
+              <div class="team-member-title">
+                <b>${esc(m.name)}${bridgeNeedsAttention ? '<span class="team-member-dot-warn" title="桥接可升级或需关注"></span>' : ''}</b>
+                <span class="team-member-status" data-status="${status}">${label}</span>
               </div>
-              <div style="font-size:12px;color:var(--text-2);margin-top:4px">${esc(m.remark || '未填写分工备注')}</div>
+              <div class="team-member-subline" title="${esc(metaParts.join(' · '))}">${esc(metaParts.join(' · '))}</div>
+              ${m.remark ? `<div class="team-member-remark">${esc(m.remark)}</div>` : ''}
               ${status === 'working' && m.currentTask ? `<div class="team-member-task">当前任务：${esc(m.currentTask)}</div>` : ''}
               <div class="team-member-actions">
                 ${canEditMember(m) ? `<button type="button" class="btn sm secondary" onclick="openEditMemberModal('${esc(m.memberId)}')">${m.memberId === state.myMemberId ? '我的资料' : '成员设置'}</button>` : ''}
