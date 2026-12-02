@@ -1,7 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
 import rehypeHighlight from 'rehype-highlight';
+import { preprocessLatexDelimiters, renderPlainTextWithMathAndLinks } from '@/lib/math';
 import {
   AlertTriangle,
   Check,
@@ -115,32 +118,8 @@ const TYPE_META: Record<string, { label: string; tone: string; icon?: React.Reac
   decision: { label: '群主拍板', tone: 'bg-indigo-500/14 text-indigo-600 dark:text-indigo-300' },
 };
 
-const REMARK_PLUGINS = [remarkGfm];
-const REHYPE_PLUGINS = [rehypeHighlight];
-
-const URL_SPLIT_RE = /(https?:\/\/[^\s<>()[\]"']+)/g;
-const TRAILING_PUNCT_RE = /[.,;:!?。，、；：！？）》】」』]+$/;
-
-function renderPlainTextWithLinks(text: string): React.ReactNode {
-  if (!text || !text.includes('http')) return text;
-  const parts = text.split(URL_SPLIT_RE);
-  if (parts.length <= 1) return text;
-  return parts.map((part, idx) => {
-    if (idx % 2 === 1 && /^https?:\/\//i.test(part)) {
-      const cleanUrl = part.replace(TRAILING_PUNCT_RE, '');
-      const trailing = part.slice(cleanUrl.length);
-      return (
-        <React.Fragment key={idx}>
-          <a href={cleanUrl} target="_blank" rel="noopener noreferrer">
-            {cleanUrl}
-          </a>
-          {trailing}
-        </React.Fragment>
-      );
-    }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
-  });
-}
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS = [[rehypeKatex, { throwOnError: false, strict: 'ignore' }], rehypeHighlight] as const;
 
 const MarkdownContent = React.memo(function MarkdownContent({
   content,
@@ -151,6 +130,11 @@ const MarkdownContent = React.memo(function MarkdownContent({
   contentFormat?: 'markdown' | 'text';
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
+  const preparedMarkdown = useMemo(
+    () => (contentFormat === 'text' ? content : preprocessLatexDelimiters(content)),
+    [content, contentFormat],
+  );
+
   const components = useMemo(
     () => ({
       a: ({
@@ -181,7 +165,8 @@ const MarkdownContent = React.memo(function MarkdownContent({
         children,
         ...rest
       }: React.HTMLAttributes<HTMLElement> & { children?: React.ReactNode }) => {
-        const isBlock = Boolean(className) || String(children).includes('\n');
+        const isMath = Boolean(className && /\blanguage-math\b|\bmath-/.test(className));
+        const isBlock = !isMath && (Boolean(className) || String(children).includes('\n'));
         if (isBlock) {
           return (
             <CodeBlock className={className} onCopied={() => onToast('代码已复制', 'success')}>
@@ -200,16 +185,17 @@ const MarkdownContent = React.memo(function MarkdownContent({
   );
 
   if (contentFormat === 'text') {
-    return <div className="whitespace-pre-wrap">{renderPlainTextWithLinks(content)}</div>;
+    return <div className="whitespace-pre-wrap">{renderPlainTextWithMathAndLinks(content)}</div>;
   }
 
   return (
     <ReactMarkdown
       remarkPlugins={REMARK_PLUGINS}
-      rehypePlugins={REHYPE_PLUGINS}
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      rehypePlugins={REHYPE_PLUGINS as any}
       components={components}
     >
-      {content}
+      {preparedMarkdown}
     </ReactMarkdown>
   );
 });

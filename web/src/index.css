@@ -485,6 +485,30 @@ body,
   color: var(--text-secondary);
 }
 
+/* KaTeX LaTeX Math Typography & Safe Horizontal Scroll */
+.hub-prose .katex {
+  font-size: 1.04em;
+  line-height: 1.35;
+}
+
+.hub-prose .katex-display,
+.hub-prose .hub-katex-block {
+  margin: 0.6em 0;
+  padding: 0.35em 0.15em;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+}
+
+.hub-prose .hub-katex-block .katex-display {
+  margin: 0;
+  padding: 0;
+}
+
+.hub-prose .hub-katex-inline {
+  display: inline;
+}
+
 /* Highlight.js Apple-harmonized syntax tokens */
 .hljs-comment,
 .hljs-quote {

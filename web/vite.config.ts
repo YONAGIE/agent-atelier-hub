@@ -17,7 +17,7 @@ function cleanHubAssetsPlugin() {
       const assetsDir = path.join(PUBLIC_OUT, 'assets');
       if (!fs.existsSync(assetsDir)) return;
       for (const name of fs.readdirSync(assetsDir)) {
-        if (/^hub-.*\.(js|css|map)$/.test(name)) {
+        if (/^hub-.*\.(js|css|map|woff2?|ttf)$/.test(name)) {
           fs.rmSync(path.join(assetsDir, name), { force: true });
         }
       }
@@ -25,9 +25,30 @@ function cleanHubAssetsPlugin() {
   };
 }
 
+/**
+ * Strips legacy IE-era .woff and .ttf fallbacks from KaTeX CSS, keeping only modern .woff2
+ * (~270 KB total vs 1.2 MB) so builds, git repos, and Cloudflare Workers asset uploads stay lean.
+ */
+function katexWoff2OnlyPlugin() {
+  return {
+    name: 'katex-woff2-only',
+    enforce: 'pre' as const,
+    transform(code: string, id: string) {
+      if (!id.replace(/\\/g, '/').endsWith('/katex/dist/katex.min.css')) return null;
+      return {
+        code: code.replace(
+          /,url\(fonts\/[^)]+\.woff\)\s*format\("woff"\),url\(fonts\/[^)]+\.ttf\)\s*format\("truetype"\)/g,
+          '',
+        ),
+        map: null,
+      };
+    },
+  };
+}
+
 export default defineConfig({
   root: import.meta.dirname,
-  plugins: [react(), tailwindcss(), cleanHubAssetsPlugin()],
+  plugins: [katexWoff2OnlyPlugin(), react(), tailwindcss(), cleanHubAssetsPlugin()],
   resolve: {
     alias: {
       '@': path.resolve(import.meta.dirname, 'src'),
