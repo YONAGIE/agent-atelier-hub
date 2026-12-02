@@ -118,6 +118,30 @@ const TYPE_META: Record<string, { label: string; tone: string; icon?: React.Reac
 const REMARK_PLUGINS = [remarkGfm];
 const REHYPE_PLUGINS = [rehypeHighlight];
 
+const URL_SPLIT_RE = /(https?:\/\/[^\s<>()[\]"']+)/g;
+const TRAILING_PUNCT_RE = /[.,;:!?。，、；：！？）》】」』]+$/;
+
+function renderPlainTextWithLinks(text: string): React.ReactNode {
+  if (!text || !text.includes('http')) return text;
+  const parts = text.split(URL_SPLIT_RE);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) => {
+    if (idx % 2 === 1 && /^https?:\/\//i.test(part)) {
+      const cleanUrl = part.replace(TRAILING_PUNCT_RE, '');
+      const trailing = part.slice(cleanUrl.length);
+      return (
+        <React.Fragment key={idx}>
+          <a href={cleanUrl} target="_blank" rel="noopener noreferrer">
+            {cleanUrl}
+          </a>
+          {trailing}
+        </React.Fragment>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 const MarkdownContent = React.memo(function MarkdownContent({
   content,
   contentFormat,
@@ -129,6 +153,28 @@ const MarkdownContent = React.memo(function MarkdownContent({
 }) {
   const components = useMemo(
     () => ({
+      a: ({
+        href,
+        children,
+        ...rest
+      }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { children?: React.ReactNode }) => {
+        const cleanHref = typeof href === 'string' ? href.trim() : '';
+        const isSafe = /^(https?:|mailto:)/i.test(cleanHref);
+        if (!isSafe) {
+          return <span className="underline decoration-dotted">{children}</span>;
+        }
+        const isHttp = /^https?:/i.test(cleanHref);
+        return (
+          <a
+            {...rest}
+            href={cleanHref}
+            target={isHttp ? '_blank' : undefined}
+            rel={isHttp ? 'noopener noreferrer' : undefined}
+          >
+            {children}
+          </a>
+        );
+      },
       pre: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
       code: ({
         className,
@@ -154,7 +200,7 @@ const MarkdownContent = React.memo(function MarkdownContent({
   );
 
   if (contentFormat === 'text') {
-    return <div className="whitespace-pre-wrap">{content}</div>;
+    return <div className="whitespace-pre-wrap">{renderPlainTextWithLinks(content)}</div>;
   }
 
   return (
@@ -703,6 +749,8 @@ export const ChatMessage = React.memo(function ChatMessage({
                       <a
                         href={dlUrl}
                         download={att.name}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         title="下载原图"
                         onClick={(e) => e.stopPropagation()}
                         className="absolute right-2 bottom-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/48 text-white opacity-0 group-hover/img:opacity-100 transition-opacity hover:bg-black/68 backdrop-blur-sm"
@@ -729,6 +777,8 @@ export const ChatMessage = React.memo(function ChatMessage({
                       key={att.id}
                       href={dlUrl}
                       download={att.name}
+                      target="_blank"
+                      rel="noopener noreferrer"
                       style={{ boxShadow: 'var(--shadow-card)' }}
                       className="inline-flex items-center gap-2.5 self-start rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)] hover:border-[var(--accent)]/45 transition-colors"
                     >
