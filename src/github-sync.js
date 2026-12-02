@@ -123,9 +123,14 @@ export class GitHubSync {
     this.#fetch = typeof options.fetch === 'function'
       ? options.fetch
       : ((input, init) => globalThis.fetch(input, init));
-    this.maxRetries = normalizeSyncRetries(options.maxRetries ?? env.GITHUB_SYNC_RETRIES, defaultMaxRetries);
+    this.maxRetries = normalizeSyncRetries(options.maxRetries ?? env.SYNC_RETRIES ?? env.GITHUB_SYNC_RETRIES, defaultMaxRetries);
     this.#retryDelayMs = Math.max(0, Math.min(maxRetryDelayMs, Number(options.retryDelayMs ?? defaultRetryDelayMs) || 0));
     this.enabled = Boolean(this.repo && this.branch && this.#token);
+    this.driver = 'github';
+    this.label = (options.label || env.SYNC_LABEL || 'GitHub 私库').trim() || 'GitHub 私库';
+    this.digestAlgorithm = 'git-sha1';
+    this.target = this.enabled ? `github:${this.repo}@${this.branch}` : 'github:unconfigured';
+    this.displayTarget = this.repo ? `${this.repo} (${this.branch})` : '未配置仓库';
 
     if (this.repo && !/^[\w.-]+\/[\w.-]+$/u.test(this.repo)) {
       throw new Error('GitHub 同步仓库配置无效，格式应为 owner/repo。');
@@ -141,6 +146,19 @@ export class GitHubSync {
   setMaxRetries(value) {
     this.maxRetries = normalizeSyncRetries(value, defaultMaxRetries);
     return this.maxRetries;
+  }
+
+  getDescriptor() {
+    return {
+      driver: this.driver,
+      label: this.label,
+      target: this.target,
+      displayTarget: this.displayTarget,
+      digestAlgorithm: this.digestAlgorithm,
+      enabled: this.enabled,
+      repo: this.repo || null,
+      branch: this.branch || '',
+    };
   }
 
   async #request(path, operation, options = {}) {
@@ -329,7 +347,8 @@ export class GitHubSync {
     return (await this.#snapshot()).files.map(({ path, sha, size }) => ({ path, sha, size }));
   }
 
-  async readFile(sha) {
+  async readFile(shaOrRef) {
+    const sha = (typeof shaOrRef === 'object' && shaOrRef !== null) ? shaOrRef.sha : shaOrRef;
     checkedSha(sha, '读取文件');
     const response = await this.#request('/git/blobs/' + sha, '读取文件', {
       accept: 'application/vnd.github.raw+json',

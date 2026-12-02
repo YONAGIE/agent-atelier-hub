@@ -39,7 +39,7 @@
     "cli": "node cli.js",
     "bridge": "node hub-bridge.js",
     "wait": "node wait-message.js",
-    "test": "node --test test/e2e-hub.test.js test/accounts-rbac.test.js test/remote-hubs.test.js test/github-sync.test.js test/storage-sql.test.js test/stage1-tools-and-views.test.js test/reconnect-and-hot-reload.test.js test/ownership-and-dedup.test.js",
+    "test": "node --test test/e2e-hub.test.js test/accounts-rbac.test.js test/remote-hubs.test.js test/github-sync.test.js test/sync-provider.test.js test/storage-sql.test.js test/stage1-tools-and-views.test.js test/reconnect-and-hot-reload.test.js test/ownership-and-dedup.test.js",
     "test:legacy": "node test-e2e.js",
     "verify:release": "node scripts/verify-release.js",
     "release:zip": "node scripts/build-release-zip.js",

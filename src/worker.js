@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { posix } from 'node:path';
 import core from '../hub-core.js';
-import { GitHubSync, normalizeSyncRetries } from './github-sync.js';
+import { createSyncProvider, listSyncDrivers, normalizeSyncRetries } from './sync-provider.js';
 import { createSchema, first, SqlFiles } from './storage.js';
 import { routeRequest, buildSkillMarkdown } from './routes.js';
 
@@ -22,14 +22,15 @@ export class HubRoomDO extends DurableObject {
     this.waiters = new Set();
     this.humanPresence = new Map();
     this.bridgeRegistry = new core.BridgeTelemetryRegistry();
-    this.github = new GitHubSync(env);
+    this.syncProvider = createSyncProvider(env);
+    this.github = this.syncProvider;
     this.local = env.HUB_LOCAL_TEST === '1';
     createSchema(this.sql);
     const savedRetries = this.meta('syncMaxRetries');
     if (savedRetries !== null && savedRetries !== undefined) {
-      this.github.setMaxRetries(savedRetries);
+      this.syncProvider.setMaxRetries(savedRetries);
     }
-    if ((this.local || !this.github.enabled) && !this.meta('ready')) {
+    if ((this.local || !this.syncProvider.enabled) && !this.meta('ready')) {
       this.ctx.storage.transactionSync(() => {
         this.sql.exec('DELETE FROM pending');
         this.setMeta('ready', true);
@@ -48,7 +49,7 @@ export class HubRoomDO extends DurableObject {
   }
 
   hub(scope = 'live') {
-    const fs = new SqlFiles(this.sql, scope, scope === 'live' && !this.local && this.github.enabled);
+    const fs = new SqlFiles(this.sql, scope, scope === 'live' && !this.local && this.syncProvider.enabled);
     return core.createHub({ fs, path: posix, dataDir: '/data' });
   }
 
@@ -68,23 +69,33 @@ export class HubRoomDO extends DurableObject {
   }
 
   async alarm() {
-    if (!this.github.enabled) return;
+    if (!this.syncProvider.enabled) return;
     if (!this.meta('ready') || this.meta('restoring')) await this.restore();
     else await this.push();
   }
 
   async status() {
-    if (this.github.enabled && !this.meta('ready') && !this.meta('lastError')) {
+    if (this.syncProvider.enabled && !this.meta('ready') && !this.meta('lastError')) {
       this.ctx.waitUntil(this.restore());
     }
+    const mode = !this.syncProvider.enabled
+      ? 'local'
+      : (this.syncProvider.driver === 'github' ? 'github_backup' : 'remote_backup');
     return {
-      enabled: this.github.enabled,
-      repo: this.github.repo || null,
-      branch: this.github.branch,
+      mode,
+      driver: this.syncProvider.driver,
+      providerLabel: this.syncProvider.label,
+      target: this.syncProvider.target,
+      displayTarget: this.syncProvider.displayTarget,
+      digestAlgorithm: this.syncProvider.digestAlgorithm,
+      supportedDrivers: listSyncDrivers(),
+      enabled: this.syncProvider.enabled,
+      repo: this.syncProvider.repo || null,
+      branch: this.syncProvider.branch,
       ready: this.meta('ready') === true && !this.meta('restoring'),
       emptyRemote: this.meta('emptyRemote') === true,
       pending: first(this.sql, 'SELECT COUNT(*) AS count FROM pending').count,
-      maxRetries: this.github.maxRetries,
+      maxRetries: this.syncProvider.maxRetries,
       lastError: this.meta('lastError'),
       lastPullAt: this.meta('lastPullAt'),
       lastSyncAt: this.meta('lastSyncAt'),
@@ -92,18 +103,18 @@ export class HubRoomDO extends DurableObject {
   }
 
   getSyncConfig() {
-    return { maxRetries: this.github.maxRetries };
+    return { maxRetries: this.syncProvider.maxRetries };
   }
 
   setSyncConfig({ maxRetries } = {}) {
-    const clean = normalizeSyncRetries(maxRetries, this.github.maxRetries);
-    this.github.setMaxRetries(clean);
+    const clean = normalizeSyncRetries(maxRetries, this.syncProvider.maxRetries);
+    this.syncProvider.setMaxRetries(clean);
     this.setMeta('syncMaxRetries', clean);
     return { maxRetries: clean };
   }
 
   async restore({ manual = false } = {}) {
-    if (!this.github.enabled) return { skipped: true };
+    if (!this.syncProvider.enabled) return { skipped: true };
     if (!this.restoring) {
       this.restoring = this.restoreBatch({ manual }).finally(() => { this.restoring = null; });
     }
@@ -119,7 +130,7 @@ export class HubRoomDO extends DurableObject {
       if (!this.meta('manifest')) {
         // A cold-start background request can end before a large restore completes.
         await this.alarmAfter(25_000);
-        const inspection = await this.github.inspect();
+        const inspection = await this.syncProvider.inspect();
         const files = inspection.files;
         if (!inspection.hasData) {
           const hadReady = this.meta('ready') === true;
@@ -139,7 +150,7 @@ export class HubRoomDO extends DurableObject {
               restored: false,
               emptyRemote: true,
               skipped: true,
-              reason: '远端私库目前暂无可恢复备份，已保留本地数据（如需将本地同步到私库请点击“立即同步”）',
+              reason: '远端存储目前暂无可恢复备份，已保留本地数据（如需将本地同步到远端请点击“立即同步”）',
             };
           }
           // Fresh blank startup on a 0-commit repo or a valid empty snapshot.
@@ -163,7 +174,8 @@ export class HubRoomDO extends DurableObject {
           this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
           this.sql.exec('DELETE FROM restore_files');
           for (const { path, sha, size } of files) {
-            this.sql.exec('INSERT INTO restore_files(path, sha, size) VALUES (?, ?, ?)', path, sha, size);
+            const safeSize = Number.isInteger(size) && size >= 0 ? size : -1;
+            this.sql.exec('INSERT INTO restore_files(path, sha, size) VALUES (?, ?, ?)', path, sha, safeSize);
           }
           this.setMeta('manifest', true);
         });
@@ -171,8 +183,8 @@ export class HubRoomDO extends DurableObject {
       const queue = this.sql.exec('SELECT path, sha, size FROM restore_files ORDER BY path LIMIT ?', RESTORE_BATCH).toArray();
       const incoming = new SqlFiles(this.sql, 'incoming', false);
       for (const { path, sha, size } of queue) {
-        const bytes = await this.github.readFile(sha);
-        if (bytes.byteLength !== size) throw new Error('GitHub 文件大小不符');
+        const bytes = await this.syncProvider.readFile(sha, path);
+        if (size >= 0 && bytes.byteLength !== size) throw new Error('远端文件大小不符');
         this.ctx.storage.transactionSync(() => {
           incoming.writeFileSync(path, bytes);
           this.sql.exec('DELETE FROM restore_files WHERE path = ?', path);
@@ -217,7 +229,7 @@ export class HubRoomDO extends DurableObject {
   }
 
   async pull() {
-    if (!this.github.enabled) throw unavailable('GitHub 同步还未配置');
+    if (!this.syncProvider.enabled) throw unavailable('远端存储同步还未配置');
     if (this.meta('restoring')) return this.restore({ manual: true });
     if (this.pushing || first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
       throw unavailable('本地变更正在同步，请稍后再拉取', 409);
@@ -226,7 +238,7 @@ export class HubRoomDO extends DurableObject {
   }
 
   async push() {
-    if (!this.github.enabled) return { skipped: true, reason: '未配置 GitHub 同步' };
+    if (!this.syncProvider.enabled) return { skipped: true, reason: '未配置远端存储同步' };
     if (!this.meta('ready') || this.meta('restoring')) return { skipped: true, reason: 'restoring' };
     if (!this.pushing) this.pushing = this.flush().finally(() => { this.pushing = null; });
     return this.pushing;
@@ -251,9 +263,9 @@ export class HubRoomDO extends DurableObject {
         path: row.path,
         bytes: (row.deleted || !row.live_path) ? null : live.readFileSync(row.path),
       }));
-      const result = await this.github.pushFiles(payload);
+      const result = await this.syncProvider.pushFiles(payload);
       this.ctx.storage.transactionSync(() => {
-        // A file can change while GitHub is committing the previous version.
+        // A file can change while the remote storage provider is committing the previous version.
         for (const { path, digest } of batch) this.sql.exec('DELETE FROM pending WHERE path = ? AND digest = ?', path, digest);
         this.setMeta('lastSyncAt', new Date().toISOString());
         this.setMeta('lastError', null);
@@ -271,12 +283,12 @@ export class HubRoomDO extends DurableObject {
 
   async run(operation, { changed, memberClaim } = {}) {
     if (!this.meta('ready') || this.meta('restoring')) {
-      if (!this.github.enabled) {
+      if (!this.syncProvider.enabled) {
         this.setMeta('ready', true);
       } else {
         const restored = await this.restore();
         if (!restored.restored) {
-          throw unavailable(restored.error || '正在从 GitHub 私库初始化或恢复，请稍后重试');
+          throw unavailable(restored.error || '正在从远端存储初始化或恢复，请稍后重试');
         }
       }
     }
@@ -293,7 +305,7 @@ export class HubRoomDO extends DurableObject {
       const event = typeof changed === 'function' ? changed(result) : changed;
       if (event) this.broadcast(event);
     }
-    if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+    if (this.syncProvider.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
       await this.alarmAfter(2500);
     }
     return result;

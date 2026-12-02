@@ -209,6 +209,8 @@ async function createHubServer(options = {}) {
   const service = new NodeHubService({
     dataDir,
     env,
+    syncOptions: options.syncOptions || {},
+    syncProvider: options.syncProvider || null,
     githubOptions: options.githubOptions || {},
     localBootstrap: Boolean(options.localBootstrap),
     bridgeScriptPath,
@@ -312,13 +314,14 @@ if (require.main === module) {
   (async () => {
     const { server, service } = await createHubServer();
     const pullRes = await service.startupSync();
+    const providerLabel = service.syncProvider?.label || '远端存储';
     if (pullRes && !pullRes.skipped) {
       if (pullRes.error) {
-        console.error('[Agent Atelier Hub] GitHub 私库初始化检查失败:', pullRes.error);
+        console.error(`[Agent Atelier Hub] ${providerLabel}初始化检查失败:`, pullRes.error);
       } else if (pullRes.emptyRemote) {
-        console.log('[Agent Atelier Hub] 已连接空白 GitHub 私库，创建首个群组后将自动初始化并同步。');
+        console.log(`[Agent Atelier Hub] 已连接空白${providerLabel}，创建首个群组后将自动初始化并同步。`);
       } else {
-        console.log(`[Agent Atelier Hub] 已从 GitHub 私库恢复 ${pullRes.pulled || 0} 个文件。`);
+        console.log(`[Agent Atelier Hub] 已从${providerLabel}恢复 ${pullRes.pulled || 0} 个文件。`);
       }
     }
 
@@ -327,9 +330,9 @@ if (require.main === module) {
       console.log(`[Agent Atelier Hub] 运行地址: http://${HOST}:${PORT}`);
       console.log(`[Agent Atelier Hub] 数据目录: ${service.dataDir}`);
       if (status.enabled) {
-        console.log(`[Agent Atelier Hub] GitHub 私库同步: ${status.repo} (${status.branch})`);
+        console.log(`[Agent Atelier Hub] 存储同步出口 (${status.driver}): ${status.providerLabel} -> ${status.displayTarget}`);
       } else {
-        console.log('[Agent Atelier Hub] 存储模式: 本地文件存储（未配置 GitHub 私库同步）');
+        console.log('[Agent Atelier Hub] 存储模式: 本地文件存储（未配置远端存储出口）');
       }
     });
   })().catch((err) => {

@@ -3228,6 +3228,8 @@ function renderSyncConflictBox() {
   const r = conflict.remote || {};
   const d = conflict.diff || {};
   const imp = conflict.impact || {};
+  const remoteLabel = conflict.providerLabel || (conflict.driver === 'github' ? 'GitHub 私库' : '远端存储');
+  const remoteTarget = conflict.displayTarget || conflict.repo || '';
   box.classList.remove('hidden');
   box.innerHTML = `
     <div style="margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--amber-border, #f59e0b);background:color-mix(in srgb, #f59e0b 8%, var(--bg-card));font-size:12px;line-height:1.55">
@@ -3245,7 +3247,7 @@ function renderSyncConflictBox() {
           <div style="color:var(--muted);font-size:11px;margin-top:2px">最近更新：${esc(formatSyncTimestamp(l.latestUpdatedAt))}</div>
         </div>
         <div style="padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--bg-sidebar)">
-          <div style="font-weight:700;margin-bottom:4px">远端私库（${esc(conflict.repo || '')}）</div>
+          <div style="font-weight:700;margin-bottom:4px">${esc(remoteLabel)}${remoteTarget ? `（${esc(remoteTarget)}）` : ''}</div>
           <div>群数：<b>${Number(r.groups || 0)}</b> · 消息：<b>${Number(r.messages || 0)}</b></div>
           <div>附件：<b>${Number(r.attachments || 0)}</b> · 账号：<b>${Number(r.accounts || 0)}</b></div>
           <div style="color:var(--muted);font-size:11px;margin-top:2px">最近更新：${esc(formatSyncTimestamp(r.latestUpdatedAt))}</div>
@@ -3279,13 +3281,16 @@ function updateAppSyncStatus() {
   const lastSync = sync?.lastSyncAt || sync?.lastSyncedAt;
   const retries = Number.isInteger(sync?.maxRetries) ? sync.maxRetries : 3;
   const isConflict = Boolean(sync?.enabled && (sync.conflict || sync.pausedByUser || sync.mode === 'conflict_paused'));
+  const providerLabel = sync?.providerLabel || (sync?.driver === 'github' ? 'GitHub 私库' : '远端存储');
+  const targetDesc = sync?.displayTarget || (sync?.repo ? `${sync.repo} (${sync.branch || 'main'})` : '');
+  const prefix = targetDesc ? `${providerLabel} · ${targetDesc}` : providerLabel;
   if (!sync) status.textContent = '暂未获取同步状态';
-  else if (!sync.enabled) status.textContent = '当前模式：本地版（本地文件夹存储，未绑定 GitHub 私库）';
-  else if (isConflict) status.textContent = `${sync.repo} (${sync.branch}) · 首次绑定冲突已暂停同步`;
+  else if (!sync.enabled) status.textContent = '当前模式：本地存储（未绑定远端存储出口）';
+  else if (isConflict) status.textContent = `${prefix} · 首次绑定冲突已暂停同步`;
   else if (sync.lastError) status.textContent = `同步异常：${sync.lastError}${sync.pending ? ` · 待同步 ${sync.pending}` : ''}`;
-  else if (lastSync) status.textContent = `GitHub 备份版 · ${sync.repo} (${sync.branch}) · 已同步 ${formatShortTime(lastSync)}${sync.pending ? ` · 待同步 ${sync.pending}` : ''}`;
-  else if (sync.emptyRemote) status.textContent = `GitHub 备份版 · ${sync.repo} (${sync.branch}) · 空私库已就绪，建群后自动首次同步`;
-  else status.textContent = `GitHub 备份版 · ${sync.repo} (${sync.branch}) · 等待首次同步`;
+  else if (lastSync) status.textContent = `${prefix} · 已同步 ${formatShortTime(lastSync)}${sync.pending ? ` · 待同步 ${sync.pending}` : ''}`;
+  else if (sync.emptyRemote) status.textContent = `${prefix} · 远端空存储已就绪，建群后自动首次同步`;
+  else status.textContent = `${prefix} · 等待首次同步`;
 
   if (localBox) {
     if (sync && !sync.enabled) {
@@ -3293,7 +3298,7 @@ function updateAppSyncStatus() {
       localBox.innerHTML = `
         <div style="margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-sidebar);font-size:12px;color:var(--text-2);line-height:1.55">
           ${sync.dataDir ? `<div>本地数据目录：<code>${esc(sync.dataDir)}</code></div>` : ''}
-          <div style="color:var(--muted);margin-top:2px">直接备份或复制该文件夹即可保存全部群聊、附件与成员留档；恢复时放回原目录，或启动时通过 <code>--data-dir</code> / <code>HUB_DATA_DIR</code> 指定。按需配置 GitHub 私库即可升级为「GitHub 备份版」。</div>
+          <div style="color:var(--muted);margin-top:2px">直接备份或复制该文件夹即可保存全部群聊、附件与成员留档；也可通过统一存储出口 <code>SYNC_DRIVER</code> 按需接入 GitHub 私库、通用 HTTP 远端存储（R2 / S3 / OSS / WebDAV / 自建数据库网关）或自定义驱动。</div>
         </div>`;
     } else {
       localBox.classList.add('hidden');
@@ -3575,12 +3580,12 @@ $('appSettingsBtn').onclick = () => {
     </div>
     ${remotesCardHtml}
     ${state.localIsOwner ? `<div class="card more-section">
-      <div class="card-title">存储模式与私库备份</div>
+      <div class="card-title">存储与同步出口</div>
       <div class="app-sync-line">
         <span id="appSyncStatus" class="app-sync-status" role="status"></span>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" class="btn sm secondary" id="appSyncNow" onclick="triggerManualSync()">立即同步</button>
-          <button type="button" class="btn sm secondary" id="appSyncPull" onclick="triggerManualPull()">从私库恢复</button>
+          <button type="button" class="btn sm secondary" id="appSyncPull" onclick="triggerManualPull()">从远端恢复</button>
         </div>
       </div>
       <div id="appLocalStorageInfo" class="hidden"></div>

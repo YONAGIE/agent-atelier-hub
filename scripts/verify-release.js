@@ -51,6 +51,7 @@ const REQUIRED_FILES = [
   'src/storage.js',
   'src/auth-crypto.js',
   'src/github-sync.js',
+  'src/sync-provider.js',
   'src/node-service.js',
   'src/remote-hubs.js',
   'skill/SKILL.md',

@@ -1,16 +1,76 @@
 # 备份、同步与恢复指南
 
-Agent Atelier Hub 支持按需渐进演进：**本地版（纯本地文件夹存储）→ GitHub 备份版（本地网页 + 个人私有仓库自动同步）→ 公网协作版（自托管或 Cloudflare Workers 免费档）**。本机 Node 运行时与 Cloudflare Workers 共用同一套 `src/github-sync.js` 同步引擎，数据格式 100% 互通。
+Agent Atelier Hub 采用 **端口与适配器（Ports & Adapters）** 架构，将全部持久化与双向备份收口为单一统一存储出口 **`SyncProvider`**（`src/sync-provider.js`）。无论你选择 **本地文件夹（`local`）**、**GitHub 私有仓库（`github`）**、**通用 HTTP 远端存储网关（`http`，可桥接 Cloudflare R2 / AWS S3 / 阿里云 OSS / WebDAV / 数据库）**，还是**自定义编程驱动**，都共用同一套双向同步、防复活删除、单点提交事务与首绑双端冲突保护引擎，本机 Node 运行时与 Cloudflare Workers 100% 互通。
 
 ---
 
-## 0. 本地版文件夹备份与恢复（不连 GitHub 时）
+## 0. 统一存储出口（`SyncProvider`）与内置驱动
 
-如果不配置 `GITHUB_SYNC_REPO` / `GITHUB_TOKEN`，Agent Atelier Hub 会以 **本地版** 运行，直接把所有群聊、主线、附件和账号公开资料存放在本机数据目录（默认 `./data`，可通过 `--data-dir <目录>` 或环境变量 `HUB_DATA_DIR` 指定，也可在网页左下角「设置 → 存储模式与私库备份」查看当前绝对路径）。
+通过环境变量 `SYNC_DRIVER`（默认 `auto`）即可无痛切换任意存储后端，无需改动核心业务代码：
+
+| `SYNC_DRIVER` | 驱动实现 | 适用场景 | 必需环境变量 |
+| --- | --- | --- | --- |
+| `auto`（默认） | 自动检测 | 优先检测 `SYNC_HTTP_URL`（启用 `http`），其次检测 `GITHUB_SYNC_REPO + GITHUB_TOKEN`（启用 `github`），均未设置则回退 `local` | 无（完全兼容旧版配置） |
+| `local` | `LocalSyncProvider` | 纯本地文件夹存储，强制不连接任何远端（即便环境中存在旧凭证） | 可选 `HUB_DATA_DIR` |
+| `github` | `GitHubSync` | 免费零运维个人私有仓库双向备份与跨设备恢复 | `GITHUB_SYNC_REPO`、`GITHUB_TOKEN`、可选 `GITHUB_SYNC_BRANCH` |
+| `http` | `HttpSyncProvider` | 接入任意第三方或自建存储（Cloudflare R2、S3、OSS、COS、WebDAV、PostgreSQL/MySQL 网关） | `SYNC_HTTP_URL`、可选 `SYNC_HTTP_TOKEN`、`SYNC_HTTP_NAMESPACE` |
+| `<custom>` | `registerSyncDriver()` | 嵌入式集成或自定义 SDK 驱动 | 代码注册或 `createHubServer({ syncProvider })` 直接注入 |
+
+通用可选配置：`SYNC_LABEL`（在设置页展示的存储名称，如 `公司 R2 存储`）、`SYNC_RETRIES`（瞬时网络/5xx/429 重试次数 `0~10`，默认 `3`）。
+
+### 0.1 通用 HTTP 远端存储协议（`SYNC_DRIVER=http`）
+
+任意语言编写的存储网关只需实现以下 **3 个标准 HTTP 接口**，即可直接作为 Hub 的双向持久化出口（摘要算法使用标准 `SHA-256`，请求头自动携带 `Authorization: Bearer <SYNC_HTTP_TOKEN>`、`X-Hub-Sync-Protocol: 1` 与 `X-Hub-Sync-Namespace: <namespace>`）：
+
+1. **`GET <SYNC_HTTP_URL>/snapshot?namespace=<ns>`** — 返回当前远端版本快照：
+   ```json
+   {
+     "head": "rev-42",
+     "empty": false,
+     "files": [
+       { "path": "data/accounts.json", "sha": "<64-char-sha256>", "size": 512 },
+       { "path": "data/groups/g_xxx/meta.json", "sha": "<64-char-sha256>", "size": 218 }
+     ]
+   }
+   ```
+   - 空白远端返回 `{ "head": null, "empty": true, "files": [] }`。
+2. **`GET <SYNC_HTTP_URL>/files?path=<encodedPath>&namespace=<ns>[&sha=<sha>]`** — 返回目标文件的原始字节流（`application/octet-stream`）。
+3. **`POST <SYNC_HTTP_URL>/commit`** — 原子批量写入/删除变更：
+   ```json
+   {
+     "namespace": "default",
+     "expectedHead": "rev-42",
+     "changes": [
+       { "path": "data/groups/g_xxx/messages.json", "op": "upsert", "sha": "<sha256>", "size": 1024, "contentBase64": "..." },
+       { "path": "data/groups/g_old/meta.json", "op": "delete" }
+     ]
+   }
+   ```
+   - 成功返回 `200`：`{ "head": "rev-43", "changed": 2, "uploaded": 1, "deleted": 1 }`。
+   - 若请求携带 `expectedHead`（用于冲突覆盖时的 CAS 乐观锁）且与远端当前 `head` 不一致，返回 `409`：`{ "code": "remote_head_changed", "remoteHead": "<currentHead>", "error": "远端版本已变化" }`。
+
+### 0.2 编程扩展自定义驱动
+
+在嵌入式 Node 服务中，可通过 `registerSyncDriver(name, factory)` 注册全局驱动，或在启动时直接注入实现了 `inspect()`、`readFile(sha, path)`、`pushFiles(files, opts)` 三个方法的对象：
+
+```js
+import { registerSyncDriver } from './src/sync-provider.js';
+const { createHubServer } = require('./server.js');
+
+// 方式 A：注册驱动后通过 SYNC_DRIVER=my-s3 启用
+registerSyncDriver('my-s3', (env, options) => myS3Provider);
+
+// 方式 B：直接注入实例
+const { server } = await createHubServer({ syncProvider: myS3Provider });
+```
+
+### 0.3 本地版文件夹备份与恢复（`SYNC_DRIVER=local`）
+
+如果不配置远端出口（或设置 `SYNC_DRIVER=local`），Agent Atelier Hub 会以 **本地存储** 模式运行，直接把所有群聊、主线、附件和账号公开资料存放在本机数据目录（默认 `./data`，可通过 `--data-dir <目录>` 或环境变量 `HUB_DATA_DIR` 指定，也可在网页左下角「设置 → 存储与同步出口」查看当前绝对路径）。
 
 - **备份本地数据**：停止服务后（或确认无正在进行的写入），完整复制数据目录（`accounts.json`、`groups/`、`attachments/` 等）到你的备份位置即可。注意 `.hub-runtime.json` 仅存本机登录会话与密码哈希，换机恢复时通常只迁移 `accounts.json` 和 `groups/`，或按第 4 节重置密码。
 - **恢复本地数据**：将备份的数据文件夹放回原目录，或启动时指定 `HUB_DATA_DIR=<备份目录>` / `node bin/agent-atelier-hub.js --data-dir <备份目录>`。
-- **按需升级到 GitHub 备份版**：随时可在 `.env` 中填入个人私有仓库与最小权限令牌；升级时会先执行首次绑定 6 场景预检，不会静默覆盖原有数据。
+- **按需接入远端出口**：随时可在 `.env` 中配置 GitHub 私库或 `SYNC_HTTP_URL`；首次绑定时会先执行 6 场景预检，绝不静默覆盖原有数据。
 
 ---
 
