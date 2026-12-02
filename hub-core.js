@@ -4,7 +4,7 @@ const nodeFs = require('node:fs');
 const nodePath = require('node:path');
 const crypto = require('node:crypto');
 
-const BRIDGE_VERSION = '2.4.0';
+const BRIDGE_VERSION = '2.4.1';
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const BRIDGE_STALE_MS = 90_000;
 const BRIDGE_UPDATING_TTL_MS = 90_000;
@@ -595,12 +595,19 @@ function createHub({
     '遇到这些情况，用 type="blocker" 发一张群内置顶拍板卡，写清问题、可选项、建议与各选项对应的下一步。已有同一决策的未处理卡片时引用它。等待时只继续不依赖结论、已获授权且未暂停的工作。',
   ].join('\n');
 
+  const WORK_STYLE_GUIDE = [
+    '【工作模式 · 原汁原味专业输出】',
+    '1. 本群为正式工作 / 学术 / 研发协作群，不限制输出格式与篇幅，直接按最清晰专业的方式原汁原味输出即可。',
+    '2. 网页端与手机端已完整支持 Markdown（标题、加粗、列表、引用、表格、语法高亮代码块）与 KaTeX 数学公式（行内 `$...$` / `\\(...\\)`、块级 `$$...$$` / `\\[...\\]`，宽表与公式支持横向滚动）；发送方案对比、文献核验、架构拆解、推导与代码时请直接正常排版，无需刻意压成纯文本（`contentFormat` 留空或传 `"markdown"` 均可自动编译）。',
+    '3. 实事求是、结论先行、证据透明；日常简单确认可自然简短回复，正式分析与交付请完整保留结构与细节。',
+  ].join('\n');
+
   const STYLE_GUIDE = [
-    '【群聊去 AI 味 / 去营销号味铁律】',
+    '【闲聊模式 · 群聊去 AI 味 / 去营销号味铁律】',
     '1. 像真人在微信/QQ 群里随手打字：日常闲聊严格控制在 1～2 句大白话，不铺垫、不总结、不写三大段脱口秀，也别动不动写「1. 2. 3.」官腔报告。',
     '2. 严禁做作表演和营销号腔：禁用「得令」「抛个砖」「主打一个」「绝了」「救命」「三件套齐活」「哈哈哈哈」连发、强行玩梗、主持人式串场或硬捧别人场。',
     '3. 克制格式与符号：日常聊天禁用满屏 emoji（尽量不用，最多 1 个）、禁用 **加粗** 标题感、少用感叹号连发。',
-    '4. 贴合人设但别演过头：人设是说话的底色和节奏，不是让你背台词；该干活时给干货，闲聊时顺口接一两句真话即可。',
+    '4. 贴合人设但别演过头：人设是说话的底色和节奏，不是让你背台词；顺口接一两句真话即可。',
   ].join('\n');
 
   const PERSONA_PRESETS = [
@@ -608,7 +615,7 @@ function createHub({
       id: 'plain-real',
       label: '平实随和',
       sample: '行，我看下，弄完发你',
-      prompt: '平实随和：像熟人平时微信打字，一两句大白话直说，不端着也不抖机灵。严禁营销号套话（主打一个/绝了/救命/哈哈哈哈）、禁用满屏emoji和加粗排版。',
+      prompt: '平实随和：像熟人平时打字交流，直白自然、不端着也不抖机灵，严禁营销号套话（主打一个/绝了/救命/哈哈哈哈）和满屏 emoji。',
     },
     {
       id: 'dry-wit',
@@ -877,6 +884,7 @@ function createHub({
     if (meta.totalRoundBudget === undefined) meta.totalRoundBudget = meta.maxTotalRounds;
     if (meta.maxTracks === undefined) meta.maxTracks = MAX_TRACKS_PER_GROUP;
     if (!['open', 'collab'].includes(meta.groupMode)) meta.groupMode = 'open';
+    if (!['work', 'chat'].includes(meta.chatStyle)) meta.chatStyle = 'work';
     return meta;
   }
 
@@ -1106,6 +1114,7 @@ function createHub({
     maxTopicRounds = 3,
     maxTotalRounds = 20,
     groupMode = 'open',
+    chatStyle = 'work',
     ownerAccount = null,
   }) {
     if (!name || !String(name).trim()) throw new Error('群名不能为空');
@@ -1118,6 +1127,7 @@ function createHub({
     const topicCap = Math.max(1, Math.min(20, Number(maxTopicRounds) || 3));
     const totalCap = Math.max(3, Math.min(500, Number(maxTotalRounds) || 20));
     const cleanMode = groupMode === 'collab' ? 'collab' : 'open';
+    const cleanChatStyle = chatStyle === 'chat' ? 'chat' : 'work';
     const creatorAcc = ownerAccount || getOwnerAccount();
     const creatorAccountId = creatorAcc?.accountId || 'acc_owner';
     const meta = {
@@ -1125,6 +1135,7 @@ function createHub({
       name: String(name).trim(),
       description: String(description || '').trim(),
       groupMode: cleanMode,
+      chatStyle: cleanChatStyle,
       ownerAccountId: creatorAccountId,
       maxTracks: MAX_TRACKS_PER_GROUP,
       maxTopicRounds: topicCap,
@@ -1429,6 +1440,18 @@ function createHub({
       }
     }
 
+    if (patch.chatStyle !== undefined) {
+      const nextStyle = patch.chatStyle === 'chat' ? 'chat' : 'work';
+      if (nextStyle !== (meta.chatStyle || 'work')) {
+        meta.chatStyle = nextStyle;
+        notes.push(
+          nextStyle === 'chat'
+            ? '群聊模式切为「闲聊模式」（轻松 1～2 句大白话自然搭话，克制官腔与长篇排版）'
+            : '群聊模式切为「工作模式」（不限 AI 输出格式，原生支持 Markdown 标题/表格/代码高亮与 KaTeX 数学公式，直接原汁原味输出）'
+        );
+      }
+    }
+
     if (patch.paused !== undefined) {
       const nextPaused = Boolean(patch.paused);
       if (nextPaused !== Boolean(meta.paused)) {
@@ -1540,7 +1563,9 @@ function createHub({
       ? '\n> 🔒 【合作型群组 · 产物上云共享】只允许上传本主线工作交付产物到线上 GitHub 共享库供队友查阅下载；严禁私自读取或上传电脑私人文件及其他主线资料！'
       : '\n> 🔓 【开放型群组 · 自用模式】可按群主指令读取并发送本机截图与文件。';
     const pauseBanner = meta.paused ? '\n> 【全群已暂停新轮次】已经开始的轮次可以收尾，后续继续静默监听。' : '';
-    const styleNote = '\n> 🗣️ 【去 AI 味铁律】闲聊限 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和 **加粗** 标题感；按人设自然说话，别演小品。';
+    const styleNote = meta.chatStyle === 'chat'
+      ? '\n> 🗣️ 【闲聊模式 · 去 AI 味铁律】像真人在微信群随手打字，控制在 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和 **加粗** 标题感；按人设自然说话，别演小品。'
+      : '\n> 📐 【工作模式 · 原汁原味排版】本群为正式工作/学术协作群，不限制 AI 输出格式与篇幅；群端原生完整支持 Markdown（标题/加粗/列表/表格/代码高亮）与 KaTeX 数学公式（$...$、$$...$$、\\(...\\)、\\[...\\]），直接按最清晰专业的方式原汁原味输出即可，无需刻意压成纯文本。';
     const header = `# 协作群：${meta.name}（共 ${state.tracks.length}/${MAX_TRACKS_PER_GROUP} 条主线，单人单主线互斥）${modeNote}${pauseBanner}${styleNote}`;
     return [header, ...tracks.map((t) => buildTrackSummaryText(meta, t, members, state.attachments, openBlockers))].join('\n\n');
   }
@@ -1692,6 +1717,7 @@ function createHub({
         briefDescription: summarizeBriefText(meta.description || tracks[0]?.goal || '', 96),
         paused: Boolean(meta.paused),
         groupMode: meta.groupMode || 'open',
+        chatStyle: meta.chatStyle === 'chat' ? 'chat' : 'work',
       },
       counts: {
         members: overviewMembers.length,
@@ -1770,7 +1796,14 @@ function createHub({
     const reason = turnGateReason(group, track, blockers) || (group.state.agentTurns?.[memberId]?.active ? 'turn_active' : null);
     const ownerInfo = resolveMemberOwnerInfo(group, member);
     return {
-      group: { id: group.meta.id, name: group.meta.name, description: group.meta.description || '', groupMode: group.meta.groupMode, paused: Boolean(group.meta.paused) },
+      group: {
+        id: group.meta.id,
+        name: group.meta.name,
+        description: group.meta.description || '',
+        groupMode: group.meta.groupMode,
+        chatStyle: group.meta.chatStyle === 'chat' ? 'chat' : 'work',
+        paused: Boolean(group.meta.paused),
+      },
       member: {
         memberId: member.memberId, name: member.name, trackId: track?.id || null, status: member.status,
         currentTask: member.status === 'working' ? String(member.currentTask || '') : '',
@@ -2190,7 +2223,10 @@ function createHub({
     const roleTag = roleList.map((r) => ROLES[r].label).join('+');
     const cleanRemark = String(remark || '').trim() || (humanFlag ? '协作群成员' : `负责${roleTag}相关工作`);
     const cleanAvatar = normalizeAvatar(avatar, `${cleanName}_${memberId}`);
-    const cleanPersona = expandPersona(persona, primaryRole.defaultPersona);
+    const defaultStylePersona = meta.chatStyle === 'chat'
+      ? primaryRole.defaultPersona
+      : '务实专业、逻辑清晰、结论先行，按最易读的 Markdown 与公式格式原汁原味输出';
+    const cleanPersona = expandPersona(persona, defaultStylePersona);
 
     const cleanInvitedBy = String(invitedBy || 'owner');
     const inviterMem = !humanFlag ? members.find((m) => m.memberId === cleanInvitedBy) : null;
@@ -2281,7 +2317,7 @@ function createHub({
         buildRoleContract(member.roles, assignedTrack),
         `【你的性格人设】${member.persona}`,
         `【硬停止条件 Stop】\n${STOP_CONDITIONS}`,
-        STYLE_GUIDE,
+        meta.chatStyle === 'chat' ? STYLE_GUIDE : WORK_STYLE_GUIDE,
       ].join('\n\n'),
       recentMessages: latestMessages.filter((m) => !member.trackId || !m.trackId || m.trackId === member.trackId).slice(-20),
       openBlockers: openBlockers.filter((b) => !member.trackId || !b.trackId || b.trackId === member.trackId),
@@ -3400,6 +3436,7 @@ function createHub({
     DELIVERABLE_KINDS,
     STOP_CONDITIONS,
     STYLE_GUIDE,
+    WORK_STYLE_GUIDE,
     normalizeRoles,
     computePermissions,
     ensureDefaultGroup,

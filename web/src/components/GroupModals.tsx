@@ -32,11 +32,23 @@ export function CreateGroupModal({
 }) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [chatStyle, setChatStyle] = useState<'work' | 'chat'>('work');
   const [groupMode, setGroupMode] = useState<'open' | 'collab'>('open');
   const [trackTitle, setTrackTitle] = useState('主线一');
   const [goal, setGoal] = useState('');
   const [rulesText, setRulesText] = useState('');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setName('');
+    setDescription('');
+    setChatStyle('work');
+    setGroupMode('open');
+    setTrackTitle('主线一');
+    setGoal('');
+    setRulesText('');
+  }, [open]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -50,6 +62,7 @@ export function CreateGroupModal({
       const created = await api.createGroup({
         name: name.trim(),
         description: description.trim(),
+        chatStyle,
         groupMode,
         trackTitle: trackTitle.trim() || '主线一',
         goal: goal.trim(),
@@ -58,6 +71,7 @@ export function CreateGroupModal({
       onToast(`已创建协作群「${created.meta.name}」`, 'success');
       setName('');
       setDescription('');
+      setChatStyle('work');
       setGoal('');
       setRulesText('');
       onOpenChange(false);
@@ -95,6 +109,26 @@ export function CreateGroupModal({
             className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-[13.5px]"
           />
         </label>
+
+        <div>
+          <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">对话风格</span>
+          <LiquidGlassSegmented
+            fullWidth
+            size="sm"
+            ariaLabel="对话风格"
+            value={chatStyle}
+            onChange={setChatStyle}
+            options={[
+              { id: 'work', label: '工作模式（原汁原味）' },
+              { id: 'chat', label: '闲聊模式（轻松大白话）' },
+            ]}
+          />
+          <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+            {chatStyle === 'work'
+              ? '不限制 AI 输出格式与篇幅，原生编译 Markdown 标题/表格/代码高亮与 KaTeX 数学公式。'
+              : '像微信群随手打字，引导 AI 用 1～2 句大白话自然交流，避免官腔报告与长篇排版。'}
+          </p>
+        </div>
 
         <div>
           <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">协作模式</span>
@@ -206,6 +240,7 @@ export function GroupStatusModal({
   // Group settings state
   const [gName, setGName] = useState('');
   const [gDesc, setGDesc] = useState('');
+  const [gChatStyle, setGChatStyle] = useState<'work' | 'chat'>('work');
   const [gMode, setGMode] = useState<'open' | 'collab'>('open');
   const [confirmDissolve, setConfirmDissolve] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -214,11 +249,14 @@ export function GroupStatusModal({
     if (!group || !open) return;
     setGName(group.meta.name || '');
     setGDesc(group.meta.description || '');
+    setGChatStyle(group.meta.chatStyle === 'chat' ? 'chat' : 'work');
     setGMode(group.meta.groupMode || 'open');
     setConfirmDissolve(false);
     setEditingTrack(null);
     setAddingTrack(false);
-  }, [group, open]);
+    // Only reset form state when opening the modal or switching groups (SSE refreshes keep active edits intact)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, group?.meta?.id]);
 
   if (!group) return null;
   const canManage = Boolean(group.viewer?.canManageGroup);
@@ -346,7 +384,7 @@ export function GroupStatusModal({
     try {
       await api.updateGroupMeta(
         group.meta.id,
-        { name: gName.trim(), description: gDesc.trim(), groupMode: gMode },
+        { name: gName.trim(), description: gDesc.trim(), chatStyle: gChatStyle, groupMode: gMode },
         remoteHubId,
       );
       onToast('群设置已保存', 'success');
@@ -642,6 +680,33 @@ export function GroupStatusModal({
                   className="mt-1 w-full rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px] disabled:opacity-60"
                 />
               </label>
+              <div>
+                <span className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">对话风格</span>
+                {canManage ? (
+                  <>
+                    <LiquidGlassSegmented
+                      fullWidth
+                      size="sm"
+                      ariaLabel="修改对话风格"
+                      value={gChatStyle}
+                      onChange={setGChatStyle}
+                      options={[
+                        { id: 'work', label: '工作模式（原汁原味）' },
+                        { id: 'chat', label: '闲聊模式（轻松大白话）' },
+                      ]}
+                    />
+                    <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+                      {gChatStyle === 'work'
+                        ? '不限制 AI 输出格式，原生编译 Markdown 表格/代码与 KaTeX 公式，直接原汁原味输出。'
+                        : '按微信群日常大白话节奏（1～2 句自然搭话），抑制官腔长文与过度排版。'}
+                    </p>
+                  </>
+                ) : (
+                  <div className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1 text-[12px] text-[var(--text-primary)]">
+                    {group.meta.chatStyle === 'chat' ? '闲聊模式（轻松大白话）' : '工作模式（原汁原味）'}
+                  </div>
+                )}
+              </div>
               {canManage && (
                 <div>
                   <span className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">群组模式</span>

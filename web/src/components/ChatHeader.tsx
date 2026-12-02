@@ -47,6 +47,7 @@ export const ChatHeader = React.memo(function ChatHeader({
   const openBlockers = group.openBlockers || [];
   const onlineCount = (group.members || []).filter((m) => m.status === 'online' || m.status === 'working').length;
   const workingCount = (group.members || []).filter((m) => m.status === 'working').length;
+  const isChatMode = group.meta.chatStyle === 'chat';
 
   const trackOptions = [
     {
@@ -91,6 +92,21 @@ export const ChatHeader = React.memo(function ChatHeader({
               <h2 className="min-w-0 truncate text-[14.5px] sm:text-[15px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
                 {group.meta.name}
               </h2>
+              <span
+                title={
+                  isChatMode
+                    ? '闲聊模式：轻松 1～2 句大白话自然交流'
+                    : '工作模式：不限制 AI 格式，原生编译 Markdown 与 KaTeX 公式'
+                }
+                className={cn(
+                  'hidden sm:inline-flex shrink-0 whitespace-nowrap items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                  isChatMode
+                    ? 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
+                    : 'bg-sky-500/12 text-sky-700 dark:text-sky-300',
+                )}
+              >
+                {isChatMode ? '闲聊' : '工作'}
+              </span>
               {group.meta.paused && (
                 <span className="shrink-0 whitespace-nowrap rounded-full bg-amber-500/15 px-1.5 sm:px-2 py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-amber-600 dark:text-amber-300">
                   已暂停
@@ -100,6 +116,15 @@ export const ChatHeader = React.memo(function ChatHeader({
             <div className="flex items-center gap-1.5 whitespace-nowrap overflow-hidden text-[11px] sm:text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
               <span>{onlineCount} 在线</span>
+              <span className="inline sm:hidden">·</span>
+              <span
+                className={cn(
+                  'inline sm:hidden font-medium',
+                  isChatMode ? 'text-amber-600 dark:text-amber-300' : 'text-sky-600 dark:text-sky-300',
+                )}
+              >
+                {isChatMode ? '闲聊' : '工作'}
+              </span>
               {workingCount > 0 && (
                 <span className="hidden sm:inline-flex items-center gap-1.5">
                   <span>·</span>

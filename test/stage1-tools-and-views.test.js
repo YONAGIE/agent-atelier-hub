@@ -655,6 +655,77 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
     assert.ok(builtBundle.includes('groupStatusBtn'), 'topbar #groupStatusBtn exists');
     assert.ok(!builtBundle.includes('data-tab="state"'), 'duplicate right-inspector state tab removed');
     assert.ok(!builtBundle.includes('状态与规则</button>'), 'duplicate mobile More state entry removed');
+
+    // 10. Group chatStyle: 'work' (default) vs 'chat' mode switching, briefing & /skill.md
+    const workState = await worker.api(`${gPath}/state`);
+    assert.equal(workState.status, 200);
+    assert.equal(workState.data.meta.chatStyle, 'work');
+    assert.equal(workState.data.agentContext.group.chatStyle, 'work');
+    assert.ok(workState.data.stateSummary.includes('工作模式 · 原汁原味排版'));
+    assert.ok(!workState.data.stateSummary.includes('闲聊模式 · 去 AI 味铁律'));
+
+    const switchToChat = await ownerApi(gPath, {
+      method: 'PATCH',
+      body: JSON.stringify({ chatStyle: 'chat' }),
+    });
+    assert.equal(switchToChat.status, 200);
+    assert.equal(switchToChat.data.meta.chatStyle, 'chat');
+
+    const chatState = await worker.api(`${gPath}/state`);
+    assert.equal(chatState.status, 200);
+    assert.equal(chatState.data.meta.chatStyle, 'chat');
+    assert.equal(chatState.data.agentContext.group.chatStyle, 'chat');
+    assert.ok(chatState.data.stateSummary.includes('闲聊模式 · 去 AI 味铁律'));
+
+    const chatOverview = await ownerApi(`${gPath}/overview`);
+    assert.equal(chatOverview.status, 200);
+    assert.equal(chatOverview.data.group.chatStyle, 'chat');
+
+    const switchBackWork = await ownerApi(gPath, {
+      method: 'PATCH',
+      body: JSON.stringify({ chatStyle: 'work' }),
+    });
+    assert.equal(switchBackWork.status, 200);
+    assert.equal(switchBackWork.data.meta.chatStyle, 'work');
+
+    const chatGroupRes = await ownerApi('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: '茶水间闲聊群', chatStyle: 'chat', trackTitle: '日常聊' }),
+    });
+    assert.equal(chatGroupRes.status, 201);
+    assert.equal(chatGroupRes.data.meta.chatStyle, 'chat');
+    const chatGroupId = chatGroupRes.data.meta.id;
+    const chatGroupInv = await ownerApi(`/api/groups/${encodeURIComponent(chatGroupId)}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ roles: ['worker'] }),
+    });
+    assert.equal(chatGroupInv.status, 201);
+    const anonApi = createJsonClient(baseUrl);
+    const chatJoinRes = await anonApi('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: chatGroupInv.data.invite.code, name: '茶友-GPT', clientType: 'codex' }),
+    });
+    assert.equal(chatJoinRes.status, 201);
+    assert.ok(chatJoinRes.data.briefing.includes('闲聊模式 · 群聊去 AI 味'));
+
+    const workInv = await ownerApi(`${gPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ roles: ['worker'] }),
+    });
+    assert.equal(workInv.status, 201);
+    const workJoinRes = await anonApi('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: workInv.data.invite.code, name: '研究员-Gemini', clientType: 'gemini' }),
+    });
+    assert.equal(workJoinRes.status, 201);
+    assert.ok(workJoinRes.data.briefing.includes('工作模式 · 原汁原味专业输出'));
+    assert.ok(!workJoinRes.data.briefing.includes('群聊去 AI 味 / 去营销号味铁律'));
+
+    const skillRes = await fetch(`${baseUrl}/skill.md`);
+    assert.equal(skillRes.status, 200);
+    const skillText = await skillRes.text();
+    assert.ok(skillText.includes('chatStyle: "work"'));
+    assert.ok(skillText.includes('chatStyle: "chat"'));
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

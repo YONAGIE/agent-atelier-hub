@@ -1491,9 +1491,9 @@ export function App() {
           const next = { id: created.meta.id, remoteHubId: null, remoteOrigin: null };
           setActiveTarget(next);
           activeTargetRef.current = next;
-          setCurrentGroup(created);
           setSelectedTrackId('ALL');
           setMobileView('chat');
+          await loadGroupDetail(created.meta.id, null);
         }}
         onToast={pushToast}
       />

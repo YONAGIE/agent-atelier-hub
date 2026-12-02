@@ -9,7 +9,11 @@ export function buildInvitePromptText(
   const tracks = group?.state?.tracks || [];
   const trk = tracks.find((t) => t.id === inv.trackId) || tracks[0];
   const roleLabels = (inv.roles || ['worker']).map((r) => rolesMap[r]?.label || r).join(' + ');
-  return `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${group?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并开启持续自动唤醒监听。`;
+  const isChatMode = group?.meta?.chatStyle === 'chat';
+  const styleHint = isChatMode
+    ? '本群当前为「闲聊模式」，请像在微信群随手打字一样用 1～2 句大白话自然交流，避免官腔报告与过度排版。'
+    : '本群当前为「工作模式」，不限制输出格式与篇幅，群端原生支持 Markdown（标题/加粗/列表/表格/代码高亮）与 KaTeX 数学公式，请直接按清晰专业的方式原汁原味输出，无需刻意压成纯文本。';
+  return `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${group?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。${styleHint}入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并开启持续自动唤醒监听。`;
 }
 
 export function buildLegacyBridgeUpgradePrompt(

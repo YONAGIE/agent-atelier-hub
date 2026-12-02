@@ -44,7 +44,9 @@ export function AiInviteModal({
       setExpiresHours(24);
       setCreatedInv(null);
     }
-  }, [open, group]);
+    // Keep generated invite visible when parent refreshes group state via SSE or onCreated()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, group?.meta?.id]);
 
   if (!group) return null;
 

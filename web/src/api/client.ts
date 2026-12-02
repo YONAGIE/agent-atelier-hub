@@ -220,6 +220,7 @@ export const api = {
       name: string;
       description?: string;
       groupMode?: 'open' | 'collab';
+      chatStyle?: 'work' | 'chat';
       trackTitle?: string;
       goal?: string;
       rules?: string[];
@@ -234,7 +235,13 @@ export const api = {
 
   updateGroupMeta: (
     groupId: string,
-    payload: { name?: string; description?: string; paused?: boolean; groupMode?: 'open' | 'collab' },
+    payload: {
+      name?: string;
+      description?: string;
+      paused?: boolean;
+      groupMode?: 'open' | 'collab';
+      chatStyle?: 'work' | 'chat';
+    },
     remoteHubId?: string | null,
   ) =>
     requestJson<{ meta: GroupDetail['meta'] }>(`/api/groups/${encodeURIComponent(groupId)}`, {

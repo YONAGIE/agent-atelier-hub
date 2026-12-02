@@ -106,6 +106,16 @@ export const Sidebar = React.memo(function Sidebar({
               >
                 {g.name}
               </span>
+              <span
+                className={cn(
+                  'shrink-0 whitespace-nowrap rounded-full px-1.5 py-[1px] text-[10px] font-medium leading-tight',
+                  g.chatStyle === 'chat'
+                    ? 'bg-amber-500/14 text-amber-700 dark:text-amber-300'
+                    : 'bg-sky-500/12 text-sky-700 dark:text-sky-300',
+                )}
+              >
+                {g.chatStyle === 'chat' ? '闲聊' : '工作'}
+              </span>
               {g.paused && (
                 <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-label="已暂停" />
               )}

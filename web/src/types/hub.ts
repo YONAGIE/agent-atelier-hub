@@ -81,6 +81,7 @@ export interface GroupSummary {
   goal?: string;
   paused?: boolean;
   groupMode?: 'open' | 'collab';
+  chatStyle?: 'work' | 'chat';
   memberCount?: number;
   onlineCount?: number;
   messageCount?: number;
@@ -157,7 +158,7 @@ export interface GroupMember {
   trackId?: string | null;
   remark?: string;
   persona?: string;
-  replyMode?: 'mention_only' | 'all' | 'active';
+  replyMode?: 'auto' | 'work' | 'chat';
   currentTask?: string;
   currentTaskUpdatedAt?: string | null;
   invitedBy?: string | null;
@@ -289,6 +290,7 @@ export interface GroupOverview {
     briefDescription: string;
     paused: boolean;
     groupMode: 'open' | 'collab';
+    chatStyle?: 'work' | 'chat';
   };
   counts: {
     members: number;
@@ -315,6 +317,7 @@ export interface GroupDetail {
     description?: string;
     paused?: boolean;
     groupMode?: 'open' | 'collab';
+    chatStyle?: 'work' | 'chat';
     ownerAccountId?: string | null;
     createdAt?: string;
     updatedAt?: string;

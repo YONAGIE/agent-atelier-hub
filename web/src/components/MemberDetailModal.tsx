@@ -53,7 +53,7 @@ export function MemberDetailModal({
   const [persona, setPersona] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
   const [trackId, setTrackId] = useState<string>('');
-  const [replyMode, setReplyMode] = useState<string>('mention_only');
+  const [replyMode, setReplyMode] = useState<'auto' | 'work' | 'chat'>('auto');
   const [isAdmin, setIsAdmin] = useState(false);
   const [avatar, setAvatar] = useState<AvatarValue>({ type: 'preset', value: 'moss-calm' });
 
@@ -74,7 +74,7 @@ export function MemberDetailModal({
     setPersona(member.persona || '');
     setSelectedRoles(member.roles || ['worker']);
     setTrackId(member.trackId || '');
-    setReplyMode(member.replyMode || 'mention_only');
+    setReplyMode(member.replyMode === 'work' || member.replyMode === 'chat' ? member.replyMode : 'auto');
     setIsAdmin(Boolean(member.isGroupAdmin));
     setAvatar(member.avatar || { type: 'preset', value: 'moss-calm' });
     setReconnectResult(null);
@@ -398,14 +398,18 @@ export function MemberDetailModal({
             {!isHumanMember && canEditBasic && (
               <div className="space-y-3">
                 <label className="block">
-                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">唤醒策略</span>
+                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">回复格式模式</span>
                   <select
                     value={replyMode}
-                    onChange={(e) => setReplyMode(e.target.value)}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setReplyMode(v === 'work' || v === 'chat' ? v : 'auto');
+                    }}
                     className="mt-1 w-full rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px]"
                   >
-                    <option value="mention_only">仅 @点名 或指令触发（推荐，省 Token）</option>
-                    <option value="all">主线内全部相关消息积极响应</option>
+                    <option value="auto">自动识别（推荐：含标题/表格/公式/代码自动编译）</option>
+                    <option value="work">固定工作格式（强制保留 Markdown 与 KaTeX 公式）</option>
+                    <option value="chat">固定纯文本（轻量闲聊模式）</option>
                   </select>
                 </label>
 
