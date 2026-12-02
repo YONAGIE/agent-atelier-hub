@@ -2,8 +2,9 @@ import React, { useRef, useState } from 'react';
 import { Upload } from 'lucide-react';
 import type { AvatarValue } from '@/types/hub';
 import { AVATAR_PRESET_LIST } from '@/lib/avatars';
-import { cn, compressImageFileToAvatarDataUrl } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import { HubAvatar, PresetPortraitSvg } from '@/components/ui/Avatar';
+import { AvatarCropModal } from '@/components/AvatarCropModal';
 
 interface AvatarPickerProps {
   value: AvatarValue;
@@ -23,20 +24,12 @@ export function AvatarPicker({
   compact = false,
 }: AvatarPickerProps) {
   const fileRef = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState(false);
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
 
-  const uploadAccountAvatarFile = async (file: File | null | undefined) => {
+  const uploadAccountAvatarFile = (file: File | null | undefined) => {
     if (!file) return;
-    setBusy(true);
-    try {
-      const dataUrl = await compressImageFileToAvatarDataUrl(file, 256);
-      onChange({ type: 'image', value: dataUrl });
-    } catch (err) {
-      onError?.(err instanceof Error ? err.message : '头像处理失败');
-    } finally {
-      setBusy(false);
-      if (fileRef.current) fileRef.current.value = '';
-    }
+    setPendingFile(file);
+    if (fileRef.current) fileRef.current.value = '';
   };
 
   return (
@@ -54,12 +47,11 @@ export function AvatarPicker({
             />
             <button
               type="button"
-              disabled={busy}
               onClick={() => fileRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Upload className="h-3.5 w-3.5" />
-              {busy ? '压缩处理中…' : '上传自定义头像'}
+              上传并裁剪头像
             </button>
             {value.type === 'image' && (
               <button
@@ -72,10 +64,20 @@ export function AvatarPicker({
             )}
           </div>
           <p className="text-[11.5px] text-[var(--text-tertiary)]">
-            自动裁剪为 256×256 高清圆角头像，多群资料同步。
+            支持固定 1:1 取景框拖拽与缩放，导出 256×256 高清头像并同步全群。
           </p>
         </div>
       </div>
+
+      <AvatarCropModal
+        file={pendingFile}
+        onCancel={() => setPendingFile(null)}
+        onConfirm={(dataUrl) => {
+          setPendingFile(null);
+          onChange({ type: 'image', value: dataUrl });
+        }}
+        onError={onError}
+      />
 
       <div className={cn('grid gap-2', compact ? 'grid-cols-5' : 'grid-cols-5 sm:grid-cols-10')}>
         {AVATAR_PRESET_LIST.map((preset) => {
