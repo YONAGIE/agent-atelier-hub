@@ -1,4 +1,4 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowDown, ArrowUp, AtSign, FileText, Paperclip, X } from 'lucide-react';
 import type { AttachmentRecord, GroupMember, HubMessage } from '@/types/hub';
@@ -31,6 +31,62 @@ interface ComposerProps {
   onScrollToBottom: () => void;
 }
 
+interface MentionSpan {
+  start: number;
+  end: number;
+  name: string;
+}
+
+/**
+ * Matches `@query` (or Chinese full-width `＠query`) at the end of `beforeCursor`,
+ * allowing Chinese/punctuation directly before `@`, while ignoring email addresses like `abc@example.com`.
+ */
+function matchActiveMentionQuery(beforeCursor: string): { atIndex: number; query: string } | null {
+  const m = /(?:^|[^A-Za-z0-9._%+-])([@＠])([^\s@＠]*)$/.exec(beforeCursor);
+  if (!m) return null;
+  const atIndex = m.index + m[0].length - m[2].length - 1;
+  return { atIndex, query: m[2] || '' };
+}
+
+/**
+ * Finds all complete `@MemberName` (optionally with trailing single space) spans in `text`,
+ * matching longest names first so prefixes never shadow longer member names.
+ */
+function findMentionSpans(text: string, sortedNames: string[]): MentionSpan[] {
+  if (!text || sortedNames.length === 0) return [];
+  const spans: MentionSpan[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if ((ch === '@' || ch === '＠') && (i === 0 || !/[A-Za-z0-9._%+-]/.test(text[i - 1]))) {
+      let matched: MentionSpan | null = null;
+      for (const name of sortedNames) {
+        if (!name) continue;
+        if (text.startsWith(name, i + 1)) {
+          const afterNameIdx = i + 1 + name.length;
+          const nextCh = text[afterNameIdx];
+          // Boundary check: end of string, whitespace, or punctuation (not part of a longer ASCII word)
+          if (
+            afterNameIdx === text.length ||
+            /[\s,，.。!！?？:：;；、()（）[\]【】@＠]/.test(nextCh)
+          ) {
+            const end = nextCh === ' ' ? afterNameIdx + 1 : afterNameIdx;
+            matched = { start: i, end, name };
+            break;
+          }
+        }
+      }
+      if (matched) {
+        spans.push(matched);
+        i = matched.end;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return spans;
+}
+
 export const Composer = React.memo(
   forwardRef<ComposerHandle, ComposerProps>(function Composer(
     {
@@ -55,10 +111,14 @@ export const Composer = React.memo(
     ref,
   ) {
     const [value, setValue] = useState('');
+    const valueRef = useRef('');
+    valueRef.current = value;
+
     const taRef = useRef<HTMLTextAreaElement>(null);
     const fileRef = useRef<HTMLInputElement>(null);
     const dockRef = useRef<HTMLDivElement>(null);
     const justSubmittedRef = useRef(false);
+    const justPickedMentionRef = useRef<{ value: string; caret: number } | null>(null);
     const glareRafRef = useRef<number | null>(null);
 
     const [mentionOpen, setMentionOpen] = useState(false);
@@ -77,26 +137,47 @@ export const Composer = React.memo(
       },
       insertMention: (name: string) => {
         setValue((prev) => {
-          const needsSpace = prev.length > 0 && !prev.endsWith(' ');
+          const needsSpace = prev.length > 0 && !/\s$/.test(prev);
           return `${prev}${needsSpace ? ' ' : ''}@${name} `;
         });
-        requestAnimationFrame(() => taRef.current?.focus());
+        setMentionOpen(false);
+        requestAnimationFrame(() => {
+          const ta = taRef.current;
+          if (ta) {
+            ta.focus();
+            const len = ta.value.length;
+            ta.setSelectionRange(len, len);
+          }
+        });
       },
       clear: () => setValue(''),
     }));
 
-    const mentionableMembers = members.filter(
-      (m) => m.status !== 'left' && (!myMemberId || m.memberId !== myMemberId),
+    const mentionableMembers = useMemo(
+      () => members.filter((m) => m.status !== 'left' && (!myMemberId || m.memberId !== myMemberId)),
+      [members, myMemberId],
     );
-    const mentionCandidates: Array<{ id: string; name: string; member?: GroupMember }> = [
-      ...mentionableMembers
-        .filter((m) => (mentionQuery ? m.name.toLowerCase().includes(mentionQuery.toLowerCase()) : true))
-        .map((m) => ({ id: m.memberId, name: m.name, member: m })),
-      ...(mentionableMembers.length >= 2 &&
-      (!mentionQuery || '所有人'.includes(mentionQuery) || 'all'.includes(mentionQuery.toLowerCase()))
-        ? [{ id: '__all__', name: '所有人' }]
-        : []),
-    ];
+
+    // Sorted longest-first for exact atomic @mention token matching
+    const sortedMentionNames = useMemo(() => {
+      const set = new Set<string>(['所有人']);
+      for (const m of members) {
+        if (m.name && m.status !== 'left') set.add(m.name);
+      }
+      return Array.from(set).sort((a, b) => b.length - a.length);
+    }, [members]);
+
+    const mentionCandidates = useMemo<Array<{ id: string; name: string; member?: GroupMember }>>(() => {
+      const q = mentionQuery.toLowerCase();
+      return [
+        ...mentionableMembers
+          .filter((m) => (q ? m.name.toLowerCase().includes(q) : true))
+          .map((m) => ({ id: m.memberId, name: m.name, member: m })),
+        ...(mentionableMembers.length >= 2 && (!q || '所有人'.includes(mentionQuery) || 'all'.includes(q))
+          ? [{ id: '__all__', name: '所有人' }]
+          : []),
+      ];
+    }, [mentionableMembers, mentionQuery]);
 
     // Auto-grow textarea height smoothly up to 160px
     useEffect(() => {
@@ -114,25 +195,36 @@ export const Composer = React.memo(
 
     const detectMention = (text: string, cursorPos: number) => {
       const before = text.slice(0, cursorPos);
-      const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
-      if (match) {
+      const found = matchActiveMentionQuery(before);
+      if (found) {
         setMentionOpen(true);
-        setMentionQuery(match[1] || '');
+        setMentionQuery(found.query);
         setMentionIndex(0);
       } else {
         setMentionOpen(false);
       }
     };
 
-    const insertMentionCandidate = (targetName: string) => {
+    const insertMentionCandidate = (targetName: string, fromEnterKey = false) => {
       const ta = taRef.current;
-      const pos = ta?.selectionStart ?? value.length;
-      const before = value.slice(0, pos);
-      const after = value.slice(pos);
-      const replaced = before.replace(/(^|\s)@([^\s@]*)$/, `$1@${targetName} `);
+      const curText = valueRef.current;
+      const pos = ta?.selectionStart ?? curText.length;
+      const before = curText.slice(0, pos);
+      const after = curText.slice(pos);
+      const found = matchActiveMentionQuery(before);
+      const replaced = found
+        ? `${before.slice(0, found.atIndex)}@${targetName} `
+        : `${before}${before && !/\s$/.test(before) ? ' ' : ''}@${targetName} `;
       const next = replaced + after;
+      if (fromEnterKey) {
+        justPickedMentionRef.current = { value: next, caret: replaced.length };
+        window.setTimeout(() => {
+          justPickedMentionRef.current = null;
+        }, 120);
+      }
       setValue(next);
       setMentionOpen(false);
+      setMentionQuery('');
       requestAnimationFrame(() => {
         if (ta) {
           ta.focus();
@@ -150,14 +242,58 @@ export const Composer = React.memo(
       onSend(trimmed);
     };
 
+    const applyAtomicDeletion = (nextVal: string, nextCaret: number) => {
+      setValue(nextVal);
+      setMentionOpen(false);
+      requestAnimationFrame(() => {
+        const ta = taRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    };
+
     const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+      const prevVal = valueRef.current;
       let nextVal = e.target.value;
+      const caret = e.target.selectionStart ?? nextVal.length;
+
       if (justSubmittedRef.current) {
         justSubmittedRef.current = false;
         if (nextVal === '\n' || nextVal === '\r\n') nextVal = '';
       }
+
+      // Guard against browser/IME inserting a stray trailing newline right after Enter picks a mention
+      if (justPickedMentionRef.current) {
+        const picked = justPickedMentionRef.current;
+        justPickedMentionRef.current = null;
+        const withLf = picked.value.slice(0, picked.caret) + '\n' + picked.value.slice(picked.caret);
+        const withCrLf = picked.value.slice(0, picked.caret) + '\r\n' + picked.value.slice(picked.caret);
+        if (nextVal === withLf || nextVal === withCrLf || nextVal === picked.value + '\n') {
+          applyAtomicDeletion(picked.value, picked.caret);
+          return;
+        }
+      }
+
+      // Mobile / IME soft-keyboard atomic backspace fallback:
+      // If user deleted exactly 1 char while NOT filtering a live mention popup,
+      // check if that char belonged to a complete `@MemberName ` token and remove the whole token!
+      if (!mentionOpen && nextVal.length === prevVal.length - 1) {
+        const deletedPos = caret;
+        if (prevVal.slice(0, deletedPos) === nextVal.slice(0, deletedPos) && prevVal.slice(deletedPos + 1) === nextVal.slice(deletedPos)) {
+          const spans = findMentionSpans(prevVal, sortedMentionNames);
+          const hit = spans.find((sp) => deletedPos >= sp.start && deletedPos < sp.end);
+          if (hit) {
+            const cleaned = prevVal.slice(0, hit.start) + prevVal.slice(hit.end);
+            applyAtomicDeletion(cleaned, hit.start);
+            return;
+          }
+        }
+      }
+
       setValue(nextVal);
-      detectMention(nextVal, e.target.selectionStart ?? nextVal.length);
+      detectMention(nextVal, caret);
     };
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -172,10 +308,10 @@ export const Composer = React.memo(
           setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
           return;
         }
-        if (e.key === 'Enter' || e.key === 'Tab') {
+        if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing) {
           e.preventDefault();
           const chosen = mentionCandidates[mentionIndex] || mentionCandidates[0];
-          if (chosen) insertMentionCandidate(chosen.name);
+          if (chosen) insertMentionCandidate(chosen.name, true);
           return;
         }
         if (e.key === 'Escape') {
@@ -185,10 +321,38 @@ export const Composer = React.memo(
         }
       }
 
+      // Atomic whole-mention deletion on Backspace / Delete (Desktop + iOS Safari)
+      const ta = taRef.current;
+      if (!e.nativeEvent.isComposing && ta && ta.selectionStart === ta.selectionEnd) {
+        const pos = ta.selectionStart;
+        if (e.key === 'Backspace' && pos > 0 && !mentionOpen) {
+          const spans = findMentionSpans(value, sortedMentionNames);
+          const hit = spans.find((sp) => pos > sp.start && pos <= sp.end);
+          if (hit) {
+            e.preventDefault();
+            applyAtomicDeletion(value.slice(0, hit.start) + value.slice(hit.end), hit.start);
+            return;
+          }
+        } else if (e.key === 'Delete' && pos < value.length && !mentionOpen) {
+          const spans = findMentionSpans(value, sortedMentionNames);
+          const hit = spans.find((sp) => pos >= sp.start && pos < sp.end);
+          if (hit) {
+            e.preventDefault();
+            applyAtomicDeletion(value.slice(0, hit.start) + value.slice(hit.end), hit.start);
+            return;
+          }
+        }
+      }
+
       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
         e.preventDefault();
         submitDraft();
       }
+    };
+
+    const handleCompositionEnd = (e: React.CompositionEvent<HTMLTextAreaElement>) => {
+      const ta = e.currentTarget;
+      detectMention(ta.value, ta.selectionStart ?? ta.value.length);
     };
 
     const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -252,6 +416,7 @@ export const Composer = React.memo(
           <AnimatePresence>
             {mentionOpen && mentionCandidates.length > 0 && (
               <motion.div
+                data-testid="mention-popover"
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 6 }}
@@ -362,6 +527,7 @@ export const Composer = React.memo(
                   value={value}
                   onChange={handleChange}
                   onKeyDown={handleKeyDown}
+                  onCompositionEnd={handleCompositionEnd}
                   onPaste={handlePaste}
                   placeholder={
                     disabled
@@ -401,12 +567,18 @@ export const Composer = React.memo(
                     type="button"
                     disabled={disabled}
                     onClick={() => {
-                      const prefix = value && !value.endsWith(' ') ? `${value} @` : `${value}@`;
+                      const prefix = value && !/\s$/.test(value) ? `${value} @` : `${value}@`;
                       setValue(prefix);
                       setMentionOpen(true);
                       setMentionQuery('');
                       setMentionIndex(0);
-                      requestAnimationFrame(() => taRef.current?.focus());
+                      requestAnimationFrame(() => {
+                        const ta = taRef.current;
+                        if (ta) {
+                          ta.focus();
+                          ta.setSelectionRange(prefix.length, prefix.length);
+                        }
+                      });
                     }}
                     title="点名成员"
                     className="inline-flex h-8 items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-45"
