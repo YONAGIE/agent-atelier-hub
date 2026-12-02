@@ -427,22 +427,29 @@ test('Data sovereignty, group-scoped super-admin isolation, account-bound AI inv
     assert.equal(svgRes.status, 200);
     assert.equal(svgRes.data.account.profile.avatar.type, 'preset');
 
-    // Verify public/index.html keeps read-only avatar card (0 buttons), onboarding Step 2, failed-bubble retry, scrollable login screen, account custom avatar upload, and clean inspector header
-    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-    assert.match(indexHtml, /完成设置并邀请我的 AI/);
-    assert.match(indexHtml, /clientMessageId/);
-    assert.match(indexHtml, /发送中…/);
-    assert.match(indexHtml, /retryPendingMessage/);
-    assert.match(indexHtml, /dismissPendingMessage/);
-    assert.match(indexHtml, /uploadAccountAvatarFile/);
-    assert.match(indexHtml, /insp-header-bar/);
-    assert.match(indexHtml, /\.login-screen\s*\{[^}]*overflow-y:\s*auto/);
-    const cardFnMatch = indexHtml.match(/function renderMemberStatusCardHtml\([\s\S]*?\n\}/);
-    assert.ok(cardFnMatch, 'renderMemberStatusCardHtml must exist');
-    const cardButtons = cardFnMatch[0].match(/<button\b[^>]*>/gi) || [];
-    assert.equal(cardButtons.length, 1, 'Avatar status card must only contain the close button');
-    assert.match(cardButtons[0], /msc-close/);
-    assert.equal(/openEditMemberModal|kickMemberConfirm|issueMemberReconnectCode/.test(cardFnMatch[0]), false);
+    // Verify built frontend bundle & modular React sources keep read-only avatar card (0 buttons), onboarding Step 2, failed-bubble retry, scrollable login screen, account custom avatar upload, and clean inspector header
+    const publicDir = path.join(__dirname, '..', 'public');
+    const assetsDir = path.join(publicDir, 'assets');
+    const builtBundle = [
+      fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8'),
+      ...fs.readdirSync(assetsDir).filter((f) => /^hub-.*\.(js|css)$/.test(f)).map((f) => fs.readFileSync(path.join(assetsDir, f), 'utf8')),
+    ].join('\n');
+    const webSrcDir = path.join(__dirname, '..', 'web', 'src');
+    const appSrc = fs.readFileSync(path.join(webSrcDir, 'App.tsx'), 'utf8');
+    const avatarPickerSrc = fs.readFileSync(path.join(webSrcDir, 'components', 'AvatarPicker.tsx'), 'utf8');
+    const statusPopoverSrc = fs.readFileSync(path.join(webSrcDir, 'components', 'MemberStatusPopover.tsx'), 'utf8');
+
+    assert.match(builtBundle, /完成设置并邀请我的 AI/);
+    assert.match(builtBundle, /clientMessageId/);
+    assert.match(builtBundle, /发送中…/);
+    assert.match(appSrc, /retryPendingMessage/);
+    assert.match(appSrc, /dismissPendingMessage/);
+    assert.match(avatarPickerSrc, /uploadAccountAvatarFile/);
+    assert.match(builtBundle, /insp-header-bar/);
+    assert.match(builtBundle, /\.login-screen\{[^}]*overflow-y:auto|\.login-screen\s*\{[^}]*overflow-y:\s*auto/);
+    const cardButtons = statusPopoverSrc.match(/<button\b[^>]*>/gi) || [];
+    assert.equal(cardButtons.length, 0, 'Read-only MemberStatusPopover must contain zero interactive buttons');
+    assert.equal(/updateMember|removeMember|createReconnectCode/.test(statusPopoverSrc), false);
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
@@ -638,10 +645,15 @@ test('Human/owner Markdown auto-detection plus collapsible long-bubble & scroll-
     assert.equal(explicitText.status, 201);
     assert.equal(explicitText.data.message.contentFormat, 'text');
 
-    // 4. Verify UI markers exist in public/index.html
-    const html = fs.readFileSync(path.resolve(__dirname, '../public/index.html'), 'utf8');
-    for (const marker of ['clientLooksLikeMarkdown', 'renderCollapsibleBubbleBody', 'toggleBubbleExpand', 'scrollBottomBtn', 'syncScrollBottomButton']) {
-      assert.ok(html.includes(marker), `public/index.html missing marker: ${marker}`);
+    // 4. Verify collapsible long-bubble, Markdown rendering & scroll-to-bottom UI markers exist in built bundle
+    const assetsDir = path.resolve(__dirname, '../public/assets');
+    const builtBundle = fs
+      .readdirSync(assetsDir)
+      .filter((f) => /^hub-.*\.(js|css)$/.test(f))
+      .map((f) => fs.readFileSync(path.join(assetsDir, f), 'utf8'))
+      .join('\n');
+    for (const marker of ['bubble-clip-wrap', 'bubble-expand-btn', 'scrollBottomBtn', '展开全文', '回到底部']) {
+      assert.ok(builtBundle.includes(marker), `built frontend bundle missing marker: ${marker}`);
     }
   } finally {
     await srv.close();

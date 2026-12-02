@@ -646,11 +646,15 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
       try { ctrlChild.kill(); } catch {}
     }
 
-    // 9. Single topbar "群状态" entry check in public/index.html
-    const indexHtml = fs.readFileSync(path.resolve(__dirname, '..', 'public', 'index.html'), 'utf8');
-    assert.ok(indexHtml.includes('id="groupStatusBtn"'), 'topbar #groupStatusBtn exists');
-    assert.ok(!indexHtml.includes('data-tab="state"'), 'duplicate right-inspector state tab removed');
-    assert.ok(!indexHtml.includes('状态与规则</button>'), 'duplicate mobile More state entry removed');
+    // 9. Single topbar "群状态" entry check in built frontend bundle
+    const assetsDir = path.resolve(__dirname, '..', 'public', 'assets');
+    const builtBundle = [
+      fs.readFileSync(path.resolve(__dirname, '..', 'public', 'index.html'), 'utf8'),
+      ...fs.readdirSync(assetsDir).filter((f) => /^hub-.*\.(js|css)$/.test(f)).map((f) => fs.readFileSync(path.join(assetsDir, f), 'utf8')),
+    ].join('\n');
+    assert.ok(builtBundle.includes('groupStatusBtn'), 'topbar #groupStatusBtn exists');
+    assert.ok(!builtBundle.includes('data-tab="state"'), 'duplicate right-inspector state tab removed');
+    assert.ok(!builtBundle.includes('状态与规则</button>'), 'duplicate mobile More state entry removed');
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

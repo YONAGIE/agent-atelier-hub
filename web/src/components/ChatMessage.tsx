@@ -1,0 +1,616 @@
+import React, { useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import rehypeHighlight from 'rehype-highlight';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  FileText,
+  Forward,
+  RefreshCw,
+  Reply,
+  RotateCcw,
+  ShieldAlert,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import type { GroupMember, HubMessage, ReadReceiptEntry } from '@/types/hub';
+import { attachmentUrl } from '@/api/client';
+import { cn, copyToClipboard, formatBytes, formatTime } from '@/lib/utils';
+import { HubAvatar } from '@/components/ui/Avatar';
+
+const COLLAPSE_HEIGHT = 276;
+
+interface ChatMessageProps {
+  message: HubMessage;
+  groupId: string;
+  remoteHubId?: string | null;
+  isMe: boolean;
+  canManageGroup: boolean;
+  senderMember?: GroupMember | null;
+  members: GroupMember[];
+  readReceipts?: Record<string, ReadReceiptEntry>;
+  expanded: boolean;
+  onToggleExpand: (msgId: number) => void;
+  onReply: (msg: HubMessage) => void;
+  onJumpToMessage: (msgId: number) => void;
+  onCopyHandoff: (msg: HubMessage) => void;
+  onRedispatch: (msg: HubMessage) => void;
+  onResolveBlocker: (msg: HubMessage, payload: { choice?: string; note?: string }) => Promise<void>;
+  onRetryPending?: (tempId: string) => void;
+  onDismissPending?: (tempId: string) => void;
+  onOpenLightbox: (src: string) => void;
+  onAvatarClick: (member: GroupMember, anchorEl: HTMLElement) => void;
+  onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+function CodeBlock({
+  className,
+  children,
+  onCopied,
+}: {
+  className?: string;
+  children?: React.ReactNode;
+  onCopied: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const preRef = useRef<HTMLPreElement>(null);
+  const langMatch = /language-([\w-]+)/.exec(className || '');
+  const lang = langMatch?.[1] || '';
+
+  const handleCopy = async () => {
+    const raw = preRef.current?.innerText || '';
+    if (await copyToClipboard(raw)) {
+      setCopied(true);
+      onCopied();
+      setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  return (
+    <div className="group/code relative my-2">
+      <div className="flex items-center justify-between rounded-t-[13px] border border-b-0 border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1 text-[11px] text-[var(--text-tertiary)]">
+        <span className="font-mono uppercase">{lang || 'code'}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+        >
+          {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+          {copied ? '已复制' : '复制'}
+        </button>
+      </div>
+      <pre ref={preRef} className="!mt-0 !rounded-t-none">
+        <code className={className}>{children}</code>
+      </pre>
+    </div>
+  );
+}
+
+const TYPE_META: Record<string, { label: string; tone: string; icon?: React.ReactNode }> = {
+  command: { label: '指令', tone: 'bg-sky-500/12 text-sky-600 dark:text-sky-300' },
+  deliverable: { label: '成果交付', tone: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300' },
+  review_pass: {
+    label: '验收通过',
+    tone: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300',
+    icon: <CheckCircle2 className="h-3 w-3" />,
+  },
+  review_reject: {
+    label: '退回修改',
+    tone: 'bg-amber-500/14 text-amber-700 dark:text-amber-300',
+    icon: <XCircle className="h-3 w-3" />,
+  },
+  blocker: {
+    label: '卡点待拍板',
+    tone: 'bg-rose-500/14 text-rose-600 dark:text-rose-300',
+    icon: <ShieldAlert className="h-3 w-3" />,
+  },
+  decision: { label: '群主拍板', tone: 'bg-indigo-500/14 text-indigo-600 dark:text-indigo-300' },
+};
+
+export function ChatMessage({
+  message,
+  groupId,
+  remoteHubId,
+  isMe,
+  canManageGroup,
+  senderMember,
+  members,
+  readReceipts,
+  expanded,
+  onToggleExpand,
+  onReply,
+  onJumpToMessage,
+  onCopyHandoff,
+  onRedispatch,
+  onResolveBlocker,
+  onRetryPending,
+  onDismissPending,
+  onOpenLightbox,
+  onAvatarClick,
+  onToast,
+}: ChatMessageProps) {
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [needsCollapse, setNeedsCollapse] = useState(false);
+  const [showReceipts, setShowReceipts] = useState(false);
+  const [customDecision, setCustomDecision] = useState('');
+  const [resolving, setResolving] = useState(false);
+
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const check = () => {
+      setNeedsCollapse(el.scrollHeight > COLLAPSE_HEIGHT + 32);
+    };
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [message.content, expanded]);
+
+  // System event pill
+  if (message.type === 'system') {
+    return (
+      <div data-msg-id={message.id} className="my-2.5 flex justify-center px-4">
+        <div className="inline-flex max-w-[85%] items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-1 text-[11.5px] text-[var(--text-secondary)]">
+          <span className="truncate">{message.content}</span>
+          <span className="shrink-0 text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
+            {formatTime(message.createdAt)}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const displayName = senderMember?.name || message.senderName || message.memberId;
+  const avatarVal = senderMember?.avatar || message.senderAvatar || null;
+  const typeMeta = TYPE_META[message.type];
+
+  // Read receipt computation (only for persisted messages)
+  const activeMembers = members.filter((m) => m.status !== 'left' && m.memberId !== message.memberId);
+  const readList: GroupMember[] = [];
+  const unreadList: GroupMember[] = [];
+  if (!message._pending && !message._failed && message.id > 0 && readReceipts) {
+    for (const m of activeMembers) {
+      const rr = readReceipts[m.memberId];
+      if (rr && Number(rr.lastReadId || 0) >= message.id) readList.push(m);
+      else unreadList.push(m);
+    }
+  }
+
+  const isClipped = needsCollapse && !expanded;
+
+  const handleCopyText = async () => {
+    if (await copyToClipboard(message.content || '')) {
+      onToast('已复制消息文本', 'success');
+    }
+  };
+
+  const handleResolve = async (payload: { choice?: string; note?: string }) => {
+    setResolving(true);
+    try {
+      await onResolveBlocker(message, payload);
+      setCustomDecision('');
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  return (
+    <div
+      data-msg-id={message.id > 0 ? message.id : undefined}
+      className={cn(
+        'group/msg flex w-full gap-2.5 px-4 sm:px-6 py-2',
+        isMe ? 'flex-row-reverse' : 'flex-row',
+      )}
+    >
+      {/* Avatar */}
+      <div className="pt-0.5 shrink-0">
+        <HubAvatar
+          avatar={avatarVal}
+          name={displayName}
+          groupId={groupId}
+          remoteHubId={remoteHubId}
+          status={senderMember?.status}
+          size="md"
+          onClick={
+            senderMember
+              ? (e) => {
+                  e.stopPropagation();
+                  onAvatarClick(senderMember, e.currentTarget);
+                }
+              : undefined
+          }
+        />
+      </div>
+
+      {/* Column */}
+      <div className={cn('flex min-w-0 max-w-[84%] sm:max-w-[74%] flex-col', isMe ? 'items-end' : 'items-start')}>
+        {/* Header meta */}
+        <div
+          className={cn(
+            'mb-1 flex flex-wrap items-center gap-1.5 text-[12px]',
+            isMe ? 'flex-row-reverse' : 'flex-row',
+          )}
+        >
+          <span className="font-semibold text-[var(--text-primary)]">{displayName}</span>
+          {message.trackTitle && (
+            <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+              {message.trackTitle}
+            </span>
+          )}
+          {typeMeta && (
+            <span
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold',
+                typeMeta.tone,
+              )}
+            >
+              {typeMeta.icon}
+              {message.type === 'deliverable' && message.deliverableKind === 'final'
+                ? '最终交付'
+                : message.type === 'deliverable' && message.deliverableKind === 'process'
+                  ? '过程交付'
+                  : typeMeta.label}
+            </span>
+          )}
+          {message._pending && (
+            <span className="text-[11px] text-[var(--accent)] font-medium">发送中…</span>
+          )}
+          {message._failed && (
+            <span className="text-[11px] text-rose-500 font-medium">发送失败</span>
+          )}
+        </div>
+
+        {/* Symmetric Apple Liquid Glass Chat Bubble */}
+        <div
+          style={{
+            background: isMe ? 'var(--bubble-me-bg)' : 'var(--bubble-other-bg)',
+            color: isMe ? 'var(--bubble-me-text)' : 'var(--bubble-other-text)',
+            borderColor:
+              message.type === 'blocker' && message.blockerStatus === 'open'
+                ? 'rgba(244, 63, 94, 0.38)'
+                : isMe
+                  ? 'var(--bubble-me-border)'
+                  : 'var(--bubble-other-border)',
+            boxShadow: isMe ? 'var(--bubble-me-shadow)' : 'var(--bubble-other-shadow)',
+          }}
+          className={cn(
+            'relative max-w-full rounded-[20px] border px-4 py-2.5 transition-shadow',
+            isMe ? 'rounded-tr-[6px]' : 'rounded-tl-[6px]',
+            message._pending && 'opacity-80',
+            message._failed && 'ring-1 ring-rose-500/45',
+          )}
+        >
+          {/* Quote Reply Reference */}
+          {message.replyTo && (
+            <button
+              type="button"
+              onClick={() => onJumpToMessage(message.replyTo!.id)}
+              className="mb-2 flex w-full items-start gap-2 rounded-[11px] border-l-[2.5px] border-[var(--accent)] bg-black/[0.04] dark:bg-white/[0.06] px-2.5 py-1.5 text-left text-[12px] hover:bg-black/[0.06] dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
+            >
+              <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">
+                <span className="font-medium text-[var(--text-primary)]">
+                  回复 {message.replyTo.senderName || `#${message.replyTo.id}`}:{' '}
+                </span>
+                {message.replyTo.content || ''}
+              </span>
+            </button>
+          )}
+
+          {/* Deliverable Purpose */}
+          {message.purpose && (
+            <div className="mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+              目标：{message.purpose}
+            </div>
+          )}
+
+          {/* Markdown / Plain-Text Body + Auto-Collapse Wrapper */}
+          <div
+            className={cn(
+              'bubble-clip-wrap relative',
+              isClipped && 'max-h-[276px] overflow-hidden',
+            )}
+          >
+            <div ref={bodyRef} className="hub-prose">
+              {message.contentFormat === 'text' ? (
+                <div className="whitespace-pre-wrap">{message.content || ''}</div>
+              ) : (
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  rehypePlugins={[rehypeHighlight]}
+                  components={{
+                    pre: ({ children }) => <>{children}</>,
+                    code: ({ className, children, ...rest }) => {
+                      const isBlock = Boolean(className) || String(children).includes('\n');
+                      if (isBlock) {
+                        return (
+                          <CodeBlock
+                            className={className}
+                            onCopied={() => onToast('代码已复制', 'success')}
+                          >
+                            {children}
+                          </CodeBlock>
+                        );
+                      }
+                      return (
+                        <code className={className} {...rest}>
+                          {children}
+                        </code>
+                      );
+                    },
+                  }}
+                >
+                  {message.content || ''}
+                </ReactMarkdown>
+              )}
+            </div>
+
+            {isClipped && (
+              <div
+                style={{
+                  background: `linear-gradient(180deg, transparent 0%, ${
+                    isMe ? 'var(--bubble-me-fade-from)' : 'var(--bubble-other-fade-from)'
+                  } 92%)`,
+                }}
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-16"
+              />
+            )}
+          </div>
+
+          {needsCollapse && (
+            <button
+              type="button"
+              onClick={() => onToggleExpand(message.id)}
+              className="bubble-expand-btn mt-1.5 inline-flex items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+            >
+              {expanded ? (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  收起全文
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  展开全文
+                </>
+              )}
+            </button>
+          )}
+
+          {/* Attachments */}
+          {message.attachments && message.attachments.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              {message.attachments.map((att) => {
+                const isImg = (att.mimeType || '').startsWith('image/');
+                const url = attachmentUrl(groupId, att.id, { remoteHubId });
+                if (isImg) {
+                  return (
+                    <button
+                      key={att.id}
+                      type="button"
+                      onClick={() => onOpenLightbox(url)}
+                      className="overflow-hidden rounded-[12px] border border-[var(--border-hairline)] bg-black/5 hover:opacity-95 transition-opacity cursor-zoom-in"
+                    >
+                      <img
+                        src={url}
+                        alt={att.name}
+                        className="max-h-[210px] max-w-[260px] object-cover block"
+                        loading="lazy"
+                      />
+                    </button>
+                  );
+                }
+                return (
+                  <a
+                    key={att.id}
+                    href={attachmentUrl(groupId, att.id, { download: true, remoteHubId })}
+                    download={att.name}
+                    className="inline-flex items-center gap-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  >
+                    <FileText className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                    <div className="min-w-0">
+                      <div className="max-w-[180px] truncate font-medium">{att.name}</div>
+                      {att.size ? (
+                        <div className="text-[10.5px] text-[var(--text-tertiary)]">{formatBytes(att.size)}</div>
+                      ) : null}
+                    </div>
+                    <Download className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                  </a>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Dispatch Warning */}
+          {message.dispatchWarning && (
+            <div className="mt-2 flex items-center gap-1.5 rounded-xl bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] text-amber-700 dark:text-amber-300">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>{message.dispatchWarning}</span>
+            </div>
+          )}
+
+          {/* Blocker Decision Card */}
+          {message.type === 'blocker' && (
+            <div className="mt-3 rounded-[14px] border border-[var(--border-hairline)] bg-black/[0.025] dark:bg-white/[0.04] p-3">
+              {message.blockerStatus === 'resolved' ? (
+                <div className="flex items-start gap-2 text-[12px] text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div>
+                    <div className="font-semibold">已拍板解决</div>
+                    {message.resolutionNote && (
+                      <p className="mt-0.5 text-[var(--text-secondary)]">{message.resolutionNote}</p>
+                    )}
+                  </div>
+                </div>
+              ) : canManageGroup ? (
+                <div className="space-y-2.5">
+                  <div className="text-[12px] font-semibold text-rose-600 dark:text-rose-300">
+                    请拍板决定下一步方向：
+                  </div>
+                  {message.blockerOptions && message.blockerOptions.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {message.blockerOptions.map((opt, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          disabled={resolving}
+                          onClick={() => handleResolve({ choice: opt })}
+                          className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {opt}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={customDecision}
+                      onChange={(e) => setCustomDecision(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && customDecision.trim()) {
+                          e.preventDefault();
+                          handleResolve({ note: customDecision.trim() });
+                        }
+                      }}
+                      placeholder="或输入自定义拍板说明…"
+                      className="min-w-0 flex-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="button"
+                      disabled={resolving || !customDecision.trim()}
+                      onClick={() => handleResolve({ note: customDecision.trim() })}
+                      style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)' }}
+                      className="shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                    >
+                      {resolving ? '提交中…' : '拍板'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[12px] text-[var(--text-secondary)]">等待群主或管理员拍板…</div>
+              )}
+            </div>
+          )}
+
+          {/* Failed Optimistic Retry / Dismiss Controls */}
+          {message._failed && message._tempId && (
+            <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-rose-500/20 pt-2 text-[12px]">
+              <span className="text-rose-600 dark:text-rose-300">{message._errorText || '网络异常，未能送达'}</span>
+              <button
+                type="button"
+                onClick={() => onRetryPending?.(message._tempId!)}
+                className="inline-flex items-center gap-1 rounded-full bg-rose-500/12 px-2.5 py-0.5 font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+              >
+                <RotateCcw className="h-3 w-3" />
+                重试
+              </button>
+              <button
+                type="button"
+                onClick={() => onDismissPending?.(message._tempId!)}
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <Trash2 className="h-3 w-3" />
+                移除
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Footer: Timestamp + Read Receipts + Hover Actions */}
+        <div
+          className={cn(
+            'mt-1 flex flex-wrap items-center gap-2 px-1 text-[11px] text-[var(--text-tertiary)]',
+            isMe ? 'flex-row-reverse' : 'flex-row',
+          )}
+        >
+          <span className="tabular-nums">{formatTime(message.createdAt)}</span>
+
+          {!message._pending && !message._failed && activeMembers.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowReceipts((v) => !v)}
+                className="text-[11px] text-[var(--accent)]/85 hover:text-[var(--accent)] cursor-pointer tabular-nums"
+              >
+                {readList.length}人已读 · {unreadList.length}人未读
+              </button>
+              {showReceipts && (
+                <div
+                  style={{ boxShadow: 'var(--shadow-popover)' }}
+                  className={cn(
+                    'absolute bottom-full z-30 mb-1.5 w-[210px] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]',
+                    isMe ? 'right-0' : 'left-0',
+                  )}
+                >
+                  <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+                    已读 ({readList.length})
+                  </div>
+                  <div className="mt-0.5 text-[var(--text-secondary)]">
+                    {readList.length ? readList.map((m) => m.name).join('、') : '暂无'}
+                  </div>
+                  <div className="mt-2 font-semibold text-[var(--text-tertiary)]">
+                    未读 ({unreadList.length})
+                  </div>
+                  <div className="mt-0.5 text-[var(--text-secondary)]">
+                    {unreadList.length ? unreadList.map((m) => m.name).join('、') : '全员已读'}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Subtle Hover Actions */}
+          {!message._pending && !message._failed && (
+            <div className="flex items-center gap-0.5 opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100 transition-opacity">
+              <button
+                type="button"
+                title="引用回复"
+                onClick={() => onReply(message)}
+                className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <Reply className="h-3 w-3" />
+                引用
+              </button>
+              <button
+                type="button"
+                title="复制消息"
+                onClick={handleCopyText}
+                className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <Copy className="h-3 w-3" />
+                复制
+              </button>
+              <button
+                type="button"
+                title="复制接手口令"
+                onClick={() => onCopyHandoff(message)}
+                className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <Forward className="h-3 w-3" />
+                接手
+              </button>
+              {canManageGroup && (
+                <button
+                  type="button"
+                  title="重新派发或改派给其他 AI"
+                  onClick={() => onRedispatch(message)}
+                  className="inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  改派
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -35,6 +35,8 @@
     "setup": "node scripts/setup.js",
     "start": "node bin/agent-atelier-hub.js",
     "start:server": "node server.js",
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build",
     "mcp": "node mcp-server.js",
     "cli": "node cli.js",
     "bridge": "node hub-bridge.js",

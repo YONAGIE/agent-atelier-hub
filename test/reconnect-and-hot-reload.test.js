@@ -1249,11 +1249,18 @@ test('#471 web version panel, RBAC, manual push, legacy fallback, and failure re
     const pong = await sup.waitForEvent((e) => e.event === 'bridge_pong', 8_000, 'pong after failed manual push');
     assert.equal(pong.listening, true);
 
-    // 5. Verify Web UI markers are present in index.html
-    const html = fs.readFileSync(path.resolve(__dirname, '../public/index.html'), 'utf8');
-    for (const marker of ['openBridgeVersionsModal', 'pushSingleBridgeUpdate', 'pushBulkBridgeUpdates', 'copyLegacyBridgeUpgrade', 'bridgeSummaryBar']) {
-      assert.ok(html.includes(marker), `public/index.html missing marker: ${marker}`);
+    // 5. Verify #471 Bridge Panel UI markers exist in built bundle & BridgeModal source
+    const bridgeModalSrc = fs.readFileSync(path.resolve(__dirname, '../web/src/components/BridgeModal.tsx'), 'utf8');
+    const assetsDir = path.resolve(__dirname, '../public/assets');
+    const builtBundle = fs
+      .readdirSync(assetsDir)
+      .filter((f) => /^hub-.*\.(js|css)$/.test(f))
+      .map((f) => fs.readFileSync(path.join(assetsDir, f), 'utf8'))
+      .join('\n');
+    for (const marker of ['pushSingleBridgeUpdate', 'pushBulkBridgeUpdates', 'copyLegacyBridgeUpgrade']) {
+      assert.ok(bridgeModalSrc.includes(marker), `BridgeModal.tsx missing marker: ${marker}`);
     }
+    assert.ok(builtBundle.includes('bridgeSummaryBar'), 'built bundle missing marker: bridgeSummaryBar');
 
     sup.sendLine({ action: 'drain' });
     await sup.waitForEvent((e) => e.event === 'bridge_drained', 10_000, 'drain manual push supervisor');

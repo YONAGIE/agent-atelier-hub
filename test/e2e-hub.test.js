@@ -150,8 +150,18 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
   assert.equal(indexRes.status, 200);
   const indexHtml = await indexRes.text();
   assert.ok(indexHtml.includes('Agent Atelier Hub'));
-  assert.ok(indexHtml.includes('ORIGINAL_AVATAR_PRESETS'));
   assert.ok(!indexHtml.includes('/avatars/'));
+  const scriptSrc = indexHtml.match(/src="(\/assets\/hub-app-[^"]+\.js)"/)?.[1];
+  const cssHref = indexHtml.match(/href="(\/assets\/hub-asset-[^"]+\.css)"/)?.[1];
+  assert.ok(scriptSrc, 'built Vite JS entry should be linked in public/index.html');
+  assert.ok(cssHref, 'built Vite CSS entry should be linked in public/index.html');
+  const appJsRes = await fetch(`${baseUrl}${scriptSrc}`);
+  assert.equal(appJsRes.status, 200);
+  const appJs = await appJsRes.text();
+  assert.ok(appJs.includes('moss-calm') && appJs.includes('blush-linen'), 'built bundle includes original avatar presets');
+  assert.ok(!appJs.includes('/avatars/'));
+  const appCssRes = await fetch(`${baseUrl}${cssHref}`);
+  assert.equal(appCssRes.status, 200);
 
   const vendorMd = await fetch(`${baseUrl}/vendor/markdown-it-15.0.3.min.js`);
   assert.equal(vendorMd.status, 200);

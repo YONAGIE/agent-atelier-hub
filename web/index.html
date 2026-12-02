@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Agent Atelier Hub — 多会话 AI 协作群</title>
+    <script>
+      (function () {
+        try {
+          var p = localStorage.getItem('hub_palette') || 'glass';
+          if (p !== 'glass' && p !== 'studio' && p !== 'midnight') p = 'glass';
+          document.documentElement.setAttribute('data-palette', p);
+          if (p === 'midnight') document.documentElement.classList.add('dark');
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
