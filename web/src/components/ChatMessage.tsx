@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
@@ -108,7 +108,60 @@ const TYPE_META: Record<string, { label: string; tone: string; icon?: React.Reac
   decision: { label: '群主拍板', tone: 'bg-indigo-500/14 text-indigo-600 dark:text-indigo-300' },
 };
 
-export function ChatMessage({
+const REMARK_PLUGINS = [remarkGfm];
+const REHYPE_PLUGINS = [rehypeHighlight];
+
+const MarkdownContent = React.memo(function MarkdownContent({
+  content,
+  contentFormat,
+  onToast,
+}: {
+  content: string;
+  contentFormat?: 'markdown' | 'text';
+  onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}) {
+  const components = useMemo(
+    () => ({
+      pre: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
+      code: ({
+        className,
+        children,
+        ...rest
+      }: React.HTMLAttributes<HTMLElement> & { children?: React.ReactNode }) => {
+        const isBlock = Boolean(className) || String(children).includes('\n');
+        if (isBlock) {
+          return (
+            <CodeBlock className={className} onCopied={() => onToast('代码已复制', 'success')}>
+              {children}
+            </CodeBlock>
+          );
+        }
+        return (
+          <code className={className} {...rest}>
+            {children}
+          </code>
+        );
+      },
+    }),
+    [onToast],
+  );
+
+  if (contentFormat === 'text') {
+    return <div className="whitespace-pre-wrap">{content}</div>;
+  }
+
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={REHYPE_PLUGINS}
+      components={components}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
+
+export const ChatMessage = React.memo(function ChatMessage({
   message,
   groupId,
   remoteHubId,
@@ -165,17 +218,11 @@ export function ChatMessage({
 
   useEffect(() => clearLongPress, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
-    const check = () => {
-      setNeedsCollapse(el.scrollHeight > COLLAPSE_HEIGHT + 32);
-    };
-    check();
-    const ro = new ResizeObserver(check);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [message.content, expanded]);
+    setNeedsCollapse(el.scrollHeight > COLLAPSE_HEIGHT + 32);
+  }, [message.content]);
 
   // System event pill
   if (message.type === 'system') {
@@ -285,7 +332,7 @@ export function ChatMessage({
     <div
       data-msg-id={message.id > 0 ? message.id : undefined}
       className={cn(
-        'group/msg flex w-full gap-2.5 px-4 sm:px-6 py-2',
+        'chat-msg-row group/msg flex w-full gap-2.5 px-4 sm:px-6 py-2',
         isMe ? 'flex-row-reverse' : 'flex-row',
       )}
     >
@@ -407,37 +454,11 @@ export function ChatMessage({
             )}
           >
             <div ref={bodyRef} className="hub-prose">
-              {message.contentFormat === 'text' ? (
-                <div className="whitespace-pre-wrap">{message.content || ''}</div>
-              ) : (
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
-                  rehypePlugins={[rehypeHighlight]}
-                  components={{
-                    pre: ({ children }) => <>{children}</>,
-                    code: ({ className, children, ...rest }) => {
-                      const isBlock = Boolean(className) || String(children).includes('\n');
-                      if (isBlock) {
-                        return (
-                          <CodeBlock
-                            className={className}
-                            onCopied={() => onToast('代码已复制', 'success')}
-                          >
-                            {children}
-                          </CodeBlock>
-                        );
-                      }
-                      return (
-                        <code className={className} {...rest}>
-                          {children}
-                        </code>
-                      );
-                    },
-                  }}
-                >
-                  {message.content || ''}
-                </ReactMarkdown>
-              )}
+              <MarkdownContent
+                content={message.content || ''}
+                contentFormat={message.contentFormat}
+                onToast={onToast}
+              />
             </div>
 
             {isClipped && (
@@ -658,4 +679,57 @@ export function ChatMessage({
       </div>
     </div>
   );
-}
+}, function areChatMessagePropsEqual(prev, next) {
+  if (
+    prev.isMe !== next.isMe ||
+    prev.expanded !== next.expanded ||
+    prev.canManageGroup !== next.canManageGroup ||
+    prev.groupId !== next.groupId ||
+    prev.remoteHubId !== next.remoteHubId
+  ) {
+    return false;
+  }
+  const pm = prev.message;
+  const nm = next.message;
+  if (
+    pm.id !== nm.id ||
+    pm._pending !== nm._pending ||
+    pm._failed !== nm._failed ||
+    pm._errorText !== nm._errorText ||
+    pm.content !== nm.content ||
+    pm.contentFormat !== nm.contentFormat ||
+    pm.blockerStatus !== nm.blockerStatus ||
+    pm.resolutionNote !== nm.resolutionNote ||
+    pm.dispatchWarning !== nm.dispatchWarning ||
+    (pm.attachments?.length || 0) !== (nm.attachments?.length || 0)
+  ) {
+    return false;
+  }
+  if (
+    prev.senderMember?.name !== next.senderMember?.name ||
+    prev.senderMember?.status !== next.senderMember?.status ||
+    prev.senderMember?.avatar?.value !== next.senderMember?.avatar?.value
+  ) {
+    return false;
+  }
+  if (prev.members.length !== next.members.length) return false;
+  if (pm.id > 0 && (prev.readReceipts !== next.readReceipts || prev.members !== next.members)) {
+    const countRead = (
+      members: GroupMember[],
+      receipts: Record<string, ReadReceiptEntry> | undefined,
+      msg: HubMessage,
+    ) => {
+      if (!receipts) return 0;
+      let c = 0;
+      for (const m of members) {
+        if (m.status === 'left' || m.memberId === msg.memberId) continue;
+        if (Number(receipts[m.memberId]?.lastReadId || 0) >= msg.id) c++;
+      }
+      return c;
+    };
+    if (countRead(prev.members, prev.readReceipts, pm) !== countRead(next.members, next.readReceipts, nm)) {
+      return false;
+    }
+  }
+  return true;
+});

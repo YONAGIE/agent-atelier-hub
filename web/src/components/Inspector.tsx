@@ -41,7 +41,7 @@ interface InspectorProps {
   className?: string;
 }
 
-export function Inspector({
+export const Inspector = React.memo(function Inspector({
   group,
   remoteHubId,
   activeOrigin,
@@ -394,4 +394,4 @@ export function Inspector({
       </div>
     </aside>
   );
-}
+});

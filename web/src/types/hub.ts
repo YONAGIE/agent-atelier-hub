@@ -78,12 +78,23 @@ export interface GroupSummary {
   id: string;
   name: string;
   description?: string;
+  goal?: string;
   paused?: boolean;
   groupMode?: 'open' | 'collab';
   memberCount?: number;
   onlineCount?: number;
+  messageCount?: number;
   unreadCount?: number;
   openBlockerCount?: number;
+  lastMessage?: {
+    id?: number;
+    memberId?: string;
+    senderName?: string;
+    type?: string;
+    content?: string;
+    createdAt?: string;
+    attachments?: Array<{ id?: string; name?: string }>;
+  } | null;
   lastMessagePreview?: string;
   lastMessageAt?: string;
   updatedAt?: string;

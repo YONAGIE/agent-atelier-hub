@@ -29,7 +29,7 @@ interface ChatHeaderProps {
   onOpenCommandPalette: () => void;
 }
 
-export function ChatHeader({
+export const ChatHeader = React.memo(function ChatHeader({
   group,
   selectedTrackId,
   onSelectTrack,
@@ -209,4 +209,4 @@ export function ChatHeader({
       )}
     </header>
   );
-}
+});

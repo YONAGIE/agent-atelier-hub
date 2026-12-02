@@ -26,7 +26,7 @@ import { Sidebar, groupCompositeKey } from '@/components/Sidebar';
 import { ChatHeader } from '@/components/ChatHeader';
 import { BlockerBanner } from '@/components/BlockerBanner';
 import { ChatMessage } from '@/components/ChatMessage';
-import { Composer } from '@/components/Composer';
+import { Composer, type ComposerHandle } from '@/components/Composer';
 import { Inspector } from '@/components/Inspector';
 import { MemberStatusPopover } from '@/components/MemberStatusPopover';
 import { MemberDetailModal } from '@/components/MemberDetailModal';
@@ -123,12 +123,12 @@ export function App() {
   const [humanInviteCards, setHumanInviteCards] = useState<HumanInviteCardRecord[]>([]);
 
   // ===== Chat & Composer State =====
-  const [draft, setDraft] = useState('');
   const [replyTo, setReplyTo] = useState<HubMessage | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentRecord[]>([]);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [optimisticMsgs, setOptimisticMsgs] = useState<HubMessage[]>([]);
+  const [visibleLimit, setVisibleLimit] = useState(60);
   const [expandedMsgIds, setExpandedMsgIds] = useState<Set<number>>(() => new Set());
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
@@ -154,11 +154,25 @@ export function App() {
 
   // ===== Refs =====
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composerRef = useRef<ComposerHandle>(null);
   const isNearBottomRef = useRef(true);
   const lastMsgCountRef = useRef(0);
+  const lastMarkedReadRef = useRef<{ key: string; msgId: number }>({ key: '', msgId: 0 });
+  const loadingOlderRef = useRef(false);
   const activeTargetRef = useRef(activeTarget);
   activeTargetRef.current = activeTarget;
+  const currentGroupRef = useRef(currentGroup);
+  currentGroupRef.current = currentGroup;
+  const optimisticMsgsRef = useRef(optimisticMsgs);
+  optimisticMsgsRef.current = optimisticMsgs;
+  const replyToRef = useRef(replyTo);
+  replyToRef.current = replyTo;
+  const pendingAttachmentsRef = useRef(pendingAttachments);
+  pendingAttachmentsRef.current = pendingAttachments;
+  const selectedTrackIdRef = useRef(selectedTrackId);
+  selectedTrackIdRef.current = selectedTrackId;
+  const authMetaRef = useRef(authMeta);
+  authMetaRef.current = authMeta;
 
   // ===== Toast helper =====
   const pushToast = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
@@ -264,7 +278,11 @@ export function App() {
   );
 
   const loadGroupDetail = useCallback(
-    async (groupId: string, remoteHubId: string | null = null, opts?: { silent?: boolean }) => {
+    async (
+      groupId: string,
+      remoteHubId: string | null = null,
+      opts?: { silent?: boolean; skipInvites?: boolean },
+    ) => {
       try {
         const detail = await api.getGroup(groupId, remoteHubId);
         // Only apply if still focused on this group
@@ -276,32 +294,42 @@ export function App() {
         if (detail.taskStates) setTaskStates(detail.taskStates);
 
         // Clean reconciled optimistic messages
-        const persistedClientIds = new Set(
-          (detail.messages || []).map((m) => m.clientMessageId).filter(Boolean),
-        );
-        if (persistedClientIds.size > 0) {
-          setOptimisticMsgs((prev) =>
-            prev.filter((m) => !m.clientMessageId || !persistedClientIds.has(m.clientMessageId)),
+        if (optimisticMsgsRef.current.length > 0) {
+          const persistedClientIds = new Set(
+            (detail.messages || []).map((m) => m.clientMessageId).filter(Boolean),
           );
+          if (persistedClientIds.size > 0) {
+            setOptimisticMsgs((prev) =>
+              prev.filter((m) => !m.clientMessageId || !persistedClientIds.has(m.clientMessageId)),
+            );
+          }
         }
 
-        // Load invites in parallel (best effort)
-        api
-          .listInvites(groupId, remoteHubId)
-          .then((r) => setInvites(r.invites || []))
-          .catch(() => setInvites([]));
-        if (detail.viewer?.canManageGroup) {
+        // Load invites only when needed (skip on routine message/read SSE ticks)
+        if (!opts?.skipInvites) {
           api
-            .listHumanInviteCards(groupId, remoteHubId)
-            .then((r) => setHumanInviteCards(r.cards || []))
-            .catch(() => setHumanInviteCards([]));
-        } else {
-          setHumanInviteCards([]);
+            .listInvites(groupId, remoteHubId)
+            .then((r) => setInvites(r.invites || []))
+            .catch(() => setInvites([]));
+          if (detail.viewer?.canManageGroup) {
+            api
+              .listHumanInviteCards(groupId, remoteHubId)
+              .then((r) => setHumanInviteCards(r.cards || []))
+              .catch(() => setHumanInviteCards([]));
+          } else {
+            setHumanInviteCards([]);
+          }
         }
 
-        // Mark latest message read
+        // Mark latest message read ONLY when latest message ID actually advanced
         const latestMsg = detail.messages?.[detail.messages.length - 1];
-        if (latestMsg && latestMsg.id > 0) {
+        const groupKey = `${remoteHubId || 'local'}::${groupId}`;
+        if (
+          latestMsg &&
+          latestMsg.id > 0 &&
+          (lastMarkedReadRef.current.key !== groupKey || latestMsg.id > lastMarkedReadRef.current.msgId)
+        ) {
+          lastMarkedReadRef.current = { key: groupKey, msgId: latestMsg.id };
           api.markRead(groupId, latestMsg.id, remoteHubId).catch(() => {});
         }
       } catch (err) {
@@ -374,21 +402,38 @@ export function App() {
     bootstrapSession();
   }, []);
 
-  // ===== Real-time SSE + Polling Fallback =====
+  // ===== Real-time SSE (Coalesced Debounce) + Disconnected Polling Fallback =====
   useEffect(() => {
     if (!authMeta?.authenticated) return;
     let closed = false;
     let es: EventSource | null = null;
+    let sseOpen = false;
     let reconnectTimer: number | null = null;
+    let debounceTimer: number | null = null;
     let pollTimer: number | null = null;
     let backoffMs = 1500;
+    let pendingNeedsDetail = false;
+    let pendingNeedsInvites = false;
 
-    const refreshActive = () => {
+    const flushRefresh = () => {
+      debounceTimer = null;
+      const needDetail = pendingNeedsDetail;
+      const needInvites = pendingNeedsInvites;
+      pendingNeedsDetail = false;
+      pendingNeedsInvites = false;
+
       loadGroups().catch(() => {});
       const cur = activeTargetRef.current;
-      if (cur) {
-        loadGroupDetail(cur.id, cur.remoteHubId, { silent: true });
+      if (cur && needDetail) {
+        loadGroupDetail(cur.id, cur.remoteHubId, { silent: true, skipInvites: !needInvites });
       }
+    };
+
+    const scheduleRefresh = (opts: { detail: boolean; invites?: boolean }) => {
+      if (opts.detail) pendingNeedsDetail = true;
+      if (opts.invites) pendingNeedsInvites = true;
+      if (debounceTimer !== null) return;
+      debounceTimer = window.setTimeout(flushRefresh, 280);
     };
 
     const connect = () => {
@@ -396,18 +441,26 @@ export function App() {
       try {
         es = new EventSource('/api/events');
         es.onopen = () => {
+          sseOpen = true;
           backoffMs = 1500;
         };
         es.onmessage = (ev) => {
+          let payload: { kind?: string; type?: string; groupId?: string } = {};
           try {
-            const payload = JSON.parse(ev.data || '{}');
-            if (payload.kind === 'ping' || payload.type === 'ping') return;
+            payload = JSON.parse(ev.data || '{}');
           } catch {
-            // Non-JSON keepalive
+            return;
           }
-          refreshActive();
+          const kind = payload.kind || payload.type || '';
+          if (kind === 'ping' || kind === 'connected') return;
+          const cur = activeTargetRef.current;
+          const touchesCurrent = !payload.groupId || payload.groupId === '*' || payload.groupId === cur?.id;
+          const touchesInvites =
+            kind.includes('member') || kind.includes('invite') || kind.includes('meta');
+          scheduleRefresh({ detail: touchesCurrent, invites: touchesInvites });
         };
         es.onerror = () => {
+          sseOpen = false;
           es?.close();
           es = null;
           if (!closed) {
@@ -416,22 +469,28 @@ export function App() {
           }
         };
       } catch {
-        // Fallback polling will keep it fresh
+        sseOpen = false;
       }
     };
 
     connect();
-    pollTimer = window.setInterval(refreshActive, 15000);
+    // Fallback poll ONLY runs when SSE stream is disconnected
+    pollTimer = window.setInterval(() => {
+      if (!sseOpen && document.visibilityState === 'visible') {
+        scheduleRefresh({ detail: true, invites: false });
+      }
+    }, 25000);
 
     return () => {
       closed = true;
       es?.close();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (debounceTimer) window.clearTimeout(debounceTimer);
       if (pollTimer) window.clearInterval(pollTimer);
     };
   }, [authMeta?.authenticated, loadGroups, loadGroupDetail]);
 
-  // ===== Visible Messages & Auto-Scroll =====
+  // ===== Visible Messages (Progressive Window) & Auto-Scroll =====
   const visibleMessages = useMemo(() => {
     const base = currentGroup?.messages || [];
     const filtered =
@@ -445,6 +504,40 @@ export function App() {
     );
     return [...filtered, ...pendingForGroup];
   }, [currentGroup?.messages, selectedTrackId, optimisticMsgs]);
+
+  const hiddenOlderCount = Math.max(0, visibleMessages.length - visibleLimit);
+  const renderedMessages = useMemo(
+    () => (hiddenOlderCount > 0 ? visibleMessages.slice(-visibleLimit) : visibleMessages),
+    [visibleMessages, visibleLimit, hiddenOlderCount],
+  );
+
+  const memberMap = useMemo(
+    () => Object.fromEntries((currentGroup?.members || []).map((m) => [m.memberId, m])),
+    [currentGroup?.members],
+  );
+
+  const openBlockers = useMemo(
+    () =>
+      (currentGroup?.openBlockers || []).filter(
+        (b) => selectedTrackId === 'ALL' || !b.trackId || b.trackId === selectedTrackId,
+      ),
+    [currentGroup?.openBlockers, selectedTrackId],
+  );
+
+  const loadOlderMessages = useCallback(() => {
+    if (hiddenOlderCount <= 0 || loadingOlderRef.current) return;
+    const el = scrollContainerRef.current;
+    const prevHeight = el?.scrollHeight || 0;
+    const prevTop = el?.scrollTop || 0;
+    loadingOlderRef.current = true;
+    setVisibleLimit((n) => n + 60);
+    requestAnimationFrame(() => {
+      if (el) {
+        el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+      }
+      loadingOlderRef.current = false;
+    });
+  }, [hiddenOlderCount]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollContainerRef.current;
@@ -469,198 +562,278 @@ export function App() {
     }
   }, [visibleMessages.length, scrollToBottom]);
 
-  const handleScroll = () => {
+  const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const near = distFromBottom < 96;
     isNearBottomRef.current = near;
-    setShowScrollBottom(!near);
-    if (near) setUnreadBelowCount(0);
-  };
+    setShowScrollBottom((prev) => (prev === !near ? prev : !near));
+    if (near) setUnreadBelowCount((prev) => (prev === 0 ? prev : 0));
+    if (el.scrollTop < 80 && hiddenOlderCount > 0) {
+      loadOlderMessages();
+    }
+  }, [hiddenOlderCount, loadOlderMessages]);
 
   // ===== Select Group =====
-  const handleSelectGroup = async (g: GroupSummary) => {
-    const next = {
-      id: g.id,
-      remoteHubId: g.remoteHubId || null,
-      remoteOrigin: g.remoteOrigin || null,
-    };
-    setActiveTarget(next);
-    activeTargetRef.current = next;
-    setSelectedTrackId('ALL');
-    setReplyTo(null);
-    setPendingAttachments([]);
-    setOptimisticMsgs([]);
-    lastMsgCountRef.current = 0;
-    setMobileView('chat');
-    await loadGroupDetail(next.id, next.remoteHubId);
-  };
+  const handleSelectGroup = useCallback(
+    async (g: GroupSummary) => {
+      const next = {
+        id: g.id,
+        remoteHubId: g.remoteHubId || null,
+        remoteOrigin: g.remoteOrigin || null,
+      };
+      setActiveTarget(next);
+      activeTargetRef.current = next;
+      setSelectedTrackId('ALL');
+      setVisibleLimit(60);
+      setReplyTo(null);
+      setPendingAttachments([]);
+      setOptimisticMsgs([]);
+      lastMsgCountRef.current = 0;
+      isNearBottomRef.current = true;
+      setMobileView('chat');
+      await loadGroupDetail(next.id, next.remoteHubId);
+    },
+    [loadGroupDetail],
+  );
 
   // ===== Send / Retry / Dismiss Optimistic Message =====
-  const dispatchMessagePayload = async (
-    tempId: string,
-    payload: {
-      content: string;
-      trackId: string | null;
-      replyToId: number | null;
-      attachmentIds: string[];
-      clientMessageId: string;
-    },
-    target: { id: string; remoteHubId: string | null },
-  ) => {
-    try {
-      await api.sendMessage(target.id, payload, target.remoteHubId);
-      await loadGroupDetail(target.id, target.remoteHubId, { silent: true });
-      setOptimisticMsgs((prev) => prev.filter((m) => m._tempId !== tempId));
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : '发送失败';
-      setOptimisticMsgs((prev) =>
-        prev.map((m) =>
-          m._tempId === tempId ? { ...m, _pending: false, _failed: true, _errorText: errMsg } : m,
-        ),
-      );
-      pushToast(errMsg, 'error');
-    }
-  };
-
-  const handleSend = async () => {
-    if (!currentGroup || !activeTarget) return;
-    const content = draft.trim();
-    if (!content && pendingAttachments.length === 0) return;
-
-    const clientMessageId = generateClientMessageId();
-    const tempId = clientMessageId;
-    const trackId = selectedTrackId !== 'ALL' ? selectedTrackId : currentGroup.state?.tracks?.[0]?.id || null;
-    const myId = currentGroup.viewer?.memberId || 'owner';
-    const meMem = currentGroup.members.find((m) => m.memberId === myId);
-
-    const payload = {
-      content: content || (pendingAttachments.length ? '（发送了附件）' : ''),
-      trackId,
-      replyToId: replyTo?.id || null,
-      attachmentIds: pendingAttachments.map((a) => a.id),
-      clientMessageId,
-    };
-
-    const optimistic: HubMessage = {
-      id: -Date.now(),
-      clientMessageId,
-      memberId: myId,
-      senderName: meMem?.name || authMeta?.account?.profile?.name || '我',
-      senderAvatar: meMem?.avatar || authMeta?.account?.profile?.avatar || null,
-      type: 'chat',
-      content: payload.content,
-      trackId,
-      replyTo: replyTo
-        ? { id: replyTo.id, senderName: replyTo.senderName, content: replyTo.content }
-        : null,
-      attachments: [...pendingAttachments],
-      createdAt: new Date().toISOString(),
-      _pending: true,
-      _tempId: tempId,
-      _rawPayload: payload,
-    };
-
-    setOptimisticMsgs((prev) => [...prev, optimistic]);
-    setDraft('');
-    setReplyTo(null);
-    setPendingAttachments([]);
-    setSending(true);
-    isNearBottomRef.current = true;
-    requestAnimationFrame(() => scrollToBottom('smooth'));
-
-    try {
-      await dispatchMessagePayload(tempId, payload, activeTarget);
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const retryPendingMessage = async (tempId: string) => {
-    if (!activeTarget) return;
-    const found = optimisticMsgs.find((m) => m._tempId === tempId);
-    if (!found || !found._rawPayload) return;
-    setOptimisticMsgs((prev) =>
-      prev.map((m) => (m._tempId === tempId ? { ...m, _pending: true, _failed: false, _errorText: undefined } : m)),
-    );
-    await dispatchMessagePayload(
-      tempId,
-      found._rawPayload as {
+  const dispatchMessagePayload = useCallback(
+    async (
+      tempId: string,
+      payload: {
         content: string;
         trackId: string | null;
         replyToId: number | null;
         attachmentIds: string[];
         clientMessageId: string;
       },
-      activeTarget,
-    );
-  };
+      target: { id: string; remoteHubId: string | null },
+    ) => {
+      try {
+        await api.sendMessage(target.id, payload, target.remoteHubId);
+        await loadGroupDetail(target.id, target.remoteHubId, { silent: true, skipInvites: true });
+        setOptimisticMsgs((prev) => prev.filter((m) => m._tempId !== tempId));
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : '发送失败';
+        setOptimisticMsgs((prev) =>
+          prev.map((m) =>
+            m._tempId === tempId ? { ...m, _pending: false, _failed: true, _errorText: errMsg } : m,
+          ),
+        );
+        pushToast(errMsg, 'error');
+      }
+    },
+    [loadGroupDetail, pushToast],
+  );
 
-  const dismissPendingMessage = (tempId: string) => {
+  const handleSend = useCallback(
+    async (rawText: string) => {
+      const grp = currentGroupRef.current;
+      const target = activeTargetRef.current;
+      if (!grp || !target) return;
+      const content = rawText.trim();
+      const atts = pendingAttachmentsRef.current;
+      if (!content && atts.length === 0) return;
+
+      const clientMessageId = generateClientMessageId();
+      const tempId = clientMessageId;
+      const selTrack = selectedTrackIdRef.current;
+      const trackId = selTrack !== 'ALL' ? selTrack : grp.state?.tracks?.[0]?.id || null;
+      const myId = grp.viewer?.memberId || 'owner';
+      const meMem = grp.members.find((m) => m.memberId === myId);
+      const curReply = replyToRef.current;
+
+      const payload = {
+        content: content || (atts.length ? '（发送了附件）' : ''),
+        trackId,
+        replyToId: curReply?.id || null,
+        attachmentIds: atts.map((a) => a.id),
+        clientMessageId,
+      };
+
+      const optimistic: HubMessage = {
+        id: -Date.now(),
+        clientMessageId,
+        memberId: myId,
+        senderName: meMem?.name || authMetaRef.current?.account?.profile?.name || '我',
+        senderAvatar: meMem?.avatar || authMetaRef.current?.account?.profile?.avatar || null,
+        type: 'chat',
+        content: payload.content,
+        trackId,
+        replyTo: curReply
+          ? { id: curReply.id, senderName: curReply.senderName, content: curReply.content }
+          : null,
+        attachments: [...atts],
+        createdAt: new Date().toISOString(),
+        _pending: true,
+        _tempId: tempId,
+        _rawPayload: payload,
+      };
+
+      setOptimisticMsgs((prev) => [...prev, optimistic]);
+      setReplyTo(null);
+      setPendingAttachments([]);
+      setSending(true);
+      isNearBottomRef.current = true;
+      requestAnimationFrame(() => scrollToBottom('smooth'));
+
+      try {
+        await dispatchMessagePayload(tempId, payload, target);
+      } finally {
+        setSending(false);
+      }
+    },
+    [dispatchMessagePayload, scrollToBottom],
+  );
+
+  const retryPendingMessage = useCallback(
+    async (tempId: string) => {
+      const target = activeTargetRef.current;
+      if (!target) return;
+      const found = optimisticMsgsRef.current.find((m) => m._tempId === tempId);
+      if (!found || !found._rawPayload) return;
+      setOptimisticMsgs((prev) =>
+        prev.map((m) => (m._tempId === tempId ? { ...m, _pending: true, _failed: false, _errorText: undefined } : m)),
+      );
+      await dispatchMessagePayload(
+        tempId,
+        found._rawPayload as {
+          content: string;
+          trackId: string | null;
+          replyToId: number | null;
+          attachmentIds: string[];
+          clientMessageId: string;
+        },
+        target,
+      );
+    },
+    [dispatchMessagePayload],
+  );
+
+  const dismissPendingMessage = useCallback((tempId: string) => {
     setOptimisticMsgs((prev) => prev.filter((m) => m._tempId !== tempId));
-  };
+  }, []);
 
   // ===== Upload Attachments =====
-  const handleUploadFiles = async (files: FileList | File[]) => {
-    if (!currentGroup || !activeTarget) return;
-    const list = Array.from(files);
-    if (list.length === 0) return;
-    setUploading(true);
-    try {
-      const trackId = selectedTrackId !== 'ALL' ? selectedTrackId : currentGroup.state?.tracks?.[0]?.id || null;
-      for (const file of list) {
-        if (file.size > 12 * 1024 * 1024) {
-          pushToast(`${file.name} 超过 12MB 限制`, 'error');
-          continue;
+  const handleUploadFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const grp = currentGroupRef.current;
+      const target = activeTargetRef.current;
+      if (!grp || !target) return;
+      const list = Array.from(files);
+      if (list.length === 0) return;
+      setUploading(true);
+      try {
+        const selTrack = selectedTrackIdRef.current;
+        const trackId = selTrack !== 'ALL' ? selTrack : grp.state?.tracks?.[0]?.id || null;
+        for (const file of list) {
+          if (file.size > 12 * 1024 * 1024) {
+            pushToast(`${file.name} 超过 12MB 限制`, 'error');
+            continue;
+          }
+          const contentBase64 = await fileToBase64(file);
+          const { attachment } = await api.uploadAttachment(
+            target.id,
+            {
+              name: file.name || `upload_${Date.now()}.bin`,
+              mimeType: file.type || 'application/octet-stream',
+              contentBase64,
+              trackId,
+            },
+            target.remoteHubId,
+          );
+          setPendingAttachments((prev) => [...prev, attachment]);
         }
-        const contentBase64 = await fileToBase64(file);
-        const { attachment } = await api.uploadAttachment(
-          activeTarget.id,
-          {
-            name: file.name || `upload_${Date.now()}.bin`,
-            mimeType: file.type || 'application/octet-stream',
-            contentBase64,
-            trackId,
-          },
-          activeTarget.remoteHubId,
-        );
-        setPendingAttachments((prev) => [...prev, attachment]);
+        pushToast(`已上传 ${list.length} 个附件，发送消息时附带`, 'success');
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '附件上传失败', 'error');
+      } finally {
+        setUploading(false);
       }
-      pushToast(`已上传 ${list.length} 个附件，发送消息时附带`, 'success');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : '附件上传失败', 'error');
-    } finally {
-      setUploading(false);
-    }
-  };
+    },
+    [pushToast],
+  );
 
-  // ===== Jump to Message + Highlight Flash =====
-  const jumpToMessage = (msgId: number) => {
-    const el = scrollContainerRef.current?.querySelector(`[data-msg-id="${msgId}"]`) as HTMLElement | null;
-    if (!el) {
-      if (selectedTrackId !== 'ALL') {
-        setSelectedTrackId('ALL');
-        setTimeout(() => jumpToMessage(msgId), 120);
+  // ===== Stable Message Callbacks (keeps React.memo 100% effective) =====
+  const handleToggleExpand = useCallback((id: number) => {
+    setExpandedMsgIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleOpenContextMenu = useCallback((m: HubMessage, x: number, y: number, selectedText?: string) => {
+    setContextMenu({ message: m, x, y, selectedText });
+  }, []);
+
+  const handleResolveBlocker = useCallback(
+    async (m: HubMessage, payload: { choice?: string; note?: string }) => {
+      const target = activeTargetRef.current;
+      if (!target) return;
+      try {
+        await api.resolveBlocker(target.id, m.id, payload, target.remoteHubId);
+        pushToast('已拍板解决该卡点', 'success');
+        await loadGroupDetail(target.id, target.remoteHubId, { skipInvites: true });
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '拍板失败', 'error');
+      }
+    },
+    [loadGroupDetail, pushToast],
+  );
+
+  const handleOpenLightbox = useCallback((src: string) => setLightboxSrc(src), []);
+
+  const handleAvatarClick = useCallback((mem: GroupMember, anchorEl: HTMLElement) => {
+    setStatusCard({ member: mem, rect: anchorEl.getBoundingClientRect() });
+  }, []);
+
+  const handleCancelReply = useCallback(() => setReplyTo(null), []);
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const handleScrollBottomClick = useCallback(() => scrollToBottom('smooth'), [scrollToBottom]);
+
+  // ===== Jump to Message + Highlight Flash (auto-expands window if older) =====
+  const jumpToMessage = useCallback(
+    (msgId: number) => {
+      const scrollAndFlash = () => {
+        const el = scrollContainerRef.current?.querySelector(`[data-msg-id="${msgId}"]`) as HTMLElement | null;
+        if (!el) return false;
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.remove('msg-flash');
+        void el.offsetWidth;
+        el.classList.add('msg-flash');
+        return true;
+      };
+      if (scrollAndFlash()) return;
+
+      // Expand track filter & progressive window if target exists in history
+      const allMsgs = currentGroupRef.current?.messages || [];
+      const idx = allMsgs.findIndex((m) => m.id === msgId);
+      if (idx >= 0) {
+        if (selectedTrackIdRef.current !== 'ALL') setSelectedTrackId('ALL');
+        const needed = allMsgs.length - idx + 20;
+        setVisibleLimit((cur) => Math.max(cur, needed));
+        setTimeout(() => {
+          if (!scrollAndFlash()) pushToast(`未在当前列表中找到消息 #${msgId}`, 'info');
+        }, 120);
       } else {
         pushToast(`未在当前列表中找到消息 #${msgId}`, 'info');
       }
-      return;
-    }
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    el.classList.remove('msg-flash');
-    void el.offsetWidth;
-    el.classList.add('msg-flash');
-  };
+    },
+    [pushToast],
+  );
 
   // ===== Mention Helper =====
-  const handleMentionMember = (name: string) => {
-    setDraft((prev) => {
-      const needsSpace = prev.length > 0 && !prev.endsWith(' ');
-      return `${prev}${needsSpace ? ' ' : ''}@${name} `;
-    });
-    requestAnimationFrame(() => textareaRef.current?.focus());
-  };
+  const handleMentionMember = useCallback((name: string) => {
+    composerRef.current?.insertMention(name);
+  }, []);
 
   // ===== Panel Resize Splitters (Left & Right) =====
   const startResize = (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
@@ -742,10 +915,6 @@ export function App() {
   const activeGroupKey = activeTarget
     ? groupCompositeKey({ id: activeTarget.id, remoteHubId: activeTarget.remoteHubId })
     : null;
-  const openBlockers = (currentGroup?.openBlockers || []).filter(
-    (b) => selectedTrackId === 'ALL' || !b.trackId || b.trackId === selectedTrackId,
-  );
-  const memberMap = Object.fromEntries((currentGroup?.members || []).map((m) => [m.memberId, m]));
 
   return (
     <TooltipProvider>
@@ -823,7 +992,7 @@ export function App() {
           />
         </div>
 
-        {/* CENTER STAGE: Floating Apple Liquid Glass Chat Canvas */}
+        {/* CENTER STAGE: Floating Apple Liquid Glass Chat Canvas (no nested double backdrop-filter for 60fps scroll) */}
         <main
           onDragOver={(e) => {
             if (!currentGroup) return;
@@ -841,7 +1010,7 @@ export function App() {
           style={{ boxShadow: 'var(--shadow-panel)' }}
           className={cn(
             'relative flex min-w-0 flex-1 flex-col overflow-hidden',
-            'bg-[var(--bg-canvas-solid)] md:bg-[var(--bg-canvas)] md:apple-glass md:rounded-[22px] md:border md:border-[var(--glass-rim)]',
+            'bg-[var(--bg-canvas-solid)] md:bg-[var(--bg-canvas)] md:rounded-[22px] md:border md:border-[var(--glass-rim)]',
             mobileView === 'list' ? 'hidden md:flex' : 'flex fixed inset-0 z-20 md:relative md:inset-auto',
           )}
         >
@@ -907,77 +1076,68 @@ export function App() {
                       </button>
                     </div>
                   ) : (
-                    visibleMessages.map((msg) => {
-                      const myId = currentGroup.viewer?.memberId || 'owner';
-                      const isMe = msg.memberId === myId;
-                      return (
-                        <ChatMessage
-                          key={msg._tempId || msg.id}
-                          message={msg}
-                          groupId={currentGroup.meta.id}
-                          remoteHubId={activeTarget?.remoteHubId}
-                          isMe={isMe}
-                          canManageGroup={Boolean(currentGroup.viewer?.canManageGroup)}
-                          senderMember={memberMap[msg.memberId] || null}
-                          members={currentGroup.members}
-                          readReceipts={currentGroup.state?.readReceipts}
-                          expanded={!uiPrefs.autoCollapseLong || expandedMsgIds.has(msg.id)}
-                          onToggleExpand={(id) => {
-                            setExpandedMsgIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(id)) next.delete(id);
-                              else next.add(id);
-                              return next;
-                            });
-                          }}
-                          onJumpToMessage={jumpToMessage}
-                          onOpenContextMenu={(m, x, y, selectedText) => {
-                            setContextMenu({ message: m, x, y, selectedText });
-                          }}
-                          onResolveBlocker={async (m, payload) => {
-                            if (!activeTarget) return;
-                            try {
-                              await api.resolveBlocker(activeTarget.id, m.id, payload, activeTarget.remoteHubId);
-                              pushToast('已拍板解决该卡点', 'success');
-                              await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
-                            } catch (err) {
-                              pushToast(err instanceof Error ? err.message : '拍板失败', 'error');
-                            }
-                          }}
-                          onRetryPending={retryPendingMessage}
-                          onDismissPending={dismissPendingMessage}
-                          onOpenLightbox={(src) => setLightboxSrc(src)}
-                          onAvatarClick={(mem, anchorEl) => {
-                            setStatusCard({ member: mem, rect: anchorEl.getBoundingClientRect() });
-                          }}
-                          onToast={pushToast}
-                        />
-                      );
-                    })
+                    <>
+                      {hiddenOlderCount > 0 && (
+                        <div className="mb-3 flex justify-center">
+                          <button
+                            type="button"
+                            onClick={loadOlderMessages}
+                            className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-3.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition-colors cursor-pointer"
+                          >
+                            加载更早的消息（还有 {hiddenOlderCount} 条）
+                          </button>
+                        </div>
+                      )}
+                      {renderedMessages.map((msg) => {
+                        const myId = currentGroup.viewer?.memberId || 'owner';
+                        const isMe = msg.memberId === myId;
+                        return (
+                          <ChatMessage
+                            key={msg._tempId || msg.id}
+                            message={msg}
+                            groupId={currentGroup.meta.id}
+                            remoteHubId={activeTarget?.remoteHubId}
+                            isMe={isMe}
+                            canManageGroup={Boolean(currentGroup.viewer?.canManageGroup)}
+                            senderMember={memberMap[msg.memberId] || null}
+                            members={currentGroup.members}
+                            readReceipts={currentGroup.state?.readReceipts}
+                            expanded={!uiPrefs.autoCollapseLong || expandedMsgIds.has(msg.id)}
+                            onToggleExpand={handleToggleExpand}
+                            onJumpToMessage={jumpToMessage}
+                            onOpenContextMenu={handleOpenContextMenu}
+                            onResolveBlocker={handleResolveBlocker}
+                            onRetryPending={retryPendingMessage}
+                            onDismissPending={dismissPendingMessage}
+                            onOpenLightbox={handleOpenLightbox}
+                            onAvatarClick={handleAvatarClick}
+                            onToast={pushToast}
+                          />
+                        );
+                      })}
+                    </>
                   )}
                 </div>
               </div>
 
-              {/* Floating Liquid Glass Composer Dock */}
+              {/* Floating Liquid Glass Composer Dock (isolated draft state -> 0 parent re-renders while typing!) */}
               <Composer
+                ref={composerRef}
                 groupId={currentGroup.meta.id}
                 remoteHubId={activeTarget?.remoteHubId}
-                value={draft}
-                onChange={setDraft}
                 onSend={handleSend}
                 sending={sending}
                 disabled={false}
                 replyTo={replyTo}
-                onCancelReply={() => setReplyTo(null)}
+                onCancelReply={handleCancelReply}
                 pendingAttachments={pendingAttachments}
                 onUploadFiles={handleUploadFiles}
-                onRemoveAttachment={(id) => setPendingAttachments((prev) => prev.filter((a) => a.id !== id))}
+                onRemoveAttachment={handleRemoveAttachment}
                 uploading={uploading}
                 members={currentGroup.members}
                 showScrollBottom={showScrollBottom}
                 unreadBelowCount={unreadBelowCount}
-                onScrollToBottom={() => scrollToBottom('smooth')}
-                textareaRef={textareaRef}
+                onScrollToBottom={handleScrollBottomClick}
               />
 
               {/* Drag-and-Drop Overlay */}
@@ -1320,7 +1480,7 @@ export function App() {
         onClose={() => setContextMenu(null)}
         onReply={(m) => {
           setReplyTo(m);
-          requestAnimationFrame(() => textareaRef.current?.focus());
+          composerRef.current?.focus();
         }}
         onCopyAll={async (m) => {
           if (await copyToClipboard(m.content || '')) pushToast('已复制全文', 'success');

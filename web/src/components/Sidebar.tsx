@@ -35,7 +35,24 @@ export function groupCompositeKey(g: Pick<GroupSummary, 'id' | 'remoteHubId'>): 
   return g.remoteHubId ? `${g.remoteHubId}::${g.id}` : g.id;
 }
 
-export function Sidebar({
+function formatGroupPreview(g: GroupSummary): string {
+  const lm = g.lastMessage;
+  if (lm) {
+    const raw = String(lm.content || '')
+      .replace(/```[\s\S]*?```/g, '[代码]')
+      .replace(/[#>*_`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const body = raw || (lm.attachments && lm.attachments.length > 0 ? `[附件] ${lm.attachments[0]?.name || ''}` : '');
+    if (body) {
+      if (lm.type === 'system') return body;
+      return lm.senderName ? `${lm.senderName}: ${body}` : body;
+    }
+  }
+  return g.lastMessagePreview || g.description || g.goal || '暂无消息，点击进入协作';
+}
+
+export const Sidebar = React.memo(function Sidebar({
   authMeta,
   groups,
   activeGroupKey,
@@ -100,12 +117,12 @@ export function Sidebar({
               )}
             </div>
             <p className="mt-0.5 truncate text-[12px] text-[var(--text-secondary)]">
-              {g.lastMessagePreview || g.description || '暂无消息，点击进入协作'}
+              {formatGroupPreview(g)}
             </p>
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
             <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
-              {formatTime(g.lastMessageAt || g.updatedAt)}
+              {formatTime(g.lastMessage?.createdAt || g.lastMessageAt || g.updatedAt)}
             </span>
             <div className="flex items-center gap-1.5">
               {(g.onlineCount || 0) > 0 && (
@@ -290,4 +307,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});
