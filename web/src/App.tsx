@@ -144,12 +144,12 @@ export function App() {
   const [aiInviteOpen, setAiInviteOpen] = useState(false);
   const [humanInviteOpen, setHumanInviteOpen] = useState(false);
   const [bridgeOpen, setBridgeOpen] = useState(false);
-  const [selectedMember, setSelectedMember] = useState<GroupMember | null>(null);
+  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [redispatchTarget, setRedispatchTarget] = useState<HubMessage | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [textSelectMessage, setTextSelectMessage] = useState<HubMessage | null>(null);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
-  const [statusCard, setStatusCard] = useState<{ member: GroupMember; rect: DOMRect } | null>(null);
+  const [statusCard, setStatusCard] = useState<{ memberId: string; rect: DOMRect } | null>(null);
   const [postJoinWelcome, setPostJoinWelcome] = useState<{ groupId: string; groupName: string } | null>(null);
 
   // ===== Refs =====
@@ -796,7 +796,7 @@ export function App() {
   const handleOpenLightbox = useCallback((src: string) => setLightboxSrc(src), []);
 
   const handleAvatarClick = useCallback((mem: GroupMember, anchorEl: HTMLElement) => {
-    setStatusCard({ member: mem, rect: anchorEl.getBoundingClientRect() });
+    setStatusCard({ memberId: mem.memberId, rect: anchorEl.getBoundingClientRect() });
   }, []);
 
   const handleCancelReply = useCallback(() => setReplyTo(null), []);
@@ -1225,7 +1225,7 @@ export function App() {
               humanInviteCards={humanInviteCards}
               onClose={() => setInspectorOpen(false)}
               onMentionMember={handleMentionMember}
-              onSelectMember={setSelectedMember}
+              onSelectMember={(m) => setSelectedMemberId(m.memberId)}
               onOpenAiInviteModal={() => setAiInviteOpen(true)}
               onOpenHumanInviteModal={() => setHumanInviteOpen(true)}
               onOpenBridgeModal={() => setBridgeOpen(true)}
@@ -1279,7 +1279,7 @@ export function App() {
                   }}
                   onSelectMember={(m) => {
                     setInspectorOpen(false);
-                    setSelectedMember(m);
+                    setSelectedMemberId(m.memberId);
                   }}
                   onOpenAiInviteModal={() => {
                     setInspectorOpen(false);
@@ -1314,10 +1314,10 @@ export function App() {
         </AnimatePresence>
       </div>
 
-      {/* Pure Read-Only Avatar Status Popover */}
+      {/* Pure Read-Only Avatar Status Popover (live-synced via memberMap) */}
       {currentGroup && (
         <MemberStatusPopover
-          member={statusCard?.member || null}
+          member={statusCard ? memberMap[statusCard.memberId] || null : null}
           anchorRect={statusCard?.rect || null}
           groupId={currentGroup.meta.id}
           remoteHubId={activeTarget?.remoteHubId}
@@ -1382,12 +1382,12 @@ export function App() {
       />
 
       <MemberDetailModal
-        member={selectedMember}
+        member={selectedMemberId ? memberMap[selectedMemberId] || null : null}
         group={currentGroup}
         remoteHubId={activeTarget?.remoteHubId}
         roles={roles}
         personaPresets={authMeta.personaPresets || []}
-        onClose={() => setSelectedMember(null)}
+        onClose={() => setSelectedMemberId(null)}
         onUpdated={async () => {
           await loadGroups();
           if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);

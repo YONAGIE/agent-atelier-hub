@@ -413,6 +413,15 @@ export const ChatMessage = React.memo(function ChatMessage({
           )}
         >
           <span className="font-semibold text-[var(--text-primary)]">{displayName}</span>
+          {senderMember?.status === 'working' && (
+            <span
+              title={senderMember.currentTask || '正在执行任务'}
+              className="inline-flex items-center gap-1 rounded-full bg-sky-500/14 px-2 py-0.5 text-[10.5px] font-semibold text-sky-600 dark:text-sky-300"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse" />
+              干活中
+            </span>
+          )}
           {message.trackTitle && (
             <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
               {message.trackTitle}
@@ -818,6 +827,11 @@ export const ChatMessage = React.memo(function ChatMessage({
   if (
     prev.senderMember?.name !== next.senderMember?.name ||
     prev.senderMember?.status !== next.senderMember?.status ||
+    prev.senderMember?.currentTask !== next.senderMember?.currentTask ||
+    prev.senderMember?.currentTaskUpdatedAt !== next.senderMember?.currentTaskUpdatedAt ||
+    prev.senderMember?.lastSeenAt !== next.senderMember?.lastSeenAt ||
+    prev.senderMember?.remark !== next.senderMember?.remark ||
+    prev.senderMember?.trackId !== next.senderMember?.trackId ||
     prev.senderMember?.avatar?.value !== next.senderMember?.avatar?.value
   ) {
     return false;

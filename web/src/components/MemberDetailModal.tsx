@@ -81,7 +81,9 @@ export function MemberDetailModal({
     setResetResult(null);
     setSessionData(null);
     setConfirmKick(false);
-  }, [member]);
+    // Only reset form fields when switching to a different member (live SSE status refreshes keep edits intact)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [member?.memberId]);
 
   useEffect(() => {
     if (!member || !group || tab !== 'session') return;
@@ -90,7 +92,13 @@ export function MemberDetailModal({
     api
       .getMemberSession(group.meta.id, member.memberId, remoteHubId)
       .then((res) => {
-        if (active) setSessionData(res);
+        if (!active) return;
+        const hist = res.history || {
+          memberId: res.memberId || member.memberId,
+          updatedAt: res.updatedAt || null,
+          turns: res.turns || [],
+        };
+        setSessionData(hist);
       })
       .catch(() => {
         if (active) setSessionData({ memberId: member.memberId, turns: [] });
@@ -101,7 +109,8 @@ export function MemberDetailModal({
     return () => {
       active = false;
     };
-  }, [member, group, tab, remoteHubId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [member?.memberId, member?.lastSeenAt, group?.meta.id, tab, remoteHubId]);
 
   if (!member || !group) return null;
 
@@ -244,16 +253,63 @@ export function MemberDetailModal({
     >
       <div className="p-5 space-y-4">
         {!isHumanMember && (
-          <LiquidGlassSegmented
-            size="sm"
-            ariaLabel="成员详情标签"
-            value={tab}
-            onChange={setTab}
-            options={[
-              { id: 'profile', label: '资料、权限与重连' },
-              { id: 'session', label: '最近会话留档' },
-            ]}
-          />
+          <>
+            <div
+              className={cn(
+                'rounded-[14px] border px-3.5 py-2.5 text-[12.5px]',
+                member.status === 'working'
+                  ? 'border-sky-500/25 bg-sky-500/[0.08]'
+                  : member.status === 'online'
+                    ? 'border-emerald-500/22 bg-emerald-500/[0.07]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70',
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 font-semibold">
+                  <span
+                    className={cn(
+                      'h-2 w-2 rounded-full',
+                      member.status === 'working'
+                        ? 'bg-sky-500 animate-pulse'
+                        : member.status === 'online'
+                          ? 'bg-emerald-500'
+                          : 'bg-zinc-400',
+                    )}
+                  />
+                  <span>
+                    {member.status === 'working'
+                      ? '干活中'
+                      : member.status === 'online'
+                        ? '在线待命'
+                        : '离线'}
+                  </span>
+                </span>
+                {(member.currentTaskUpdatedAt || member.lastSeenAt) && (
+                  <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
+                    {formatTime(member.status === 'working' && member.currentTaskUpdatedAt ? member.currentTaskUpdatedAt : member.lastSeenAt)}
+                  </span>
+                )}
+              </div>
+              <div className="mt-1 text-[12px] text-[var(--text-secondary)]">
+                {member.status === 'working'
+                  ? member.currentTask || '正在执行本轮任务（未上报细分说明）'
+                  : member.status === 'online'
+                    ? '当前在线待命，等待新指令或 @点名'
+                    : '当前离线，桥接未连接'}
+              </div>
+            </div>
+
+            <LiquidGlassSegmented
+              size="sm"
+              ariaLabel="成员详情标签"
+              value={tab}
+              onChange={setTab}
+              options={[
+                { id: 'profile', label: '资料、权限与重连' },
+                { id: 'session', label: '最近会话留档' },
+              ]}
+            />
+          </>
         )}
 
         {tab === 'profile' ? (

@@ -35,6 +35,16 @@ export function formatTime(iso?: string | number | null): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+export function formatRelativeMoment(iso?: string | number | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (diffSec < 45) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  return formatTime(iso);
+}
+
 export function formatExpiry(ts?: string | number | null): string {
   if (!ts) return '长期有效';
   const d = new Date(ts);

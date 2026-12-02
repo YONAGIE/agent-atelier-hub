@@ -135,6 +135,12 @@ export const ChatHeader = React.memo(function ChatHeader({
           >
             <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
             <span>群状态</span>
+            {workingCount > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-sky-600 dark:text-sky-300 tabular-nums">
+                <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse" />
+                {workingCount} 干活中
+              </span>
+            )}
           </button>
 
           <Tooltip content="关键进展时间线">

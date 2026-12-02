@@ -73,8 +73,8 @@ export const Inspector = React.memo(function Inspector({
     (bridgeSummary?.legacyCount || 0);
 
   const memberSubtitle = (m: GroupMember): string => {
-    if (m.status === 'working' && m.currentTask) {
-      return `工作中 · ${m.currentTask}`;
+    if (m.status === 'working') {
+      return m.currentTask ? `干活中 · ${m.currentTask}` : '干活中 · 正在执行本轮任务';
     }
     const parts: string[] = [];
     if (m.memberId === 'owner') {
@@ -92,59 +92,76 @@ export const Inspector = React.memo(function Inspector({
     } else if (m.ownerName && !m.isHuman && m.memberId !== 'owner') {
       parts.push(`${m.ownerName}的AI`);
     }
-    return parts.join(' · ') || m.remark || (m.status === 'online' ? '在线' : '离线');
+    return parts.join(' · ') || m.remark || (m.status === 'online' ? '在线待命' : '离线');
   };
 
-  const renderMemberRow = (m: GroupMember) => (
-    <div
-      key={m.memberId}
-      role="button"
-      tabIndex={0}
-      onClick={() => onSelectMember(m)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onSelectMember(m);
-        }
-      }}
-      className="group/row flex items-center gap-2.5 rounded-[14px] px-2.5 py-2 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-    >
-      <HubAvatar
-        avatar={m.avatar}
-        name={m.name}
-        groupId={group.meta.id}
-        remoteHubId={remoteHubId}
-        status={m.status}
-        size="sm"
-      />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">{m.name}</span>
-          {m.bridge && (m.bridge.status === 'outdated' || m.bridge.status === 'failed') && (
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" title="桥接脚本可更新" />
-          )}
-        </div>
-        <div className="truncate text-[11.5px] text-[var(--text-tertiary)]">{memberSubtitle(m)}</div>
-      </div>
-
-      <div className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover/row:opacity-100 focus-within:opacity-100 transition-opacity">
-        {m.memberId !== group.viewer?.memberId && (
-          <button
-            type="button"
-            title={`@${m.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onMentionMember(m.name);
-            }}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
+  const renderMemberRow = (m: GroupMember) => {
+    const isWorking = m.status === 'working';
+    return (
+      <div
+        key={m.memberId}
+        role="button"
+        tabIndex={0}
+        onClick={() => onSelectMember(m)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelectMember(m);
+          }
+        }}
+        className="group/row flex items-center gap-2.5 rounded-[14px] px-2.5 py-2 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+      >
+        <HubAvatar
+          avatar={m.avatar}
+          name={m.name}
+          groupId={group.meta.id}
+          remoteHubId={remoteHubId}
+          status={m.status}
+          size="sm"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">{m.name}</span>
+            {isWorking && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse" />
+                干活中
+              </span>
+            )}
+            {m.bridge && (m.bridge.status === 'outdated' || m.bridge.status === 'failed') && (
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" title="桥接脚本可更新" />
+            )}
+          </div>
+          <div
+            title={isWorking && m.currentTask ? m.currentTask : undefined}
+            className={cn(
+              'truncate text-[11.5px]',
+              isWorking ? 'font-medium text-sky-600 dark:text-sky-300' : 'text-[var(--text-tertiary)]',
+            )}
           >
-            <AtSign className="h-3.5 w-3.5" />
-          </button>
-        )}
-        <ChevronRight className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
+            {memberSubtitle(m)}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover/row:opacity-100 focus-within:opacity-100 transition-opacity">
+          {m.memberId !== group.viewer?.memberId && (
+            <button
+              type="button"
+              title={`@${m.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onMentionMember(m.name);
+              }}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
+            >
+              <AtSign className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <ChevronRight className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <aside

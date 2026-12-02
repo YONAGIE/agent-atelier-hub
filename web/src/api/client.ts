@@ -404,7 +404,13 @@ export const api = {
     }),
 
   getMemberSession: (groupId: string, memberId: string, remoteHubId?: string | null) =>
-    requestJson<MemberSessionHistory>(
+    requestJson<{
+      member?: GroupMember;
+      history?: MemberSessionHistory;
+      memberId?: string;
+      updatedAt?: string | null;
+      turns?: MemberSessionHistory['turns'];
+    }>(
       `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}/session`,
       { remoteHubId },
     ),
