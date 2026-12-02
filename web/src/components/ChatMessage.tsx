@@ -222,6 +222,7 @@ export const ChatMessage = React.memo(function ChatMessage({
 }: ChatMessageProps) {
   const bubbleRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const receiptWrapRef = useRef<HTMLDivElement>(null);
   const [needsCollapse, setNeedsCollapse] = useState(false);
   const [showReceipts, setShowReceipts] = useState(false);
   const [customDecision, setCustomDecision] = useState('');
@@ -256,6 +257,25 @@ export const ChatMessage = React.memo(function ChatMessage({
   }, []);
 
   useEffect(() => clearLongPress, []);
+
+  // Dismiss read-receipt popover when clicking anywhere outside or pressing Escape
+  useEffect(() => {
+    if (!showReceipts) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (receiptWrapRef.current && !receiptWrapRef.current.contains(e.target as Node)) {
+        setShowReceipts(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowReceipts(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showReceipts]);
 
   useLayoutEffect(() => {
     const el = bodyRef.current;
@@ -796,9 +816,10 @@ export const ChatMessage = React.memo(function ChatMessage({
           <span className="tabular-nums">{formatTime(message.createdAt)}</span>
 
           {!message._pending && !message._failed && activeMembers.length > 0 && (
-            <div className="relative">
+            <div ref={receiptWrapRef} className="relative">
               <button
                 type="button"
+                aria-expanded={showReceipts}
                 onClick={() => setShowReceipts((v) => !v)}
                 className="text-[11px] text-[var(--accent)]/85 hover:text-[var(--accent)] cursor-pointer tabular-nums"
               >
@@ -806,9 +827,12 @@ export const ChatMessage = React.memo(function ChatMessage({
               </button>
               {showReceipts && (
                 <div
+                  role="dialog"
+                  aria-label="消息已读未读详情"
+                  data-testid="read-receipts-popover"
                   style={{ boxShadow: 'var(--shadow-popover)' }}
                   className={cn(
-                    'absolute bottom-full z-30 mb-1.5 w-[210px] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]',
+                    'absolute bottom-full z-40 mb-1.5 w-[216px] rounded-[14px] border border-[var(--border-subtle)] bg-white/96 dark:bg-[#1c1e27]/96 apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]',
                     isMe ? 'right-0' : 'left-0',
                   )}
                 >
