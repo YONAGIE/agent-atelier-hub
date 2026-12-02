@@ -402,91 +402,200 @@ export function App() {
     bootstrapSession();
   }, []);
 
-  // ===== Real-time SSE (Coalesced Debounce) + Disconnected Polling Fallback =====
+  // ===== Real-time SSE (`event: hub_update`) + Safety Poll + Visibility/Focus Catch-up =====
   useEffect(() => {
     if (!authMeta?.authenticated) return;
+    const SAFETY_POLL_TICK_MS = 3500;
+    const SAFETY_LOCAL_STREAM_MS = 15000;
+    const BATCH_MS = 120;
+
     let closed = false;
     let es: EventSource | null = null;
-    let sseOpen = false;
     let reconnectTimer: number | null = null;
     let debounceTimer: number | null = null;
     let pollTimer: number | null = null;
     let backoffMs = 1500;
-    let pendingNeedsDetail = false;
-    let pendingNeedsInvites = false;
+    let needsCatchup = false;
+
+    let pendingDetail = false;
+    let pendingGroups = false;
+    let pendingInvites = false;
+    let detailBusy = false;
+    let groupsBusy = false;
+    let lastDetailAt = Date.now();
+    let lastGroupsAt = Date.now();
 
     const flushRefresh = () => {
       debounceTimer = null;
-      const needDetail = pendingNeedsDetail;
-      const needInvites = pendingNeedsInvites;
-      pendingNeedsDetail = false;
-      pendingNeedsInvites = false;
+      if (closed || document.hidden) {
+        pendingDetail = false;
+        pendingGroups = false;
+        pendingInvites = false;
+        return;
+      }
 
-      loadGroups().catch(() => {});
       const cur = activeTargetRef.current;
-      if (cur && needDetail) {
-        loadGroupDetail(cur.id, cur.remoteHubId, { silent: true, skipInvites: !needInvites });
+      if (pendingDetail && !detailBusy && cur) {
+        const wantInvites = pendingInvites;
+        pendingDetail = false;
+        pendingInvites = false;
+        detailBusy = true;
+        lastDetailAt = Date.now();
+        loadGroupDetail(cur.id, cur.remoteHubId, { silent: true, skipInvites: !wantInvites })
+          .catch(() => {})
+          .finally(() => {
+            detailBusy = false;
+            if (!closed && (pendingDetail || pendingGroups) && debounceTimer === null) {
+              debounceTimer = window.setTimeout(flushRefresh, BATCH_MS);
+            }
+          });
+      }
+
+      if (pendingGroups && !groupsBusy) {
+        pendingGroups = false;
+        groupsBusy = true;
+        lastGroupsAt = Date.now();
+        loadGroups()
+          .catch(() => {})
+          .finally(() => {
+            groupsBusy = false;
+            if (!closed && (pendingDetail || pendingGroups) && debounceTimer === null) {
+              debounceTimer = window.setTimeout(flushRefresh, BATCH_MS);
+            }
+          });
       }
     };
 
-    const scheduleRefresh = (opts: { detail: boolean; invites?: boolean }) => {
-      if (opts.detail) pendingNeedsDetail = true;
-      if (opts.invites) pendingNeedsInvites = true;
-      if (debounceTimer !== null) return;
-      debounceTimer = window.setTimeout(flushRefresh, 280);
+    const scheduleRefresh = (opts: { detail?: boolean; groups?: boolean; invites?: boolean }) => {
+      if (closed || document.hidden) return;
+      if (opts.detail) pendingDetail = true;
+      if (opts.groups) pendingGroups = true;
+      if (opts.invites) pendingInvites = true;
+      const canRunNow = (pendingDetail && !detailBusy) || (pendingGroups && !groupsBusy);
+      if (canRunNow && debounceTimer === null) {
+        debounceTimer = window.setTimeout(flushRefresh, BATCH_MS);
+      }
+    };
+
+    const handleIncomingEvent = (ev: MessageEvent) => {
+      if (closed || document.hidden) return;
+      let payload: { kind?: string; type?: string; groupId?: string } = {};
+      try {
+        payload = JSON.parse(ev.data || '{}');
+      } catch {
+        return;
+      }
+      const kind = payload.kind || payload.type || '';
+      if (kind === 'ping' || kind === 'connected') return;
+      const cur = activeTargetRef.current;
+      const isRemote = Boolean(cur?.remoteHubId);
+      const touchesCurrent =
+        Boolean(cur) && !isRemote && (!payload.groupId || payload.groupId === '*' || payload.groupId === cur?.id);
+      const touchesInvites =
+        kind.includes('member') || kind.includes('invite') || kind.includes('meta');
+      const touchesGroups = kind !== 'read_updated';
+      scheduleRefresh({ detail: touchesCurrent, groups: touchesGroups, invites: touchesInvites });
+    };
+
+    const closeStream = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          // Ignore
+        }
+        es = null;
+      }
     };
 
     const connect = () => {
-      if (closed) return;
+      if (closed || document.hidden || es) return;
       try {
-        es = new EventSource('/api/events');
-        es.onopen = () => {
-          sseOpen = true;
+        const nextEs = new EventSource('/api/events');
+        nextEs.addEventListener('open', () => {
+          if (es !== nextEs) return;
           backoffMs = 1500;
-        };
-        es.onmessage = (ev) => {
-          let payload: { kind?: string; type?: string; groupId?: string } = {};
-          try {
-            payload = JSON.parse(ev.data || '{}');
-          } catch {
-            return;
+          if (needsCatchup) {
+            needsCatchup = false;
+            scheduleRefresh({ detail: true, groups: true, invites: false });
           }
-          const kind = payload.kind || payload.type || '';
-          if (kind === 'ping' || kind === 'connected') return;
-          const cur = activeTargetRef.current;
-          const touchesCurrent = !payload.groupId || payload.groupId === '*' || payload.groupId === cur?.id;
-          const touchesInvites =
-            kind.includes('member') || kind.includes('invite') || kind.includes('meta');
-          scheduleRefresh({ detail: touchesCurrent, invites: touchesInvites });
-        };
-        es.onerror = () => {
-          sseOpen = false;
-          es?.close();
+        });
+        // Backend (Node & Cloudflare Workers) broadcasts named `event: hub_update` frames
+        nextEs.addEventListener('hub_update', handleIncomingEvent as EventListener);
+        // Keep unnamed `message` handler as forward-compatible fallback
+        nextEs.onmessage = handleIncomingEvent;
+        nextEs.onerror = () => {
+          if (es !== nextEs) return;
+          nextEs.close();
           es = null;
-          if (!closed) {
-            reconnectTimer = window.setTimeout(connect, backoffMs);
-            backoffMs = Math.min(15000, backoffMs * 1.6);
+          needsCatchup = true;
+          if (!closed && !document.hidden) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              connect();
+            }, backoffMs);
+            backoffMs = Math.min(12000, Math.round(backoffMs * 1.6));
           }
         };
+        es = nextEs;
       } catch {
-        sseOpen = false;
+        needsCatchup = true;
+      }
+    };
+
+    const safetyPoll = (force = false) => {
+      if (closed || document.hidden) return;
+      const cur = activeTargetRef.current;
+      const isRemote = Boolean(cur?.remoteHubId);
+      const hasLocalStream = !isRemote && es?.readyState === EventSource.OPEN;
+      const interval = hasLocalStream ? SAFETY_LOCAL_STREAM_MS : SAFETY_POLL_TICK_MS;
+      const detailInterval = force ? BATCH_MS : interval;
+      const groupsInterval = force ? BATCH_MS : cur ? interval * (hasLocalStream ? 2 : 3) : interval;
+      const now = Date.now();
+      const detailDue = Boolean(cur) && now - lastDetailAt >= detailInterval;
+      const groupsDue = now - lastGroupsAt >= groupsInterval;
+      if (detailDue || groupsDue) {
+        scheduleRefresh({ detail: detailDue, groups: groupsDue, invites: false });
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        needsCatchup = true;
+        closeStream();
+      } else {
+        connect();
+        safetyPoll(true);
+      }
+    };
+
+    const onFocusOrOnline = () => {
+      if (!document.hidden) {
+        connect();
+        safetyPoll(true);
       }
     };
 
     connect();
-    // Fallback poll ONLY runs when SSE stream is disconnected
-    pollTimer = window.setInterval(() => {
-      if (!sseOpen && document.visibilityState === 'visible') {
-        scheduleRefresh({ detail: true, invites: false });
-      }
-    }, 25000);
+    pollTimer = window.setInterval(() => safetyPoll(false), SAFETY_POLL_TICK_MS);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocusOrOnline);
+    window.addEventListener('online', onFocusOrOnline);
+    window.addEventListener('pagehide', closeStream);
 
     return () => {
       closed = true;
-      es?.close();
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (debounceTimer) window.clearTimeout(debounceTimer);
-      if (pollTimer) window.clearInterval(pollTimer);
+      closeStream();
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      if (pollTimer !== null) window.clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocusOrOnline);
+      window.removeEventListener('online', onFocusOrOnline);
+      window.removeEventListener('pagehide', closeStream);
     };
   }, [authMeta?.authenticated, loadGroups, loadGroupDetail]);
 
