@@ -25,7 +25,7 @@ import { OnboardingModals } from '@/components/OnboardingModals';
 import { Sidebar, groupCompositeKey } from '@/components/Sidebar';
 import { ChatHeader } from '@/components/ChatHeader';
 import { BlockerBanner } from '@/components/BlockerBanner';
-import { ChatMessage } from '@/components/ChatMessage';
+import { ChatMessage, type ResolveBlockerPayload } from '@/components/ChatMessage';
 import { Composer, type ComposerHandle } from '@/components/Composer';
 import { Inspector } from '@/components/Inspector';
 import { MemberStatusPopover } from '@/components/MemberStatusPopover';
@@ -733,13 +733,13 @@ export function App() {
             pushToast(`${file.name} 超过 12MB 限制`, 'error');
             continue;
           }
-          const contentBase64 = await fileToBase64(file);
+          const base64Data = await fileToBase64(file);
           const { attachment } = await api.uploadAttachment(
             target.id,
             {
               name: file.name || `upload_${Date.now()}.bin`,
               mimeType: file.type || 'application/octet-stream',
-              contentBase64,
+              base64Data,
               trackId,
             },
             target.remoteHubId,
@@ -771,18 +771,26 @@ export function App() {
   }, []);
 
   const handleResolveBlocker = useCallback(
-    async (m: HubMessage, payload: { choice?: string; note?: string }) => {
+    async (m: HubMessage, payload: ResolveBlockerPayload) => {
       const target = activeTargetRef.current;
       if (!target) return;
       try {
-        await api.resolveBlocker(target.id, m.id, payload, target.remoteHubId);
-        pushToast('已拍板解决该卡点', 'success');
+        const res = await api.resolveBlocker(target.id, m.id, payload, target.remoteHubId);
+        if (res.blocker?.blockerStatus === 'resolved') {
+          pushToast(
+            payload.action === 'extend' ? '已拍板续批轮次并恢复推进' : '已拍板解决该卡点',
+            'success',
+          );
+        } else {
+          pushToast('已暂缓该卡点，待后续确认', 'info');
+        }
         await loadGroupDetail(target.id, target.remoteHubId, { skipInvites: true });
+        await loadGroups();
       } catch (err) {
         pushToast(err instanceof Error ? err.message : '拍板失败', 'error');
       }
     },
-    [loadGroupDetail, pushToast],
+    [loadGroupDetail, loadGroups, pushToast],
   );
 
   const handleOpenLightbox = useCallback((src: string) => setLightboxSrc(src), []);

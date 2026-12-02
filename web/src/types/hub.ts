@@ -211,10 +211,13 @@ export interface HubMessage {
   attachments?: AttachmentRecord[];
   createdAt: string;
   blockerStatus?: 'open' | 'resolved' | null;
+  blockerKind?: 'progress_checkpoint' | 'member_blocker' | string;
   blockerOptions?: string[];
   resolutionNote?: string;
   resolvedBy?: string;
   resolvedAt?: string;
+  heldBy?: string;
+  heldAt?: string;
   deliverableKind?: 'process' | 'final' | null;
   purpose?: string;
   dispatchWarning?: string;

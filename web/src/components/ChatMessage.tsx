@@ -23,6 +23,13 @@ import { HubAvatar } from '@/components/ui/Avatar';
 
 const COLLAPSE_HEIGHT = 276;
 
+export interface ResolveBlockerPayload {
+  action: 'resolve' | 'hold' | 'extend';
+  decisionText: string;
+  extendTotalRounds?: boolean;
+  resetTopicRound?: boolean;
+}
+
 interface ChatMessageProps {
   message: HubMessage;
   groupId: string;
@@ -36,7 +43,7 @@ interface ChatMessageProps {
   onToggleExpand: (msgId: number) => void;
   onJumpToMessage: (msgId: number) => void;
   onOpenContextMenu: (msg: HubMessage, x: number, y: number, selectedText?: string) => void;
-  onResolveBlocker: (msg: HubMessage, payload: { choice?: string; note?: string }) => Promise<void>;
+  onResolveBlocker: (msg: HubMessage, payload: ResolveBlockerPayload) => Promise<void>;
   onRetryPending?: (tempId: string) => void;
   onDismissPending?: (tempId: string) => void;
   onOpenLightbox: (src: string) => void;
@@ -240,7 +247,22 @@ export const ChatMessage = React.memo(function ChatMessage({
 
   const displayName = senderMember?.name || message.senderName || message.memberId;
   const avatarVal = senderMember?.avatar || message.senderAvatar || null;
-  const typeMeta = TYPE_META[message.type];
+  const typeMeta =
+    message.type === 'blocker'
+      ? message.blockerStatus === 'resolved'
+        ? {
+            label: '已拍板',
+            tone: 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300',
+            icon: <CheckCircle2 className="h-3 w-3" />,
+          }
+        : message.heldAt
+          ? {
+              label: '卡点已暂缓',
+              tone: 'bg-amber-500/14 text-amber-700 dark:text-amber-300',
+              icon: <ShieldAlert className="h-3 w-3" />,
+            }
+          : TYPE_META.blocker
+      : TYPE_META[message.type];
 
   // Read receipt computation (only for persisted messages)
   const activeMembers = members.filter((m) => m.status !== 'left' && m.memberId !== message.memberId);
@@ -318,15 +340,40 @@ export const ChatMessage = React.memo(function ChatMessage({
     }
   };
 
-  const handleResolve = async (payload: { choice?: string; note?: string }) => {
+  const isCheckpointBlocker =
+    message.blockerKind === 'progress_checkpoint' ||
+    (message.type === 'blocker' && /总轮次已达|进度审查|续批/.test(message.content || ''));
+
+  const handleResolve = async (decisionText: string, forceHold = false) => {
+    const cleanText = decisionText.trim();
+    if (!cleanText) return;
     setResolving(true);
     try {
+      const payload: ResolveBlockerPayload = isCheckpointBlocker
+        ? forceHold || /暂停|暂缓/.test(cleanText)
+          ? { action: 'hold', decisionText: cleanText }
+          : { action: 'extend', extendTotalRounds: true, resetTopicRound: true, decisionText: cleanText }
+        : { action: 'resolve', resetTopicRound: true, decisionText: cleanText };
       await onResolveBlocker(message, payload);
       setCustomDecision('');
     } finally {
       setResolving(false);
     }
   };
+
+  const attachments = message.attachments || [];
+  const imageAttachments = attachments.filter((att) => (att.mimeType || '').startsWith('image/'));
+  const fileAttachments = attachments.filter((att) => !(att.mimeType || '').startsWith('image/'));
+  const rawContent = (message.content || '').trim();
+  const isAttachmentPlaceholderOnly =
+    attachments.length > 0 && (!rawContent || rawContent === '（发送了附件）');
+  const showTextBubble =
+    !isAttachmentPlaceholderOnly ||
+    Boolean(message.replyTo) ||
+    Boolean(message.purpose) ||
+    message.type === 'blocker' ||
+    Boolean(message.dispatchWarning) ||
+    Boolean(message._failed);
 
   return (
     <div
@@ -394,244 +441,305 @@ export const ChatMessage = React.memo(function ChatMessage({
           )}
         </div>
 
-        {/* Symmetric Apple Liquid Glass Chat Bubble (Right-click or Touch Long-Press for Actions) */}
-        <div
-          ref={bubbleRef}
-          data-testid="chat-bubble"
-          onContextMenu={handleContextMenu}
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEndOrCancel}
-          onTouchCancel={handleTouchEndOrCancel}
-          onClickCapture={handleClickCapture}
-          style={{
-            background: isMe ? 'var(--bubble-me-bg)' : 'var(--bubble-other-bg)',
-            color: isMe ? 'var(--bubble-me-text)' : 'var(--bubble-other-text)',
-            borderColor:
-              message.type === 'blocker' && message.blockerStatus === 'open'
-                ? 'rgba(244, 63, 94, 0.38)'
-                : isMe
-                  ? 'var(--bubble-me-border)'
-                  : 'var(--bubble-other-border)',
-            boxShadow: isMe ? 'var(--bubble-me-shadow)' : 'var(--bubble-other-shadow)',
-          }}
-          className={cn(
-            'msg-bubble-surface relative max-w-full rounded-[20px] border px-4 py-2.5 transition-[box-shadow,transform] duration-150',
-            isMe ? 'rounded-tr-[6px]' : 'rounded-tl-[6px]',
-            touchPressing && 'is-touch-pressing scale-[0.985]',
-            message._pending && 'opacity-80',
-            message._failed && 'ring-1 ring-rose-500/45',
-          )}
-        >
-          {/* Quote Reply Reference */}
-          {message.replyTo && (
-            <button
-              type="button"
-              onClick={() => onJumpToMessage(message.replyTo!.id)}
-              className="mb-2 flex w-full items-start gap-2 rounded-[11px] border-l-[2.5px] border-[var(--accent)] bg-black/[0.04] dark:bg-white/[0.06] px-2.5 py-1.5 text-left text-[12px] hover:bg-black/[0.06] dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
-            >
-              <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">
-                <span className="font-medium text-[var(--text-primary)]">
-                  回复 {message.replyTo.senderName || `#${message.replyTo.id}`}:{' '}
-                </span>
-                {message.replyTo.content || ''}
-              </span>
-            </button>
-          )}
-
-          {/* Deliverable Purpose */}
-          {message.purpose && (
-            <div className="mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
-              目标：{message.purpose}
-            </div>
-          )}
-
-          {/* Markdown / Plain-Text Body + Auto-Collapse Wrapper */}
+        {/* Symmetric Apple Liquid Glass Text Bubble (Separated cleanly from standalone Image/File attachments below) */}
+        {showTextBubble && (
           <div
+            ref={bubbleRef}
+            data-testid="chat-bubble"
+            onContextMenu={handleContextMenu}
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEndOrCancel}
+            onTouchCancel={handleTouchEndOrCancel}
+            onClickCapture={handleClickCapture}
+            style={{
+              background: isMe ? 'var(--bubble-me-bg)' : 'var(--bubble-other-bg)',
+              color: isMe ? 'var(--bubble-me-text)' : 'var(--bubble-other-text)',
+              borderColor:
+                message.type === 'blocker' && message.blockerStatus === 'open'
+                  ? 'rgba(244, 63, 94, 0.38)'
+                  : isMe
+                    ? 'var(--bubble-me-border)'
+                    : 'var(--bubble-other-border)',
+              boxShadow: isMe ? 'var(--bubble-me-shadow)' : 'var(--bubble-other-shadow)',
+            }}
             className={cn(
-              'bubble-clip-wrap relative',
-              isClipped && 'max-h-[276px] overflow-hidden',
+              'msg-bubble-surface relative max-w-full rounded-[20px] border px-4 py-2.5 transition-[box-shadow,transform] duration-150',
+              isMe ? 'rounded-tr-[6px]' : 'rounded-tl-[6px]',
+              touchPressing && 'is-touch-pressing scale-[0.985]',
+              message._pending && 'opacity-80',
+              message._failed && 'ring-1 ring-rose-500/45',
             )}
           >
-            <div ref={bodyRef} className="hub-prose">
-              <MarkdownContent
-                content={message.content || ''}
-                contentFormat={message.contentFormat}
-                onToast={onToast}
-              />
-            </div>
+            {/* Quote Reply Reference */}
+            {message.replyTo && (
+              <button
+                type="button"
+                onClick={() => onJumpToMessage(message.replyTo!.id)}
+                className="mb-2 flex w-full items-start gap-2 rounded-[11px] border-l-[2.5px] border-[var(--accent)] bg-black/[0.04] dark:bg-white/[0.06] px-2.5 py-1.5 text-left text-[12px] hover:bg-black/[0.06] dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
+              >
+                <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">
+                  <span className="font-medium text-[var(--text-primary)]">
+                    回复 {message.replyTo.senderName || `#${message.replyTo.id}`}:{' '}
+                  </span>
+                  {message.replyTo.content || ''}
+                </span>
+              </button>
+            )}
 
-            {isClipped && (
+            {/* Deliverable Purpose */}
+            {message.purpose && (
+              <div className="mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                目标：{message.purpose}
+              </div>
+            )}
+
+            {/* Markdown / Plain-Text Body + Auto-Collapse Wrapper */}
+            {!isAttachmentPlaceholderOnly && (
               <div
-                style={{
-                  background: `linear-gradient(180deg, transparent 0%, ${
-                    isMe ? 'var(--bubble-me-fade-from)' : 'var(--bubble-other-fade-from)'
-                  } 92%)`,
-                }}
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-16"
-              />
+                className={cn(
+                  'bubble-clip-wrap relative',
+                  isClipped && 'max-h-[276px] overflow-hidden',
+                )}
+              >
+                <div ref={bodyRef} className="hub-prose">
+                  <MarkdownContent
+                    content={message.content || ''}
+                    contentFormat={message.contentFormat}
+                    onToast={onToast}
+                  />
+                </div>
+
+                {isClipped && (
+                  <div
+                    style={{
+                      background: `linear-gradient(180deg, transparent 0%, ${
+                        isMe ? 'var(--bubble-me-fade-from)' : 'var(--bubble-other-fade-from)'
+                      } 92%)`,
+                    }}
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-16"
+                  />
+                )}
+              </div>
+            )}
+
+            {needsCollapse && (
+              <button
+                type="button"
+                onClick={() => onToggleExpand(message.id)}
+                className="bubble-expand-btn mt-1.5 inline-flex items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+              >
+                {expanded ? (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5" />
+                    收起全文
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5" />
+                    展开全文
+                  </>
+                )}
+              </button>
+            )}
+
+            {/* Dispatch Warning */}
+            {message.dispatchWarning && (
+              <div className="mt-2 flex items-center gap-1.5 rounded-xl bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>{message.dispatchWarning}</span>
+              </div>
+            )}
+
+            {/* Blocker Decision Card */}
+            {message.type === 'blocker' && (
+              <div className="mt-3 rounded-[14px] border border-[var(--border-hairline)] bg-black/[0.025] dark:bg-white/[0.04] p-3">
+                {message.blockerStatus === 'resolved' ? (
+                  <div className="flex items-start gap-2 text-[12px] text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div>
+                      <div className="font-semibold">已拍板解决</div>
+                      {message.resolutionNote && (
+                        <p className="mt-0.5 text-[var(--text-secondary)]">{message.resolutionNote}</p>
+                      )}
+                    </div>
+                  </div>
+                ) : canManageGroup ? (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[12px] font-semibold text-rose-600 dark:text-rose-300">
+                        请拍板决定下一步方向：
+                      </div>
+                      {message.heldAt && (
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                          已暂缓 · 可随时点击继续推进
+                        </span>
+                      )}
+                    </div>
+                    {message.blockerOptions && message.blockerOptions.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {message.blockerOptions.map((opt, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            disabled={resolving}
+                            onClick={() => handleResolve(opt, isCheckpointBlocker && idx > 0 && /暂停|暂缓/.test(opt))}
+                            className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {opt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={customDecision}
+                        onChange={(e) => setCustomDecision(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && customDecision.trim()) {
+                            e.preventDefault();
+                            handleResolve(customDecision.trim());
+                          }
+                        }}
+                        placeholder={isCheckpointBlocker ? '输入说明并拍板续批…' : '或输入自定义拍板说明…'}
+                        className="min-w-0 flex-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={resolving || !customDecision.trim()}
+                        onClick={() => handleResolve(customDecision.trim())}
+                        style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)' }}
+                        className="shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                      >
+                        {resolving ? '提交中…' : '拍板'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[12px] text-[var(--text-secondary)]">等待群主或管理员拍板…</div>
+                )}
+              </div>
+            )}
+
+            {/* Failed Optimistic Retry / Dismiss Controls */}
+            {message._failed && message._tempId && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-rose-500/20 pt-2 text-[12px]">
+                <span className="text-rose-600 dark:text-rose-300">{message._errorText || '网络异常，未能送达'}</span>
+                <button
+                  type="button"
+                  onClick={() => onRetryPending?.(message._tempId!)}
+                  className="inline-flex items-center gap-1 rounded-full bg-rose-500/12 px-2.5 py-0.5 font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  重试
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDismissPending?.(message._tempId!)}
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  移除
+                </button>
+              </div>
             )}
           </div>
+        )}
 
-          {needsCollapse && (
-            <button
-              type="button"
-              onClick={() => onToggleExpand(message.id)}
-              className="bubble-expand-btn mt-1.5 inline-flex items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
-            >
-              {expanded ? (
-                <>
-                  <ChevronUp className="h-3.5 w-3.5" />
-                  收起全文
-                </>
-              ) : (
-                <>
-                  <ChevronDown className="h-3.5 w-3.5" />
-                  展开全文
-                </>
-              )}
-            </button>
-          )}
-
-          {/* Attachments */}
-          {message.attachments && message.attachments.length > 0 && (
-            <div className="mt-2.5 flex flex-wrap gap-2">
-              {message.attachments.map((att) => {
-                const isImg = (att.mimeType || '').startsWith('image/');
-                const url = attachmentUrl(groupId, att.id, { remoteHubId });
-                if (isImg) {
+        {/* Standalone Image & File Attachment Cards (Decoupled from Text Bubble!) */}
+        {attachments.length > 0 && (
+          <div
+            data-testid="chat-attachments"
+            onContextMenu={handleContextMenu}
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEndOrCancel}
+            onTouchCancel={handleTouchEndOrCancel}
+            onClickCapture={handleClickCapture}
+            className={cn(
+              'msg-bubble-surface flex max-w-full flex-col gap-2',
+              showTextBubble && 'mt-2',
+              isMe ? 'items-end' : 'items-start',
+            )}
+          >
+            {imageAttachments.length > 0 && (
+              <div
+                className={cn(
+                  'flex flex-wrap items-start gap-2 max-w-full',
+                  isMe ? 'justify-end' : 'justify-start',
+                )}
+              >
+                {imageAttachments.map((att) => {
+                  const url = attachmentUrl(groupId, att.id, { remoteHubId });
+                  const dlUrl = attachmentUrl(groupId, att.id, { download: true, remoteHubId });
                   return (
-                    <button
+                    <div
                       key={att.id}
-                      type="button"
-                      onClick={() => onOpenLightbox(url)}
-                      className="overflow-hidden rounded-[12px] border border-[var(--border-hairline)] bg-black/5 hover:opacity-95 transition-opacity cursor-zoom-in"
+                      style={{ boxShadow: 'var(--shadow-card)' }}
+                      className="group/img relative overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)]"
                     >
-                      <img
-                        src={url}
-                        alt={att.name}
-                        className="max-h-[210px] max-w-[260px] object-cover block"
-                        loading="lazy"
-                      />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenLightbox(url)}
+                        className="block cursor-zoom-in"
+                      >
+                        <img
+                          src={url}
+                          alt={att.name}
+                          className="max-h-[260px] max-w-[300px] object-cover block"
+                          loading="lazy"
+                        />
+                      </button>
+                      <a
+                        href={dlUrl}
+                        download={att.name}
+                        title="下载原图"
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-2 bottom-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/48 text-white opacity-0 group-hover/img:opacity-100 transition-opacity hover:bg-black/68 backdrop-blur-sm"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </a>
+                    </div>
                   );
-                }
-                return (
-                  <a
-                    key={att.id}
-                    href={attachmentUrl(groupId, att.id, { download: true, remoteHubId })}
-                    download={att.name}
-                    className="inline-flex items-center gap-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                  >
-                    <FileText className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-                    <div className="min-w-0">
-                      <div className="max-w-[180px] truncate font-medium">{att.name}</div>
-                      {att.size ? (
-                        <div className="text-[10.5px] text-[var(--text-tertiary)]">{formatBytes(att.size)}</div>
-                      ) : null}
-                    </div>
-                    <Download className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" />
-                  </a>
-                );
-              })}
-            </div>
-          )}
+                })}
+              </div>
+            )}
 
-          {/* Dispatch Warning */}
-          {message.dispatchWarning && (
-            <div className="mt-2 flex items-center gap-1.5 rounded-xl bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] text-amber-700 dark:text-amber-300">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-              <span>{message.dispatchWarning}</span>
-            </div>
-          )}
-
-          {/* Blocker Decision Card */}
-          {message.type === 'blocker' && (
-            <div className="mt-3 rounded-[14px] border border-[var(--border-hairline)] bg-black/[0.025] dark:bg-white/[0.04] p-3">
-              {message.blockerStatus === 'resolved' ? (
-                <div className="flex items-start gap-2 text-[12px] text-emerald-700 dark:text-emerald-300">
-                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-                  <div>
-                    <div className="font-semibold">已拍板解决</div>
-                    {message.resolutionNote && (
-                      <p className="mt-0.5 text-[var(--text-secondary)]">{message.resolutionNote}</p>
-                    )}
-                  </div>
-                </div>
-              ) : canManageGroup ? (
-                <div className="space-y-2.5">
-                  <div className="text-[12px] font-semibold text-rose-600 dark:text-rose-300">
-                    请拍板决定下一步方向：
-                  </div>
-                  {message.blockerOptions && message.blockerOptions.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {message.blockerOptions.map((opt, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          disabled={resolving}
-                          onClick={() => handleResolve({ choice: opt })}
-                          className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          {opt}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={customDecision}
-                      onChange={(e) => setCustomDecision(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && customDecision.trim()) {
-                          e.preventDefault();
-                          handleResolve({ note: customDecision.trim() });
-                        }
-                      }}
-                      placeholder="或输入自定义拍板说明…"
-                      className="min-w-0 flex-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)]"
-                    />
-                    <button
-                      type="button"
-                      disabled={resolving || !customDecision.trim()}
-                      onClick={() => handleResolve({ note: customDecision.trim() })}
-                      style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)' }}
-                      className="shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-medium cursor-pointer disabled:opacity-45"
+            {fileAttachments.length > 0 && (
+              <div
+                className={cn(
+                  'flex flex-wrap items-start gap-2 max-w-full',
+                  isMe ? 'justify-end' : 'justify-start',
+                )}
+              >
+                {fileAttachments.map((att) => {
+                  const dlUrl = attachmentUrl(groupId, att.id, { download: true, remoteHubId });
+                  return (
+                    <a
+                      key={att.id}
+                      href={dlUrl}
+                      download={att.name}
+                      style={{ boxShadow: 'var(--shadow-card)' }}
+                      className="inline-flex items-center gap-2.5 self-start rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)] hover:border-[var(--accent)]/45 transition-colors"
                     >
-                      {resolving ? '提交中…' : '拍板'}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="text-[12px] text-[var(--text-secondary)]">等待群主或管理员拍板…</div>
-              )}
-            </div>
-          )}
-
-          {/* Failed Optimistic Retry / Dismiss Controls */}
-          {message._failed && message._tempId && (
-            <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-rose-500/20 pt-2 text-[12px]">
-              <span className="text-rose-600 dark:text-rose-300">{message._errorText || '网络异常，未能送达'}</span>
-              <button
-                type="button"
-                onClick={() => onRetryPending?.(message._tempId!)}
-                className="inline-flex items-center gap-1 rounded-full bg-rose-500/12 px-2.5 py-0.5 font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 cursor-pointer"
-              >
-                <RotateCcw className="h-3 w-3" />
-                重试
-              </button>
-              <button
-                type="button"
-                onClick={() => onDismissPending?.(message._tempId!)}
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                <Trash2 className="h-3 w-3" />
-                移除
-              </button>
-            </div>
-          )}
-        </div>
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] bg-[var(--accent-soft)] text-[var(--accent)]">
+                        <FileText className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="max-w-[200px] truncate font-medium">{att.name}</div>
+                        {att.size ? (
+                          <div className="text-[11px] text-[var(--text-tertiary)] tabular-nums">{formatBytes(att.size)}</div>
+                        ) : null}
+                      </div>
+                      <Download className="h-4 w-4 shrink-0 text-[var(--text-tertiary)]" />
+                    </a>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Clean Footer: Timestamp + Read Receipts only (all actions live in right-click / long-press menu) */}
         <div
@@ -699,6 +807,8 @@ export const ChatMessage = React.memo(function ChatMessage({
     pm.content !== nm.content ||
     pm.contentFormat !== nm.contentFormat ||
     pm.blockerStatus !== nm.blockerStatus ||
+    pm.blockerKind !== nm.blockerKind ||
+    pm.heldAt !== nm.heldAt ||
     pm.resolutionNote !== nm.resolutionNote ||
     pm.dispatchWarning !== nm.dispatchWarning ||
     (pm.attachments?.length || 0) !== (nm.attachments?.length || 0)

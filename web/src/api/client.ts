@@ -220,7 +220,7 @@ export const api = {
       name: string;
       description?: string;
       groupMode?: 'open' | 'collab';
-      initialTrackTitle?: string;
+      trackTitle?: string;
       goal?: string;
       rules?: string[];
       maxTopicRounds?: number;
@@ -275,7 +275,7 @@ export const api = {
   updateTrack: (
     groupId: string,
     trackId: string,
-    payload: Partial<TrackItem> & { resetRounds?: boolean },
+    payload: Partial<TrackItem> & { resetTopicRound?: boolean; extendTotalRounds?: boolean },
     remoteHubId?: string | null,
   ) =>
     requestJson<{ track: TrackItem }>(
@@ -328,17 +328,23 @@ export const api = {
   resolveBlocker: (
     groupId: string,
     msgId: number,
-    payload: { choice?: string; note?: string; decision?: string; hold?: boolean },
+    payload: {
+      action?: 'resolve' | 'hold' | 'extend';
+      decisionText?: string;
+      nextStatus?: string;
+      extendTotalRounds?: boolean;
+      resetTopicRound?: boolean;
+    },
     remoteHubId?: string | null,
   ) =>
-    requestJson<{ blocker: HubMessage; decisionMessage?: HubMessage }>(
+    requestJson<{ blocker: HubMessage; decisionMessage?: HubMessage | null }>(
       `/api/groups/${encodeURIComponent(groupId)}/blockers/${msgId}/resolve`,
       { method: 'POST', body: payload, remoteHubId },
     ),
 
   uploadAttachment: (
     groupId: string,
-    payload: { name: string; mimeType: string; contentBase64: string; trackId?: string | null },
+    payload: { name: string; mimeType: string; base64Data: string; trackId?: string | null },
     remoteHubId?: string | null,
   ) =>
     requestJson<{ attachment: AttachmentRecord }>(`/api/groups/${encodeURIComponent(groupId)}/attachments`, {

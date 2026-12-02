@@ -51,7 +51,7 @@ export function CreateGroupModal({
         name: name.trim(),
         description: description.trim(),
         groupMode,
-        initialTrackTitle: trackTitle.trim() || '主线一',
+        trackTitle: trackTitle.trim() || '主线一',
         goal: goal.trim(),
         rules,
       });
@@ -201,6 +201,7 @@ export function GroupStatusModal({
   const [tRules, setTRules] = useState('');
   const [tMaxTopic, setTMaxTopic] = useState(3);
   const [tMaxTotal, setTMaxTotal] = useState(20);
+  const [tRoundBudget, setTRoundBudget] = useState(20);
 
   // Group settings state
   const [gName, setGName] = useState('');
@@ -233,7 +234,8 @@ export function GroupStatusModal({
     setTStatus(t.status || 'in_progress');
     setTRules((t.rules || []).join('\n'));
     setTMaxTopic(t.maxTopicRounds || 3);
-    setTMaxTotal(t.totalRoundBudget || t.maxTotalRounds || 20);
+    setTMaxTotal(t.maxTotalRounds || 20);
+    setTRoundBudget(t.totalRoundBudget || t.maxTotalRounds || 20);
   };
 
   const startAddTrack = () => {
@@ -246,6 +248,7 @@ export function GroupStatusModal({
     setTRules('');
     setTMaxTopic(3);
     setTMaxTotal(20);
+    setTRoundBudget(20);
   };
 
   const saveTrack = async (e: React.FormEvent) => {
@@ -257,6 +260,9 @@ export function GroupStatusModal({
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const safeTopic = Math.max(1, Math.min(20, Number(tMaxTopic) || 3));
+      const safeMaxTotal = Math.max(3, Math.min(500, Number(tMaxTotal) || 20));
+      const safeBudget = Math.max(safeMaxTotal, Math.min(10000, Number(tRoundBudget) || safeMaxTotal));
       if (addingTrack) {
         await api.createTrack(
           group.meta.id,
@@ -264,8 +270,8 @@ export function GroupStatusModal({
             title: tTitle.trim(),
             goal: tGoal.trim(),
             rules,
-            maxTopicRounds: tMaxTopic,
-            maxTotalRounds: tMaxTotal,
+            maxTopicRounds: safeTopic,
+            maxTotalRounds: safeMaxTotal,
           },
           remoteHubId,
         );
@@ -280,8 +286,9 @@ export function GroupStatusModal({
             nextStep: tNext.trim(),
             status: tStatus,
             rules,
-            maxTopicRounds: tMaxTopic,
-            totalRoundBudget: tMaxTotal,
+            maxTopicRounds: safeTopic,
+            maxTotalRounds: safeMaxTotal,
+            totalRoundBudget: safeBudget,
           },
           remoteHubId,
         );
@@ -317,8 +324,13 @@ export function GroupStatusModal({
   const resetTrackRounds = async (track: TrackItem) => {
     setBusy(true);
     try {
-      await api.updateTrack(group.meta.id, track.id, { resetRounds: true }, remoteHubId);
-      onToast(`已重置「${track.title}」轮次计数`, 'success');
+      await api.updateTrack(
+        group.meta.id,
+        track.id,
+        { resetTopicRound: true, extendTotalRounds: true },
+        remoteHubId,
+      );
+      onToast(`已重置「${track.title}」议题轮次并续批总轮次`, 'success');
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : '重置失败', 'error');
@@ -461,9 +473,9 @@ export function GroupStatusModal({
                   />
                 </label>
               )}
-              <div className="grid grid-cols-2 gap-3">
+              <div className={cn('grid gap-3', addingTrack ? 'grid-cols-2' : 'grid-cols-3')}>
                 <label className="block">
-                  <span className="text-[12px] text-[var(--text-secondary)]">单议题轮次上限</span>
+                  <span className="text-[12px] text-[var(--text-secondary)]">单议题上限 (1–20)</span>
                   <input
                     type="number"
                     min={1}
@@ -474,16 +486,29 @@ export function GroupStatusModal({
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[12px] text-[var(--text-secondary)]">进度审查总轮次上限</span>
+                  <span className="text-[12px] text-[var(--text-secondary)]">每次续批步长 (3–500)</span>
                   <input
                     type="number"
                     min={3}
-                    max={100}
+                    max={500}
                     value={tMaxTotal}
                     onChange={(e) => setTMaxTotal(Number(e.target.value) || 20)}
                     className="mt-1 w-full rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px]"
                   />
                 </label>
+                {!addingTrack && (
+                  <label className="block">
+                    <span className="text-[12px] text-[var(--text-secondary)]">总轮次配额 (≤10000)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={tRoundBudget}
+                      onChange={(e) => setTRoundBudget(Number(e.target.value) || 20)}
+                      className="mt-1 w-full rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px]"
+                    />
+                  </label>
+                )}
               </div>
               <label className="block">
                 <span className="text-[12px] text-[var(--text-secondary)]">固定必守规则（每行一条）</span>
