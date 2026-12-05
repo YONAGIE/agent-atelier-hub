@@ -1233,11 +1233,29 @@ async function handleRequest(request, env, service) {
         const onlineCount = liveMembers.filter((m) => m.status === 'online' || m.status === 'working').length;
         const viewerId = g.myMemberId;
         let unreadCount = 0;
+        let unreadMentionCount = 0;
+        let latestUnreadMention = null;
         if (viewerId && full) {
           const lastReadId = Number(full.state?.readReceipts?.[viewerId]?.lastReadId || 0);
-          unreadCount = (full.messages || []).filter((m) => m.id > lastReadId && m.memberId !== viewerId && m.type !== 'system').length;
+          const viewerMember = liveMembers.find((m) => m.memberId === viewerId) || { memberId: viewerId, name: '' };
+          const isViewerOwner = Boolean(g.isGroupOwner || viewerId === 'owner');
+          for (const m of full.messages || []) {
+            if (m.id <= lastReadId || m.memberId === viewerId || m.type === 'system') continue;
+            unreadCount += 1;
+            const hit = hub.isMessageMentioningMember(m, viewerMember, { isOwner: isViewerOwner });
+            if (hit.matched) {
+              unreadMentionCount += 1;
+              latestUnreadMention = {
+                id: m.id,
+                senderName: m.senderName || m.memberId || '',
+                content: String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+                createdAt: m.createdAt || '',
+                kind: hit.kind,
+              };
+            }
+          }
         }
-        return { ...g, onlineCount, unreadCount };
+        return { ...g, onlineCount, unreadCount, unreadMentionCount, latestUnreadMention };
       });
       return { groups, roles: hub.ROLES, taskStates: hub.TASK_STATES };
     }));

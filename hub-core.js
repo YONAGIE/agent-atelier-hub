@@ -2645,6 +2645,7 @@ function createHub({
     const sortedMembers = Array.isArray(members)
       ? [...members].filter((m) => m && m.name).sort((a, b) => String(b.name).length - String(a.name).length)
       : [];
+    const ownerMember = sortedMembers.find((m) => m.memberId === 'owner') || null;
 
     // First match exact active member names (supports ASCII @ and full-width ＠, plus symbols like "青栎codex！")
     for (const m of sortedMembers) {
@@ -2663,12 +2664,48 @@ function createHub({
       const exactLonger = sortedMembers.some((m) => afterAt.startsWith(m.name) && m.name.length > token.length);
       if (exactLonger) continue;
       if (!found.includes(token)) found.push(token);
-      const byName = sortedMembers.find((m) => m.name === token);
+      const tokenLower = token.toLowerCase();
+      const byName = sortedMembers.find((m) => m.name === token || String(m.name || '').toLowerCase() === tokenLower);
       if (byName && byName.memberId && !memberIds.includes(byName.memberId)) {
         memberIds.push(byName.memberId);
+      } else if (ownerMember && (token === '群主' || tokenLower === 'owner') && !memberIds.includes('owner')) {
+        memberIds.push('owner');
       }
     }
     return { mentions: found, mentionMemberIds: memberIds };
+  }
+
+  function isMessageMentioningMember(msg, member, { isOwner = false } = {}) {
+    if (!msg || !member || !member.memberId) return { matched: false, kind: null };
+    if (msg.type === 'system' || msg.memberId === member.memberId) return { matched: false, kind: null };
+    const ids = Array.isArray(msg.mentionMemberIds) ? msg.mentionMemberIds : [];
+    if (ids.includes(member.memberId)) {
+      const isReplyOnly = Boolean(
+        msg.replyTo?.memberId === member.memberId
+        && !(Array.isArray(msg.mentions) && msg.mentions.some((raw) => {
+          const t = String(raw || '').trim().toLowerCase();
+          return (member.name && t === String(member.name).trim().toLowerCase())
+            || ((isOwner || member.memberId === 'owner') && (t === '群主' || t === 'owner'));
+        }))
+      );
+      return { matched: true, kind: isReplyOnly ? 'reply' : 'direct' };
+    }
+    const names = Array.isArray(msg.mentions) ? msg.mentions : [];
+    const myNameLower = String(member.name || '').trim().toLowerCase();
+    const isOwnerRole = Boolean(isOwner || member.memberId === 'owner');
+    for (const raw of names) {
+      const token = String(raw || '').trim().toLowerCase();
+      if (!token) continue;
+      if (myNameLower && token === myNameLower) return { matched: true, kind: 'direct' };
+      if (isOwnerRole && (token === '群主' || token === 'owner')) return { matched: true, kind: 'direct' };
+    }
+    if (msg.replyTo?.memberId && msg.replyTo.memberId === member.memberId) {
+      return { matched: true, kind: 'reply' };
+    }
+    if (hasExplicitAllMention(msg)) {
+      return { matched: true, kind: 'all' };
+    }
+    return { matched: false, kind: null };
   }
 
   function addAttachment(groupId, { name, mimeType = 'application/octet-stream', base64Data, uploadedBy = '群主', isAvatar = false, trackId = null, memberId = null, turnId = null }) {
@@ -3516,6 +3553,7 @@ function createHub({
     WORK_STYLE_GUIDE,
     normalizeRoles,
     computePermissions,
+    isMessageMentioningMember,
     ensureDefaultGroup,
     listGroups,
     getGroup,

@@ -22,6 +22,7 @@ import {
 import type { GroupMember, HubMessage, ReadReceiptEntry } from '@/types/hub';
 import { attachmentUrl } from '@/api/client';
 import { cn, copyToClipboard, formatBytes, formatTime } from '@/lib/utils';
+import { mentionTagLabel, type MentionHitKind } from '@/lib/mentions';
 import { HubAvatar } from '@/components/ui/Avatar';
 
 const COLLAPSE_HEIGHT = 276;
@@ -38,6 +39,7 @@ interface ChatMessageProps {
   groupId: string;
   remoteHubId?: string | null;
   isMe: boolean;
+  mentionKind?: MentionHitKind | null;
   canManageGroup: boolean;
   senderMember?: GroupMember | null;
   members: GroupMember[];
@@ -205,6 +207,7 @@ export const ChatMessage = React.memo(function ChatMessage({
   groupId,
   remoteHubId,
   isMe,
+  mentionKind = null,
   canManageGroup,
   senderMember,
   members,
@@ -479,6 +482,19 @@ export const ChatMessage = React.memo(function ChatMessage({
               {message.trackTitle}
             </span>
           )}
+          {!isMe && mentionKind && (
+            <span
+              data-testid="mention-me-badge"
+              className={cn(
+                'inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold',
+                mentionKind === 'direct'
+                  ? 'bg-rose-500/14 text-rose-600 dark:text-rose-300'
+                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+              )}
+            >
+              {mentionTagLabel(mentionKind)}
+            </span>
+          )}
           {typeMeta && (
             <span
               className={cn(
@@ -519,14 +535,20 @@ export const ChatMessage = React.memo(function ChatMessage({
               borderColor:
                 message.type === 'blocker' && message.blockerStatus === 'open'
                   ? 'rgba(244, 63, 94, 0.38)'
-                  : isMe
-                    ? 'var(--bubble-me-border)'
-                    : 'var(--bubble-other-border)',
+                  : !isMe && mentionKind === 'direct'
+                    ? 'rgba(244, 63, 94, 0.36)'
+                    : !isMe && mentionKind
+                      ? 'rgba(245, 158, 11, 0.38)'
+                      : isMe
+                        ? 'var(--bubble-me-border)'
+                        : 'var(--bubble-other-border)',
               boxShadow: isMe ? 'var(--bubble-me-shadow)' : 'var(--bubble-other-shadow)',
             }}
             className={cn(
               'msg-bubble-surface relative max-w-full rounded-[18px] sm:rounded-[20px] border px-3 py-2 sm:px-4 sm:py-2.5 transition-[box-shadow,transform] duration-150',
               isMe ? 'rounded-tr-[6px]' : 'rounded-tl-[6px]',
+              !isMe && mentionKind === 'direct' && 'ring-1 ring-rose-500/20',
+              !isMe && mentionKind && mentionKind !== 'direct' && 'ring-1 ring-amber-500/20',
               touchPressing && 'is-touch-pressing scale-[0.985]',
               message._pending && 'opacity-80',
               message._failed && 'ring-1 ring-rose-500/45',
@@ -859,6 +881,7 @@ export const ChatMessage = React.memo(function ChatMessage({
 }, function areChatMessagePropsEqual(prev, next) {
   if (
     prev.isMe !== next.isMe ||
+    prev.mentionKind !== next.mentionKind ||
     prev.expanded !== next.expanded ||
     prev.canManageGroup !== next.canManageGroup ||
     prev.groupId !== next.groupId ||

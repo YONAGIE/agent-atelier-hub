@@ -822,6 +822,31 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
     const uStateReleased = await uWorkerApi(`${uPath}/state`);
     assert.equal(uStateReleased.data.openBlockers.length, 0);
     assert.equal(uStateReleased.data.agentContext.canStart, true);
+
+    // 12. Human @mention stats in GET /api/groups (including renamed owner "@群主" mapping and unreadMentionCount)
+    await ownerApi(`${uPath}/members/owner`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name: '夜' }),
+    });
+    const beforeMentionList = await ownerApi('/api/groups');
+    const uSummaryBefore = beforeMentionList.data.groups.find((x) => x.id === uGid);
+    const curLastId = uSummaryBefore?.lastMessage?.id || 0;
+    if (curLastId > 0) {
+      await ownerApi(`${uPath}/read`, { method: 'POST', body: JSON.stringify({ upToMessageId: curLastId }) });
+    }
+    const mentionOwnerRes = await uWorkerApi(`${uPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'chat', content: '@群主 请查收最新对比表格' }),
+    });
+    assert.equal(mentionOwnerRes.status, 201);
+    assert.ok(mentionOwnerRes.data.message.mentionMemberIds.includes('owner'));
+
+    const afterMentionList = await ownerApi('/api/groups');
+    const uSummaryAfter = afterMentionList.data.groups.find((x) => x.id === uGid);
+    assert.equal(uSummaryAfter.unreadMentionCount, 1);
+    assert.equal(uSummaryAfter.latestUnreadMention.id, mentionOwnerRes.data.message.id);
+    assert.equal(uSummaryAfter.latestUnreadMention.kind, 'direct');
+    assert.equal(uSummaryAfter.latestUnreadMention.senderName, '自由干活-GPT');
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

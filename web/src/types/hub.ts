@@ -74,6 +74,14 @@ export interface AuthMeResponse {
   personaPresets?: PersonaPreset[];
 }
 
+export interface UnreadMentionSummary {
+  id: number;
+  senderName: string;
+  content: string;
+  createdAt?: string;
+  kind?: 'direct' | 'reply' | 'all' | null;
+}
+
 export interface GroupSummary {
   id: string;
   name: string;
@@ -87,6 +95,8 @@ export interface GroupSummary {
   onlineCount?: number;
   messageCount?: number;
   unreadCount?: number;
+  unreadMentionCount?: number;
+  latestUnreadMention?: UnreadMentionSummary | null;
   openBlockerCount?: number;
   lastMessage?: {
     id?: number;
@@ -209,6 +219,7 @@ export interface HubMessage {
   trackId?: string | null;
   trackTitle?: string | null;
   mentions?: string[];
+  mentionMemberIds?: string[];
   replyTo?: MessageReplyRef | null;
   attachments?: AttachmentRecord[];
   createdAt: string;

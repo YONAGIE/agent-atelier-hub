@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { AuthMeResponse, GroupSummary, PaletteMode } from '@/types/hub';
 import { cn, formatTime } from '@/lib/utils';
+import { sidebarMentionPrefix } from '@/lib/mentions';
 import { HubAvatar } from '@/components/ui/Avatar';
 import { LiquidGlassSegmented } from '@/components/ui/LiquidGlassSegmented';
 import { Tooltip } from '@/components/ui/Tooltip';
@@ -83,6 +84,7 @@ export const Sidebar = React.memo(function Sidebar({
   const renderGroupRow = (g: GroupSummary) => {
     const key = groupCompositeKey(g);
     const active = key === activeGroupKey;
+    const hasUnreadMention = !active && (g.unreadMentionCount || 0) > 0;
     return (
       <button
         key={key}
@@ -92,7 +94,9 @@ export const Sidebar = React.memo(function Sidebar({
           'group relative w-full rounded-[15px] px-3 py-2.5 text-left transition-all duration-150 cursor-pointer',
           active
             ? 'bg-[var(--bg-elevated)] shadow-[var(--shadow-card)] ring-1 ring-[var(--border-hairline)]'
-            : 'hover:bg-[var(--bg-hover)]',
+            : hasUnreadMention
+              ? 'bg-rose-500/[0.06] hover:bg-rose-500/[0.1] ring-1 ring-rose-500/20'
+              : 'hover:bg-[var(--bg-hover)]',
         )}
       >
         <div className="flex items-start justify-between gap-2">
@@ -132,6 +136,11 @@ export const Sidebar = React.memo(function Sidebar({
               )}
             </div>
             <p className="mt-0.5 truncate text-[12px] text-[var(--text-secondary)]">
+              {hasUnreadMention && (
+                <span className="mr-1 font-semibold text-rose-600 dark:text-rose-400">
+                  {sidebarMentionPrefix(g.latestUnreadMention?.kind)}
+                </span>
+              )}
               {formatGroupPreview(g)}
             </p>
           </div>
@@ -147,7 +156,12 @@ export const Sidebar = React.memo(function Sidebar({
                 </span>
               )}
               {(g.unreadCount || 0) > 0 && !active && (
-                <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[10.5px] font-semibold text-white tabular-nums">
+                <span
+                  className={cn(
+                    'inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[10.5px] font-semibold text-white tabular-nums',
+                    hasUnreadMention ? 'bg-rose-500 ring-2 ring-rose-500/25' : 'bg-[var(--accent)]',
+                  )}
+                >
                   {g.unreadCount! > 99 ? '99+' : g.unreadCount}
                 </span>
               )}

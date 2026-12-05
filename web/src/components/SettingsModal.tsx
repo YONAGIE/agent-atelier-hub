@@ -21,6 +21,7 @@ import type {
 } from '@/types/hub';
 import { api } from '@/api/client';
 import { cn, formatTime } from '@/lib/utils';
+import { getBrowserNotificationStatus } from '@/lib/mentions';
 import { Modal } from '@/components/ui/Dialog';
 import { Switch } from '@/components/ui/Switch';
 import { AvatarPicker } from '@/components/AvatarPicker';
@@ -85,9 +86,13 @@ export function SettingsModal({
   const [rUser, setRUser] = useState('');
   const [rPass, setRPass] = useState('');
   const [remoteBusy, setRemoteBusy] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<'unsupported' | 'default' | 'granted' | 'denied'>(
+    getBrowserNotificationStatus,
+  );
 
   useEffect(() => {
     if (!open) return;
+    setNotifPerm(getBrowserNotificationStatus());
     setName(authMeta.account?.profile?.name || (authMeta.isOwner ? '群主' : ''));
     setRemark(authMeta.account?.profile?.remark || '');
     setAvatar(authMeta.account?.profile?.avatar || { type: 'preset', value: 'moss-calm' });
@@ -715,14 +720,54 @@ export function SettingsModal({
                 </div>
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <div className="text-[13.5px] font-medium">新消息轻提示音</div>
-                    <div className="text-[11.5px] text-[var(--text-tertiary)]">当窗口在后台收到卡点或新回复时轻声提醒</div>
+                    <div className="text-[13.5px] font-medium">被 @ 时播放轻提示音</div>
+                    <div className="text-[11.5px] text-[var(--text-tertiary)]">当有人在当前群或其他群 @你 或回复你时轻声提示</div>
                   </div>
                   <Switch
                     checked={uiPrefs.soundNotify}
                     onCheckedChange={(v) => onUiPrefsChange({ ...uiPrefs, soundNotify: v })}
-                    ariaLabel="新消息轻提示音"
+                    ariaLabel="被 @ 时播放轻提示音"
                   />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[13.5px] font-medium">浏览器后台桌面通知</div>
+                    <div className="text-[11.5px] text-[var(--text-tertiary)]">
+                      {notifPerm === 'granted'
+                        ? '已授权：切到其他标签页时收到 @你 会弹出系统通知，点击直达消息'
+                        : notifPerm === 'denied'
+                          ? '已被浏览器拦截，请在地址栏左侧站点权限中手动允许通知'
+                          : notifPerm === 'unsupported'
+                            ? '当前浏览器环境不支持系统桌面通知'
+                            : '授权后在后台标签页也能收到有人 @你 的系统弹窗提醒'}
+                    </div>
+                  </div>
+                  {notifPerm === 'granted' ? (
+                    <span className="shrink-0 rounded-full bg-emerald-500/14 px-2.5 py-1 text-[11.5px] font-semibold text-emerald-600 dark:text-emerald-300">
+                      已开启
+                    </span>
+                  ) : notifPerm === 'default' ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const res = await window.Notification.requestPermission();
+                          setNotifPerm(res);
+                          if (res === 'granted') onToast('已开启浏览器桌面通知', 'success');
+                          else onToast('未授予通知权限', 'info');
+                        } catch {
+                          onToast('请求通知权限失败', 'error');
+                        }
+                      }}
+                      className="shrink-0 rounded-full bg-[var(--accent-soft)] px-3 py-1 text-[12px] font-medium text-[var(--accent)] hover:opacity-90 cursor-pointer"
+                    >
+                      开启通知
+                    </button>
+                  ) : (
+                    <span className="shrink-0 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-tertiary)]">
+                      {notifPerm === 'denied' ? '已拦截' : '不支持'}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

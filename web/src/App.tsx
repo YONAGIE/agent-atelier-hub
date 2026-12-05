@@ -17,6 +17,12 @@ import type {
 } from '@/types/hub';
 import { api } from '@/api/client';
 import { buildHandoffPrompt } from '@/lib/prompts';
+import {
+  checkMessageMentionsMe,
+  mentionTagLabel,
+  playMentionChime,
+  sendBrowserMentionNotification,
+} from '@/lib/mentions';
 import { APPLE_EASE, cn, copyToClipboard, fileToBase64, generateClientMessageId } from '@/lib/utils';
 import { TooltipProvider } from '@/components/ui/Tooltip';
 import { ToastStack, type ToastItem } from '@/components/ui/Toast';
@@ -25,6 +31,7 @@ import { OnboardingModals } from '@/components/OnboardingModals';
 import { Sidebar, groupCompositeKey } from '@/components/Sidebar';
 import { ChatHeader } from '@/components/ChatHeader';
 import { BlockerBanner } from '@/components/BlockerBanner';
+import { MentionBanner, type PendingMentionItem } from '@/components/MentionBanner';
 import { ChatMessage, type ResolveBlockerPayload } from '@/components/ChatMessage';
 import { Composer, type ComposerHandle } from '@/components/Composer';
 import { Inspector } from '@/components/Inspector';
@@ -69,13 +76,13 @@ function readUiPrefs(): UiPrefs {
       const parsed = JSON.parse(raw);
       return {
         autoCollapseLong: parsed.autoCollapseLong !== false,
-        soundNotify: Boolean(parsed.soundNotify),
+        soundNotify: parsed.soundNotify !== false,
       };
     }
   } catch {
     // Ignore
   }
-  return { autoCollapseLong: true, soundNotify: false };
+  return { autoCollapseLong: true, soundNotify: true };
 }
 
 export function App() {
@@ -169,6 +176,7 @@ export function App() {
   const [expandedMsgIds, setExpandedMsgIds] = useState<Set<number>>(() => new Set());
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
+  const [pendingMentions, setPendingMentions] = useState<PendingMentionItem[]>([]);
   const [dragOverStage, setDragOverStage] = useState(false);
 
   // ===== Modals & Popovers =====
@@ -210,15 +218,31 @@ export function App() {
   selectedTrackIdRef.current = selectedTrackId;
   const authMetaRef = useRef(authMeta);
   authMetaRef.current = authMeta;
+  const uiPrefsRef = useRef(uiPrefs);
+  uiPrefsRef.current = uiPrefs;
+  const activeMentionTrackRef = useRef<{ groupKey: string; maxMsgId: number }>({ groupKey: '', maxMsgId: 0 });
+  const seenGroupMentionsRef = useRef<Record<string, number> | null>(null);
+  const selectGroupRef = useRef<(g: GroupSummary) => Promise<void>>(async () => {});
+  const jumpToMessageRef = useRef<(msgId: number) => void>(() => {});
 
   // ===== Toast helper =====
-  const pushToast = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
-    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
-  }, []);
+  const pushToast = useCallback(
+    (
+      message: string,
+      tone: 'info' | 'success' | 'error' | 'mention' = 'info',
+      opts?: { actionLabel?: string; onAction?: () => void; durationMs?: number },
+    ) => {
+      const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        { id, message, tone, actionLabel: opts?.actionLabel, onAction: opts?.onAction },
+      ]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, opts?.durationMs ?? (tone === 'mention' ? 6000 : 3400));
+    },
+    [],
+  );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -308,10 +332,55 @@ export function App() {
         }
       }
 
+      // Detect newly arrived @mentions in non-active (or backgrounded) groups
+      if (seenGroupMentionsRef.current === null) {
+        const initMap: Record<string, number> = {};
+        for (const g of merged) {
+          initMap[groupCompositeKey(g)] = g.latestUnreadMention?.id || 0;
+        }
+        seenGroupMentionsRef.current = initMap;
+      } else {
+        const seen = seenGroupMentionsRef.current;
+        const cur = activeTargetRef.current;
+        for (const g of merged) {
+          const k = groupCompositeKey(g);
+          const lm = g.latestUnreadMention;
+          const prevId = seen[k] || 0;
+          if (lm && lm.id > prevId) {
+            seen[k] = lm.id;
+            const isCurrentVisible =
+              Boolean(cur && cur.id === g.id && (cur.remoteHubId || null) === (g.remoteHubId || null)) &&
+              !document.hidden;
+            if (!isCurrentVisible) {
+              if (uiPrefsRef.current.soundNotify) playMentionChime();
+              const tag = mentionTagLabel(lm.kind);
+              const openTarget = () => {
+                selectGroupRef.current(g).then(() => {
+                  setTimeout(() => jumpToMessageRef.current(lm.id), 180);
+                });
+              };
+              pushToast(`「${g.name}」${lm.senderName} ${tag}：${lm.content}`, 'mention', {
+                actionLabel: '去查看',
+                onAction: openTarget,
+                durationMs: 6500,
+              });
+              if (document.hidden) {
+                sendBrowserMentionNotification({
+                  title: `「${g.name}」${lm.senderName} ${tag}`,
+                  body: lm.content || '点击查看消息',
+                  tag: `hub-mention-${k}`,
+                  onClick: openTarget,
+                });
+              }
+            }
+          }
+        }
+      }
+
       setGroups(merged);
       return merged;
     },
-    [remotes],
+    [remotes, pushToast],
   );
 
   const loadGroupDetail = useCallback(
@@ -358,9 +427,67 @@ export function App() {
           }
         }
 
-        // Mark latest message read ONLY when latest message ID actually advanced
-        const latestMsg = detail.messages?.[detail.messages.length - 1];
+        // Track @mentions targeting current human user in the active group
+        const msgs = detail.messages || [];
+        const latestMsg = msgs[msgs.length - 1];
+        const maxId = latestMsg?.id || 0;
         const groupKey = `${remoteHubId || 'local'}::${groupId}`;
+        const myMemberId = detail.viewer?.memberId || 'owner';
+        const meMem = (detail.members || []).find((m) => m.memberId === myMemberId);
+        const myName = meMem?.name || authMetaRef.current?.account?.profile?.name || '';
+        const isViewerOwner = Boolean(detail.viewer?.isGroupOwner || myMemberId === 'owner');
+        const viewerCtx = { myMemberId, myName, isOwner: isViewerOwner };
+
+        if (activeMentionTrackRef.current.groupKey !== groupKey) {
+          const prevLastReadId = Number(detail.state?.readReceipts?.[myMemberId]?.lastReadId || 0);
+          const unreadHits: PendingMentionItem[] = [];
+          for (const m of msgs) {
+            if (m.id <= prevLastReadId) continue;
+            const kind = checkMessageMentionsMe(m, viewerCtx);
+            if (kind) unreadHits.push({ msg: m, kind });
+          }
+          setPendingMentions(unreadHits);
+          activeMentionTrackRef.current = { groupKey, maxMsgId: maxId };
+        } else if (maxId > activeMentionTrackRef.current.maxMsgId) {
+          const prevMax = activeMentionTrackRef.current.maxMsgId;
+          const newHits: PendingMentionItem[] = [];
+          for (const m of msgs) {
+            if (m.id <= prevMax) continue;
+            const kind = checkMessageMentionsMe(m, viewerCtx);
+            if (kind) newHits.push({ msg: m, kind });
+          }
+          activeMentionTrackRef.current.maxMsgId = maxId;
+          if (newHits.length > 0) {
+            setPendingMentions((prev) => {
+              const seenIds = new Set(prev.map((item) => item.msg.id));
+              const mergedHits = [...prev];
+              for (const h of newHits) {
+                if (!seenIds.has(h.msg.id)) mergedHits.push(h);
+              }
+              return mergedHits;
+            });
+            if (uiPrefsRef.current.soundNotify) playMentionChime();
+            const newest = newHits[newHits.length - 1];
+            if (document.hidden) {
+              sendBrowserMentionNotification({
+                title: `「${detail.meta.name}」${newest.msg.senderName || newest.msg.memberId} ${mentionTagLabel(newest.kind)}`,
+                body: String(newest.msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 80) || '点击查看消息',
+                tag: `hub-mention-active-${groupKey}`,
+                onClick: () => jumpToMessageRef.current(newest.msg.id),
+              });
+            }
+          }
+        }
+
+        // Sync seen cross-group mention cursor for the active group so switching away won't re-toast
+        if (seenGroupMentionsRef.current && maxId > 0) {
+          const compositeKey = remoteHubId ? `${remoteHubId}::${groupId}` : groupId;
+          if ((seenGroupMentionsRef.current[compositeKey] || 0) < maxId) {
+            seenGroupMentionsRef.current[compositeKey] = maxId;
+          }
+        }
+
+        // Mark latest message read ONLY when latest message ID actually advanced
         if (
           latestMsg &&
           latestMsg.id > 0 &&
@@ -585,14 +712,27 @@ export function App() {
     };
 
     const safetyPoll = (force = false) => {
-      if (closed || document.hidden) return;
+      if (closed) return;
+      const now = Date.now();
+      if (document.hidden) {
+        // Lightweight background poll every 15s so document.title & desktop @mention alerts stay live in background tabs
+        if (!groupsBusy && now - lastGroupsAt >= SAFETY_LOCAL_STREAM_MS) {
+          groupsBusy = true;
+          lastGroupsAt = now;
+          loadGroups()
+            .catch(() => {})
+            .finally(() => {
+              groupsBusy = false;
+            });
+        }
+        return;
+      }
       const cur = activeTargetRef.current;
       const isRemote = Boolean(cur?.remoteHubId);
       const hasLocalStream = !isRemote && es?.readyState === EventSource.OPEN;
       const interval = hasLocalStream ? SAFETY_LOCAL_STREAM_MS : SAFETY_POLL_TICK_MS;
       const detailInterval = force ? BATCH_MS : interval;
       const groupsInterval = force ? BATCH_MS : cur ? interval * (hasLocalStream ? 2 : 3) : interval;
-      const now = Date.now();
       const detailDue = Boolean(cur) && now - lastDetailAt >= detailInterval;
       const groupsDue = now - lastGroupsAt >= groupsInterval;
       if (detailDue || groupsDue) {
@@ -736,6 +876,7 @@ export function App() {
       setReplyTo(null);
       setPendingAttachments([]);
       setOptimisticMsgs([]);
+      setPendingMentions([]);
       lastMsgCountRef.current = 0;
       isNearBottomRef.current = true;
       setMobileView('chat');
@@ -743,6 +884,7 @@ export function App() {
     },
     [loadGroupDetail],
   );
+  selectGroupRef.current = handleSelectGroup;
 
   // ===== Send / Retry / Dismiss Optimistic Message =====
   const dispatchMessagePayload = useCallback(
@@ -983,6 +1125,39 @@ export function App() {
     },
     [pushToast],
   );
+  jumpToMessageRef.current = jumpToMessage;
+
+  const handleJumpToPendingMention = useCallback(
+    (msgId: number) => {
+      jumpToMessage(msgId);
+      setPendingMentions((prev) => prev.filter((item) => item.msg.id !== msgId));
+    },
+    [jumpToMessage],
+  );
+
+  // ===== Live Browser Tab Title for Unread @Mentions & Unread Counts =====
+  useEffect(() => {
+    const activeKey = activeTarget
+      ? activeTarget.remoteHubId
+        ? `${activeTarget.remoteHubId}::${activeTarget.id}`
+        : activeTarget.id
+      : null;
+    let otherMentions = 0;
+    let otherUnread = 0;
+    for (const g of groups) {
+      if (groupCompositeKey(g) === activeKey) continue;
+      otherMentions += g.unreadMentionCount || 0;
+      otherUnread += g.unreadCount || 0;
+    }
+    const totalMentions = otherMentions + pendingMentions.length;
+    if (totalMentions > 0) {
+      document.title = `[有人@你 (${totalMentions})] Atelier Hub`;
+    } else if (otherUnread > 0) {
+      document.title = `(${otherUnread}) Atelier Hub`;
+    } else {
+      document.title = 'Atelier Hub';
+    }
+  }, [groups, activeTarget, pendingMentions.length]);
 
   // ===== Mention Helper =====
   const handleMentionMember = useCallback((name: string) => {
@@ -1200,6 +1375,11 @@ export function App() {
               />
 
               <BlockerBanner blockers={openBlockers} onJumpToBlocker={jumpToMessage} />
+              <MentionBanner
+                mentions={pendingMentions}
+                onJumpToMention={handleJumpToPendingMention}
+                onDismissAll={() => setPendingMentions([])}
+              />
 
               {/* Messages Stream (in-flow above mobile composer; scrolls behind desktop floating composer dock) */}
               <div
@@ -1245,6 +1425,18 @@ export function App() {
                       {renderedMessages.map((msg) => {
                         const myId = currentGroup.viewer?.memberId || 'owner';
                         const isMe = msg.memberId === myId;
+                        const myDisplayName =
+                          memberMap[myId]?.name || authMeta?.account?.profile?.name || '';
+                        const isViewerOwner = Boolean(
+                          currentGroup.viewer?.isGroupOwner || myId === 'owner',
+                        );
+                        const mentionKind = isMe
+                          ? null
+                          : checkMessageMentionsMe(msg, {
+                              myMemberId: myId,
+                              myName: myDisplayName,
+                              isOwner: isViewerOwner,
+                            });
                         return (
                           <ChatMessage
                             key={msg._tempId || msg.id}
@@ -1252,6 +1444,7 @@ export function App() {
                             groupId={currentGroup.meta.id}
                             remoteHubId={activeTarget?.remoteHubId}
                             isMe={isMe}
+                            mentionKind={mentionKind}
                             canManageGroup={Boolean(currentGroup.viewer?.canManageGroup)}
                             senderMember={memberMap[msg.memberId] || null}
                             members={currentGroup.members}
