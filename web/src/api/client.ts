@@ -221,6 +221,7 @@ export const api = {
       description?: string;
       groupMode?: 'open' | 'collab';
       chatStyle?: 'work' | 'chat';
+      unlimitedMode?: boolean;
       trackTitle?: string;
       goal?: string;
       rules?: string[];
@@ -241,6 +242,7 @@ export const api = {
       paused?: boolean;
       groupMode?: 'open' | 'collab';
       chatStyle?: 'work' | 'chat';
+      unlimitedMode?: boolean;
     },
     remoteHubId?: string | null,
   ) =>

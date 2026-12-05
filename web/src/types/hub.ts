@@ -82,6 +82,7 @@ export interface GroupSummary {
   paused?: boolean;
   groupMode?: 'open' | 'collab';
   chatStyle?: 'work' | 'chat';
+  unlimitedMode?: boolean;
   memberCount?: number;
   onlineCount?: number;
   messageCount?: number;
@@ -291,6 +292,7 @@ export interface GroupOverview {
     paused: boolean;
     groupMode: 'open' | 'collab';
     chatStyle?: 'work' | 'chat';
+    unlimitedMode?: boolean;
   };
   counts: {
     members: number;
@@ -318,6 +320,7 @@ export interface GroupDetail {
     paused?: boolean;
     groupMode?: 'open' | 'collab';
     chatStyle?: 'work' | 'chat';
+    unlimitedMode?: boolean;
     ownerAccountId?: string | null;
     createdAt?: string;
     updatedAt?: string;

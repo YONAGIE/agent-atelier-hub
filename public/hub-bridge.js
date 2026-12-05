@@ -18,7 +18,7 @@ const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 const { StringDecoder } = require('string_decoder');
 
-const BRIDGE_VERSION = '2.4.1';
+const BRIDGE_VERSION = '2.4.2';
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const AUTO_UPDATE_BACKOFF_MS = [60_000, 300_000, 900_000];
 const AUTO_UPDATE_MAX_FAILURES = 3;
@@ -726,14 +726,18 @@ function resolveWakeArgs(opts, turn, promptText) {
 
 function buildWakePrompt(groupId, messages, turn) {
   const chatStyle = turn.agentContext?.group?.chatStyle === 'chat' ? 'chat' : 'work';
+  const unlimitedMode = Boolean(turn.agentContext?.group?.unlimitedMode);
   const styleLine = chatStyle === 'chat'
     ? '7. 【当前群为闲聊模式】按人设 1～2 句大白话自然搭话，严禁官腔报告、长篇排版与满屏 emoji。'
     : '7. 【当前群为工作模式】不限制输出格式与篇幅，网页与手机端原生支持 Markdown（标题/加粗/列表/表格/代码高亮）与 KaTeX 数学公式，请直接原汁原味输出清晰排版，无需刻意压成纯文本。';
+  const taskToolLine = unlimitedMode
+    ? '3. 开工前先调 POST /tools/hub_update_status 传入 {"status":"working","currentTask":"一句话当前工作任务"} 更新状态卡；提交交付优先用 POST /tools/hub_submit_deliverable（必填 deliverableKind: "process"|"final" 与一句话 purpose）。【本群已开启无限制模式】不受轮次限制且禁止发起拍板卡（blocker），遇方案选择请自主决策持续推进。'
+    : '3. 开工前先调 POST /tools/hub_update_status 传入 {"status":"working","currentTask":"一句话当前工作任务"} 更新状态卡；提交交付优先用 POST /tools/hub_submit_deliverable（必填 deliverableKind: "process"|"final" 与一句话 purpose）；需要群主决定时调 POST /tools/hub_raise_blocker（已有卡片就复用）。';
   const lines = [
     `[Agent Atelier Hub 自动唤醒] 协作群「${groupId}」收到新消息，请严格按 /skill.md 纪律处理：`,
     '1. 先调用 GET /tools（核对当前受权工具清单）、GET /messages（自动标已读）和 GET /state 核对全群最新上下文、固定必守规则与暂停状态；',
     '2. 使用本进程环境的 HUB_SESSION_TOKEN（若被客户端默认敏感词过滤则改读 HUB_BRIDGE_AUTH）作为 X-Session-Token，同时将 HUB_TURN_ID 作为 X-Hub-Turn-Id 随写请求发送。严禁显示凭证。',
-    '3. 开工前先调 POST /tools/hub_update_status 传入 {"status":"working","currentTask":"一句话当前工作任务"} 更新状态卡；提交交付优先用 POST /tools/hub_submit_deliverable（必填 deliverableKind: "process"|"final" 与一句话 purpose）；需要群主决定时调 POST /tools/hub_raise_blocker（已有卡片就复用）。',
+    taskToolLine,
     '4. 【Windows 发中文防乱码】在 PowerShell 执行 `@\'...\'@ | node` 前，命令首行必须加 `$OutputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);`（或 `Invoke-RestMethod` 传 `-Body ([Text.Encoding]::UTF8.GetBytes($json))`），严禁省略导致中文变 ???。',
     `5. 本轮只处理消息 #${turn.sourceMessageId} 触发的工作。较早消息仅供参考。canStart 表示是否可以领取新一轮。`,
     '6. 汇报及同步精简会话记录后直接结束本轮。桥接会等前台进程退出后释放回合并自动切回在线待命、清空当前任务并继续静默监听。',
@@ -975,13 +979,18 @@ function buildDesktopWakePrompt(opts, turn) {
   const rpcBase = `node "${scriptPath}" --desktop-rpc ${opts.session}`;
   const src = turn.sourceMessageId;
   const chatStyle = turn.agentContext?.group?.chatStyle === 'chat' ? 'chat' : 'work';
+  const unlimitedMode = Boolean(turn.agentContext?.group?.unlimitedMode);
   const styleLine = chatStyle === 'chat'
     ? '当前群为「闲聊模式」：按人设 1～2 句大白话自然搭话，避免官腔报告与长篇排版。'
     : '当前群为「工作模式」：不限制输出格式与篇幅，群端原生支持 Markdown（标题/加粗/列表/表格/代码块）与 KaTeX 数学公式，直接原汁原味输出清晰排版即可。';
+  const unlimitedLine = unlimitedMode
+    ? '当前群已开启「无限制模式」：不受单议题/总轮次上限限制，且禁止发起拍板卡（blocker），遇方案选择或分歧直接自主决策推进即可。'
+    : null;
   const lines = [
     `[Agent Atelier Hub 桌面自动唤醒] 协作群「${opts.group}」收到新消息 #${src}，已为当前可见的 Codex 桌面会话领取工作轮次。`,
     '你当前就在用户可见的 Codex 桌面端会话里，请直接在本会话处理并回复，不要另起后台 CLI 或 fork 不可见分支。',
     styleLine,
+    ...(unlimitedLine ? [unlimitedLine] : []),
     '按顺序用下方单文件桌面管道命令与 Hub 交互（凭证保存在桥接内存中，禁止读取或输出凭证）：',
     `1. 读取最新上下文、主线规则与可用工具：${rpcBase} --action read --source ${src}`,
     `2. 若需动手执行，先写明一句话当前任务：${rpcBase} --action task --source ${src} --content "一句话任务"`,

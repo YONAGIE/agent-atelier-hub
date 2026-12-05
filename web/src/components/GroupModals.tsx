@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Check,
   Edit3,
+  Infinity as InfinityIcon,
   Layers,
   Pause,
   Play,
@@ -15,6 +16,7 @@ import { api } from '@/api/client';
 import { cn } from '@/lib/utils';
 import { Modal } from '@/components/ui/Dialog';
 import { LiquidGlassSegmented } from '@/components/ui/LiquidGlassSegmented';
+import { Switch } from '@/components/ui/Switch';
 
 /* =========================================================================
    1. Create Group Modal
@@ -33,6 +35,7 @@ export function CreateGroupModal({
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [chatStyle, setChatStyle] = useState<'work' | 'chat'>('work');
+  const [unlimitedMode, setUnlimitedMode] = useState(false);
   const [groupMode, setGroupMode] = useState<'open' | 'collab'>('open');
   const [trackTitle, setTrackTitle] = useState('主线一');
   const [goal, setGoal] = useState('');
@@ -44,6 +47,7 @@ export function CreateGroupModal({
     setName('');
     setDescription('');
     setChatStyle('work');
+    setUnlimitedMode(false);
     setGroupMode('open');
     setTrackTitle('主线一');
     setGoal('');
@@ -63,6 +67,7 @@ export function CreateGroupModal({
         name: name.trim(),
         description: description.trim(),
         chatStyle,
+        unlimitedMode,
         groupMode,
         trackTitle: trackTitle.trim() || '主线一',
         goal: goal.trim(),
@@ -72,6 +77,7 @@ export function CreateGroupModal({
       setName('');
       setDescription('');
       setChatStyle('work');
+      setUnlimitedMode(false);
       setGoal('');
       setRulesText('');
       onOpenChange(false);
@@ -128,6 +134,19 @@ export function CreateGroupModal({
               ? '不限制 AI 输出格式与篇幅，原生编译 Markdown 标题/表格/代码高亮与 KaTeX 数学公式。'
               : '像微信群随手打字，引导 AI 用 1～2 句大白话自然交流，避免官腔报告与长篇排版。'}
           </p>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-3.5 py-2.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
+              <InfinityIcon className="h-3.5 w-3.5 shrink-0 text-violet-500" />
+              <span>无限制模式</span>
+            </div>
+            <p className="mt-0.5 text-[11.5px] leading-snug text-[var(--text-tertiary)]">
+              不管单议题与总轮次上限，也不接受发起拍板卡（AI 自主决策持续推进）。
+            </p>
+          </div>
+          <Switch checked={unlimitedMode} onCheckedChange={setUnlimitedMode} ariaLabel="无限制模式" />
         </div>
 
         <div>
@@ -409,6 +428,22 @@ export function GroupStatusModal({
     }
   };
 
+  const toggleUnlimitedMode = async (next: boolean) => {
+    setBusy(true);
+    try {
+      await api.updateGroupMeta(group.meta.id, { unlimitedMode: next }, remoteHubId);
+      onToast(
+        next ? '已开启无限制模式（关闭轮次限制并禁用拍板卡）' : '已关闭无限制模式（恢复轮次限制与拍板卡）',
+        'success',
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换无限制模式失败', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const dissolveGroup = async () => {
     setBusy(true);
     try {
@@ -549,7 +584,9 @@ export function GroupStatusModal({
                 )}
               </div>
               <p className="text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
-                单议题上限：群主不插话时 AI 连续互聊/自驱的上限（群主发一条新消息会自动清零重算）；总轮次配额：本主线累计上限，用满后弹进度审查卡；每次续批步长：点「继续推进」时一次增加的总轮数。
+                {group.meta.unlimitedMode
+                  ? '当前群已开启「无限制模式」，上述轮次限制与自动进度审查暂不生效，且不接受发起拍板卡（可在「群配置与管控」关闭）。'
+                  : '单议题上限：群主不插话时 AI 连续互聊/自驱的上限（群主发一条新消息会自动清零重算）；总轮次配额：本主线累计上限，用满后弹进度审查卡；每次续批步长：点「继续推进」时一次增加的总轮数。'}
               </p>
               <label className="block">
                 <span className="text-[12px] text-[var(--text-secondary)]">固定必守规则（每行一条）</span>
@@ -601,7 +638,16 @@ export function GroupStatusModal({
                             {stMeta?.label || t.status}
                           </span>
                           <span className="text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
-                            议题 {t.currentTopicRound || 0}/{t.maxTopicRounds || 3} · 总轮次 {t.currentTotalRound || 0}/{budget}
+                            {group.meta.unlimitedMode ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-violet-600 dark:text-violet-300">
+                                <InfinityIcon className="h-3 w-3" />
+                                无限制 · 已运行 {t.currentTotalRound || 0} 轮
+                              </span>
+                            ) : (
+                              <>
+                                议题 {t.currentTopicRound || 0}/{t.maxTopicRounds || 3} · 总轮次 {t.currentTotalRound || 0}/{budget}
+                              </>
+                            )}
                           </span>
                         </div>
                         {t.goal && <p className="mt-1 text-[13px] text-[var(--text-secondary)]">{t.goal}</p>}
@@ -658,6 +704,42 @@ export function GroupStatusModal({
         ) : (
           /* Group Settings & Danger Zone */
           <div className="space-y-4">
+            <div
+              className={cn(
+                'flex items-center justify-between gap-3 rounded-[18px] border p-4 transition-colors',
+                group.meta.unlimitedMode
+                  ? 'border-violet-500/35 bg-violet-500/[0.08]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50',
+              )}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  <InfinityIcon className="h-4 w-4 shrink-0 text-violet-500" />
+                  <span>无限制模式</span>
+                  {group.meta.unlimitedMode && (
+                    <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10.5px] font-semibold text-violet-700 dark:text-violet-300">
+                      已开启
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  开启后关闭单议题/总轮次上限与自动进度审查，并拒绝所有拍板卡（blocker），历史待拍板卡点也会立即放行，让 AI 持续自主推进。
+                </p>
+              </div>
+              {canManage ? (
+                <Switch
+                  checked={Boolean(group.meta.unlimitedMode)}
+                  onCheckedChange={toggleUnlimitedMode}
+                  disabled={busy}
+                  ariaLabel="切换无限制模式"
+                />
+              ) : (
+                <span className="shrink-0 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)]">
+                  {group.meta.unlimitedMode ? '已开启' : '未开启'}
+                </span>
+              )}
+            </div>
+
             <form onSubmit={saveGroupSettings} className="space-y-3 rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-4">
               <div className="flex items-center gap-2 text-[13.5px] font-semibold">
                 <Settings2 className="h-4 w-4 text-[var(--accent)]" />

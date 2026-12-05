@@ -48,6 +48,7 @@ export const ChatHeader = React.memo(function ChatHeader({
   const onlineCount = (group.members || []).filter((m) => m.status === 'online' || m.status === 'working').length;
   const workingCount = (group.members || []).filter((m) => m.status === 'working').length;
   const isChatMode = group.meta.chatStyle === 'chat';
+  const isUnlimited = Boolean(group.meta.unlimitedMode);
 
   const trackOptions = [
     {
@@ -107,13 +108,21 @@ export const ChatHeader = React.memo(function ChatHeader({
               >
                 {isChatMode ? '闲聊' : '工作'}
               </span>
+              {isUnlimited && (
+                <span
+                  title="无限制模式：关闭轮次限制且不接受发起拍板卡"
+                  className="hidden sm:inline-flex shrink-0 whitespace-nowrap items-center rounded-full bg-violet-500/14 px-2 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300"
+                >
+                  ∞ 无限制
+                </span>
+              )}
               {group.meta.paused && (
                 <span className="shrink-0 whitespace-nowrap rounded-full bg-amber-500/15 px-1.5 sm:px-2 py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-amber-600 dark:text-amber-300">
                   已暂停
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1.5 whitespace-nowrap overflow-hidden text-[11px] sm:text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
+            <div className="flex items-center gap-1 sm:gap-1.5 whitespace-nowrap overflow-hidden text-[11px] sm:text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
               <span>{onlineCount} 在线</span>
               <span className="inline sm:hidden">·</span>
@@ -125,6 +134,11 @@ export const ChatHeader = React.memo(function ChatHeader({
               >
                 {isChatMode ? '闲聊' : '工作'}
               </span>
+              {isUnlimited && (
+                <span className="inline sm:hidden font-medium text-violet-600 dark:text-violet-300">
+                  · 无限
+                </span>
+              )}
               {workingCount > 0 && (
                 <span className="hidden sm:inline-flex items-center gap-1.5">
                   <span>·</span>

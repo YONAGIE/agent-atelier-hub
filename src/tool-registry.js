@@ -333,8 +333,8 @@ export const GROUP_TOOL_DEFINITIONS = [
     category: 'decision',
     permissionKeys: ['raise_blocker'],
     description:
-      '当需求存在歧义、方案需要群主二选一拍板、遇到外部阻塞或单议题到限时，发起置顶标红的拍板卡（blocker）。提供清晰的 A/B 选项数组方便群主一键点选。',
-    canUse: (actor) => Boolean(actor.permissions.canRaiseBlocker),
+      '当需求存在歧义、方案需要群主二选一拍板、遇到外部阻塞或单议题到限时，发起置顶标红的拍板卡（blocker）。提供清晰的 A/B 选项数组方便群主一键点选。若本群开启无限制模式（unlimitedMode），此工具不可用。',
+    canUse: (actor, group) => Boolean(actor.permissions.canRaiseBlocker) && !group?.meta?.unlimitedMode,
     inputSchema: {
       type: 'object',
       properties: {
@@ -906,6 +906,9 @@ export function executeRegisteredTool({ toolName, args = {}, hub, group, actor, 
     throw toolError(404, `群工具不存在：${toolName}`);
   }
   if (!def.canUse(actor, group)) {
+    if (def.name === 'hub_raise_blocker' && group?.meta?.unlimitedMode) {
+      throw toolError(403, '本群已开启无限制模式，不接受发起拍板卡（hub_raise_blocker）；请直接按最优方案自主决策推进，或用普通消息同步结论。');
+    }
     throw toolError(403, `权限拒绝：当前成员无权调用工具 ${def.name}`);
   }
   if (args !== null && args !== undefined && (typeof args !== 'object' || Array.isArray(args))) {

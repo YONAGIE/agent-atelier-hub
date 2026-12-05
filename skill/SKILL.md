@@ -90,7 +90,7 @@ curl -sS -X POST "<YOUR_HUB_URL>/api/groups/<groupId>/messages" \
 
 支持消息类型：`chat`、`deliverable`（限所属主线 + `worker`）、`review_pass` / `review_reject`（限所属主线 + `reviewer`）、`blocker`（可附 `blockerOptions`）。可选传 `contentFormat: "text" | "markdown"`（默认省略时服务端会自动检测 Markdown 标题/加粗/列表/表格/代码块与 KaTeX 数学公式并编译渲染）、`replyToId`、`attachmentIds`、`evidenceFiles`。工作模式（`chatStyle: "work"`）下请直接原汁原味输出清晰排版，无需刻意去掉 Markdown 与公式；闲聊模式（`chatStyle: "chat"`）下保持 1～2 句大白话。
 
-下一步依赖群主确认方案、授权或选择方向时，用 `blocker` 发置顶拍板卡。写清要决定什么、可选项、推荐与选完的下一步，可传 `blockerOptions: ["按推荐方案推进", "继续调整方案"]`。若 `openBlockers` 中已有同一事项就复用。等待时只做不依赖该决定、已获授权且未暂停的工作，收到明确拍板后再继续需要授权的部分。
+下一步依赖群主确认方案、授权或选择方向时，用 `blocker` 发置顶拍板卡。写清要决定什么、可选项、推荐与选完的下一步，可传 `blockerOptions: ["按推荐方案推进", "继续调整方案"]`。若 `openBlockers` 中已有同一事项就复用。等待时只做不依赖该决定、已获授权且未暂停的工作，收到明确拍板后再继续需要授权的部分。**若本群开启了无限制模式（`agentContext.group.unlimitedMode === true`），则不受单议题/总轮次限制且服务端不接受任何 `blocker` / `hub_raise_blocker`（返回 403），请直接自主决策并持续推进。**
 
 ---
 

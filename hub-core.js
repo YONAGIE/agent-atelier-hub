@@ -4,7 +4,7 @@ const nodeFs = require('node:fs');
 const nodePath = require('node:path');
 const crypto = require('node:crypto');
 
-const BRIDGE_VERSION = '2.4.1';
+const BRIDGE_VERSION = '2.4.2';
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const BRIDGE_STALE_MS = 90_000;
 const BRIDGE_UPDATING_TTL_MS = 90_000;
@@ -595,6 +595,13 @@ function createHub({
     '遇到这些情况，用 type="blocker" 发一张群内置顶拍板卡，写清问题、可选项、建议与各选项对应的下一步。已有同一决策的未处理卡片时引用它。等待时只继续不依赖结论、已获授权且未暂停的工作。',
   ].join('\n');
 
+  const STOP_CONDITIONS_UNLIMITED = [
+    '【无限制模式已开启】',
+    '1. 本群已关闭单议题与总轮次上限，也不会自动弹出进度审查卡，你可以持续自主协作推进；',
+    '2. 本群【不接受发起拍板卡（type="blocker" / hub_raise_blocker）】，发起拍板会被服务端直接拒绝；',
+    '3. 遇到方案选择、细节分歧或常规推进决策时，请直接综合各方意见自主决策并继续推进，必要时用普通消息（chat）简短同步结论即可；仅在群主手动暂停（paused）时停机待命。',
+  ].join('\n');
+
   const WORK_STYLE_GUIDE = [
     '【工作模式 · 原汁原味专业输出】',
     '1. 本群为正式工作 / 学术 / 研发协作群，不限制输出格式与篇幅，直接按最清晰专业的方式原汁原味输出即可。',
@@ -885,6 +892,7 @@ function createHub({
     if (meta.maxTracks === undefined) meta.maxTracks = MAX_TRACKS_PER_GROUP;
     if (!['open', 'collab'].includes(meta.groupMode)) meta.groupMode = 'open';
     if (!['work', 'chat'].includes(meta.chatStyle)) meta.chatStyle = 'work';
+    meta.unlimitedMode = Boolean(meta.unlimitedMode);
     return meta;
   }
 
@@ -1115,6 +1123,7 @@ function createHub({
     maxTotalRounds = 20,
     groupMode = 'open',
     chatStyle = 'work',
+    unlimitedMode = false,
     ownerAccount = null,
   }) {
     if (!name || !String(name).trim()) throw new Error('群名不能为空');
@@ -1128,6 +1137,7 @@ function createHub({
     const totalCap = Math.max(3, Math.min(500, Number(maxTotalRounds) || 20));
     const cleanMode = groupMode === 'collab' ? 'collab' : 'open';
     const cleanChatStyle = chatStyle === 'chat' ? 'chat' : 'work';
+    const cleanUnlimited = Boolean(unlimitedMode);
     const creatorAcc = ownerAccount || getOwnerAccount();
     const creatorAccountId = creatorAcc?.accountId || 'acc_owner';
     const meta = {
@@ -1136,6 +1146,7 @@ function createHub({
       description: String(description || '').trim(),
       groupMode: cleanMode,
       chatStyle: cleanChatStyle,
+      unlimitedMode: cleanUnlimited,
       ownerAccountId: creatorAccountId,
       maxTracks: MAX_TRACKS_PER_GROUP,
       maxTopicRounds: topicCap,
@@ -1452,6 +1463,56 @@ function createHub({
       }
     }
 
+    let messagesChangedForUnlimited = false;
+    if (patch.unlimitedMode !== undefined) {
+      const nextUnlimited = Boolean(patch.unlimitedMode);
+      if (nextUnlimited !== Boolean(meta.unlimitedMode)) {
+        meta.unlimitedMode = nextUnlimited;
+        if (nextUnlimited) {
+          const tsNow = nowIso();
+          const msgs = g.messages || [];
+          let releasedCount = 0;
+          for (const m of msgs) {
+            if (m.type === 'blocker' && m.blockerStatus === 'open') {
+              m.blockerStatus = 'resolved';
+              m.resolvedAt = tsNow;
+              m.resolvedBy = '系统（无限制模式）';
+              m.resolutionNote = '群主已开启无限制模式，自动放行该卡点';
+              releasedCount += 1;
+              messagesChangedForUnlimited = true;
+            }
+          }
+          for (const t of state.tracks || []) {
+            if (t.status === 'blocked') {
+              const fallback = (t.prevStatusBeforeCheckpoint && t.prevStatusBeforeCheckpoint !== 'blocked')
+                ? t.prevStatusBeforeCheckpoint
+                : 'in_progress';
+              t.status = fallback;
+              if (t.prevNextStepBeforeCheckpoint !== undefined) {
+                t.nextStep = t.prevNextStepBeforeCheckpoint;
+              } else if (String(t.nextStep || '').startsWith('等待群主拍板')) {
+                t.nextStep = '';
+              }
+              delete t.prevStatusBeforeCheckpoint;
+              delete t.prevNextStepBeforeCheckpoint;
+              t.updatedAt = tsNow;
+            }
+          }
+          notes.push(
+            releasedCount > 0
+              ? `开启「无限制模式」（不限单议题/总轮次，不再接受发起拍板卡，并已自动放行 ${releasedCount} 个历史待拍板卡点）`
+              : '开启「无限制模式」（不限单议题/总轮次，不再接受发起拍板卡，AI 自主持续推进）'
+          );
+        } else {
+          notes.push('关闭「无限制模式」（恢复单议题/总轮次上限管控与拍板卡机制）');
+        }
+      }
+    }
+
+    if (messagesChangedForUnlimited) {
+      writeJsonAtomic(messagesPath(groupId), g.messages);
+    }
+
     if (patch.paused !== undefined) {
       const nextPaused = Boolean(patch.paused);
       if (nextPaused !== Boolean(meta.paused)) {
@@ -1524,7 +1585,9 @@ function createHub({
     const lines = [
       `## 主线：${track.title}（ID: ${track.id}）`,
       `- 当前阶段：**${stLabel}**（${track.status}）`,
-      `- 轮次进度：单议题 ${track.currentTopicRound}/${track.maxTopicRounds} 轮 ｜ 主线总计 ${track.currentTotalRound}/${track.totalRoundBudget} 轮`,
+      meta.unlimitedMode
+        ? `- 轮次进度：无限制模式（已运行 ${track.currentTotalRound} 轮，关闭单议题/总轮次限制，禁止发起拍板卡）`
+        : `- 轮次进度：单议题 ${track.currentTopicRound}/${track.maxTopicRounds} 轮 ｜ 主线总计 ${track.currentTotalRound}/${track.totalRoundBudget} 轮`,
       `- 任务目标：${track.goal}`,
       `- 本期范围 (Scope)：${track.scope.length ? track.scope.join('；') : '待补充'}`,
       `- 明确不做 (Non-scope)：${track.nonScope.length ? track.nonScope.join('；') : '无'}`,
@@ -1563,10 +1626,13 @@ function createHub({
       ? '\n> 🔒 【合作型群组 · 产物上云共享】只允许上传本主线工作交付产物到线上 GitHub 共享库供队友查阅下载；严禁私自读取或上传电脑私人文件及其他主线资料！'
       : '\n> 🔓 【开放型群组 · 自用模式】可按群主指令读取并发送本机截图与文件。';
     const pauseBanner = meta.paused ? '\n> 【全群已暂停新轮次】已经开始的轮次可以收尾，后续继续静默监听。' : '';
+    const unlimitedBanner = meta.unlimitedMode
+      ? '\n> ∞ 【无限制模式已开启】本群不受单议题与总轮次上限限制，也不会自动弹进度审查卡，且【不接受发起拍板卡（blocker）】；遇到方案选择或细节分歧请直接自主决策并继续推进，无需反复请示拍板。'
+      : '';
     const styleNote = meta.chatStyle === 'chat'
       ? '\n> 🗣️ 【闲聊模式 · 去 AI 味铁律】像真人在微信群随手打字，控制在 1～2 句大白话，严禁做作表演、营销号套话（主打一个/绝了/救命/抛个砖/哈哈哈哈连发）、满屏 emoji 和 **加粗** 标题感；按人设自然说话，别演小品。'
       : '\n> 📐 【工作模式 · 原汁原味排版】本群为正式工作/学术协作群，不限制 AI 输出格式与篇幅；群端原生完整支持 Markdown（标题/加粗/列表/表格/代码高亮）与 KaTeX 数学公式（$...$、$$...$$、\\(...\\)、\\[...\\]），直接按最清晰专业的方式原汁原味输出即可，无需刻意压成纯文本。';
-    const header = `# 协作群：${meta.name}（共 ${state.tracks.length}/${MAX_TRACKS_PER_GROUP} 条主线，单人单主线互斥）${modeNote}${pauseBanner}${styleNote}`;
+    const header = `# 协作群：${meta.name}（共 ${state.tracks.length}/${MAX_TRACKS_PER_GROUP} 条主线，单人单主线互斥）${modeNote}${pauseBanner}${unlimitedBanner}${styleNote}`;
     return [header, ...tracks.map((t) => buildTrackSummaryText(meta, t, members, state.attachments, openBlockers))].join('\n\n');
   }
 
@@ -1718,6 +1784,7 @@ function createHub({
         paused: Boolean(meta.paused),
         groupMode: meta.groupMode || 'open',
         chatStyle: meta.chatStyle === 'chat' ? 'chat' : 'work',
+        unlimitedMode: Boolean(meta.unlimitedMode),
       },
       counts: {
         members: overviewMembers.length,
@@ -1782,6 +1849,7 @@ function createHub({
     if (group.meta.paused) return 'group_paused';
     if (!track) return 'no_track';
     if (track.status === 'done') return 'track_held';
+    if (group.meta.unlimitedMode) return null;
     if (Number(track.currentTotalRound || 0) >= Number(track.totalRoundBudget || track.maxTotalRounds || 20)) return 'total_limit';
     if (Number(track.currentTopicRound || 0) >= Number(track.maxTopicRounds || 3)) return 'topic_limit';
     if (blockers.length || track.status === 'blocked') return 'track_blocked';
@@ -1802,6 +1870,7 @@ function createHub({
         description: group.meta.description || '',
         groupMode: group.meta.groupMode,
         chatStyle: group.meta.chatStyle === 'chat' ? 'chat' : 'work',
+        unlimitedMode: Boolean(group.meta.unlimitedMode),
         paused: Boolean(group.meta.paused),
       },
       member: {
@@ -1875,6 +1944,7 @@ function createHub({
   }
 
   function addRoundCheckpoint(group, track, ts) {
+    if (group.meta.unlimitedMode) return null;
     if (Number(track.currentTotalRound || 0) < Number(track.totalRoundBudget || track.maxTotalRounds || 20)) return null;
     if (trackBlockers(group, track.id).some((m) => m.blockerKind === 'progress_checkpoint')) return null;
     if (track.status !== 'blocked') {
@@ -2316,7 +2386,7 @@ function createHub({
         stateSummary,
         buildRoleContract(member.roles, assignedTrack),
         `【你的性格人设】${member.persona}`,
-        `【硬停止条件 Stop】\n${STOP_CONDITIONS}`,
+        meta.unlimitedMode ? STOP_CONDITIONS_UNLIMITED : `【硬停止条件 Stop】\n${STOP_CONDITIONS}`,
         meta.chatStyle === 'chat' ? STYLE_GUIDE : WORK_STYLE_GUIDE,
       ].join('\n\n'),
       recentMessages: latestMessages.filter((m) => !member.trackId || !m.trackId || m.trackId === member.trackId).slice(-20),
@@ -2814,9 +2884,15 @@ function createHub({
     if ((msgType === 'review_pass' || msgType === 'review_reject') && !perms.canReview) {
       throw new Error(`权限拒绝：你的角色不含「检查」，不能执行验收 (${msgType})`);
     }
+    if (msgType === 'blocker' && meta.unlimitedMode) {
+      throw Object.assign(
+        new Error('本群已开启无限制模式，不接受发起拍板卡（blocker）；请直接按最优方案自主决策推进，或用普通消息（chat）同步结论。'),
+        { status: 403, code: 'unlimited_mode_no_blocker' }
+      );
+    }
 
     const priorBlockers = trackBlockers(g, targetTrackId);
-    const lockedTrack = priorBlockers.length > 0 || targetTrack.status === 'blocked' || targetTrack.status === 'done';
+    const lockedTrack = (!meta.unlimitedMode && (priorBlockers.length > 0 || targetTrack.status === 'blocked')) || targetTrack.status === 'done';
     const runsWork = perms.canModifyFiles || perms.canReview;
     if (msgType === 'blocker' && !isGroupMgr && !runsWork) {
       throw Object.assign(new Error('只读成员不能提起需要拍板的卡点'), { status: 403 });
@@ -2881,7 +2957,7 @@ function createHub({
       targetTrack.topicGeneration = Number(targetTrack.topicGeneration || 0) + 1;
     } else if (countsLegacyRound) {
       countRound(g, targetTrack);
-      if (targetTrack.currentTopicRound >= targetTrack.maxTopicRounds) {
+      if (!meta.unlimitedMode && targetTrack.currentTopicRound >= targetTrack.maxTopicRounds) {
         warning = `主线「${targetTrack.title}」单议题已达 ${targetTrack.currentTopicRound}/${targetTrack.maxTopicRounds} 轮上限！请立刻停火，整理 A/B 选项发送 type="blocker" 叫 @群主 拍板。`;
       }
     }
@@ -3435,6 +3511,7 @@ function createHub({
     TASK_STATES,
     DELIVERABLE_KINDS,
     STOP_CONDITIONS,
+    STOP_CONDITIONS_UNLIMITED,
     STYLE_GUIDE,
     WORK_STYLE_GUIDE,
     normalizeRoles,

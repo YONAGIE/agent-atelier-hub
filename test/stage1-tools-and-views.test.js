@@ -726,6 +726,102 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
     const skillText = await skillRes.text();
     assert.ok(skillText.includes('chatStyle: "work"'));
     assert.ok(skillText.includes('chatStyle: "chat"'));
+    assert.ok(skillText.includes('unlimitedMode'));
+
+    // 11. Unlimited mode: bypasses topic/total limits & auto checkpoint, hides/rejects blockers, auto-releases open blockers on enable
+    const unlimGroupRes = await ownerApi('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: '无限制畅聊群',
+        trackTitle: '自由推进线',
+        maxTopicRounds: 1,
+        maxTotalRounds: 3,
+        unlimitedMode: true,
+      }),
+    });
+    assert.equal(unlimGroupRes.status, 201);
+    assert.equal(unlimGroupRes.data.meta.unlimitedMode, true);
+    const uGid = unlimGroupRes.data.meta.id;
+    const uPath = `/api/groups/${encodeURIComponent(uGid)}`;
+    const uInv = await ownerApi(`${uPath}/invites`, {
+      method: 'POST',
+      body: JSON.stringify({ roles: ['worker'] }),
+    });
+    assert.equal(uInv.status, 201);
+    const uJoin = await anonApi('/api/invites/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code: uInv.data.invite.code, name: '自由干活-GPT', clientType: 'codex' }),
+    });
+    assert.equal(uJoin.status, 201);
+    assert.ok(uJoin.data.briefing.includes('无限制模式已开启'));
+    const uWorkerApi = createJsonClient(baseUrl, { 'X-Session-Token': uJoin.data.sessionToken });
+
+    // Tool registry hides hub_raise_blocker in unlimited mode & rejects direct calls with 403
+    const uTools = await uWorkerApi(`${uPath}/tools`);
+    assert.equal(uTools.status, 200);
+    assert.ok(!uTools.data.tools.some((t) => t.name === 'hub_raise_blocker'));
+
+    const uDenyTool = await uWorkerApi(`${uPath}/tools/hub_raise_blocker`, {
+      method: 'POST',
+      body: JSON.stringify({ content: '尝试发拍板', options: ['A', 'B'] }),
+    });
+    assert.equal(uDenyTool.status, 403);
+    assert.ok(String(uDenyTool.data.error || '').includes('无限制模式'));
+
+    const uDenyRest = await uWorkerApi(`${uPath}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'blocker', content: 'REST 尝试发拍板' }),
+    });
+    assert.equal(uDenyRest.status, 403);
+
+    // Run 4 consecutive legacy turns (> maxTopicRounds=1 and > maxTotalRounds=3) without ever hitting topic_limit / total_limit / checkpoint!
+    for (let i = 1; i <= 4; i += 1) {
+      const msgRes = await uWorkerApi(`${uPath}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ type: 'chat', content: `无限制连续推进第 ${i} 轮` }),
+      });
+      assert.equal(msgRes.status, 201);
+      assert.equal(msgRes.data.autoCheckpointBlocker, null);
+      assert.equal(msgRes.data.warning, null);
+    }
+    const uStateAfter4 = await uWorkerApi(`${uPath}/state`);
+    assert.equal(uStateAfter4.status, 200);
+    assert.equal(uStateAfter4.data.agentContext.group.unlimitedMode, true);
+    assert.equal(uStateAfter4.data.agentContext.canStart, true);
+    assert.equal(uStateAfter4.data.agentContext.reason, null);
+    assert.equal(uStateAfter4.data.openBlockers.length, 0);
+
+    // Toggle unlimitedMode OFF -> raises blocker allowed & hub_raise_blocker reappears; toggle ON -> auto-releases open blocker!
+    const uTurnOff = await ownerApi(uPath, {
+      method: 'PATCH',
+      body: JSON.stringify({ unlimitedMode: false }),
+    });
+    assert.equal(uTurnOff.status, 200);
+    assert.equal(uTurnOff.data.meta.unlimitedMode, false);
+    const uToolsOff = await uWorkerApi(`${uPath}/tools`);
+    assert.ok(uToolsOff.data.tools.some((t) => t.name === 'hub_raise_blocker'));
+
+    // Owner sends a message to reset topic & extend budget so worker can raise a blocker while unlimitedMode is false
+    await ownerApi(`${uPath}/tracks/${encodeURIComponent(unlimGroupRes.data.state.tracks[0].id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ resetTopicRound: true, totalRoundBudget: 20 }),
+    });
+    const raisedBlk = await uWorkerApi(`${uPath}/tools/hub_raise_blocker`, {
+      method: 'POST',
+      body: JSON.stringify({ content: '测试关闭无限制后可发拍板', options: ['继续', '暂停'] }),
+    });
+    assert.equal(raisedBlk.status, 201);
+
+    // Turning unlimitedMode back ON auto-releases the open blocker immediately
+    const uTurnOnAgain = await ownerApi(uPath, {
+      method: 'PATCH',
+      body: JSON.stringify({ unlimitedMode: true }),
+    });
+    assert.equal(uTurnOnAgain.status, 200);
+    assert.equal(uTurnOnAgain.data.meta.unlimitedMode, true);
+    const uStateReleased = await uWorkerApi(`${uPath}/state`);
+    assert.equal(uStateReleased.data.openBlockers.length, 0);
+    assert.equal(uStateReleased.data.agentContext.canStart, true);
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
