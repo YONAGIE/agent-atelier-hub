@@ -851,7 +851,7 @@ function createHub({
     maxTotalRounds = 20,
   }) {
     const ts = nowIso();
-    const topicCap = Math.max(1, Math.min(20, Number(maxTopicRounds) || 3));
+    const topicCap = Math.max(1, Math.min(500, Number(maxTopicRounds) || 3));
     const totalCap = Math.max(3, Math.min(500, Number(maxTotalRounds) || 20));
     return {
       id: id || `trk_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
@@ -1124,7 +1124,7 @@ function createHub({
     while (fs.existsSync(metaPath(finalId))) finalId = `${baseId}-${n++}`;
 
     const ts = nowIso();
-    const topicCap = Math.max(1, Math.min(20, Number(maxTopicRounds) || 3));
+    const topicCap = Math.max(1, Math.min(500, Number(maxTopicRounds) || 3));
     const totalCap = Math.max(3, Math.min(500, Number(maxTotalRounds) || 20));
     const cleanMode = groupMode === 'collab' ? 'collab' : 'open';
     const cleanChatStyle = chatStyle === 'chat' ? 'chat' : 'work';
@@ -1306,7 +1306,7 @@ function createHub({
       changes.push('更新下一步');
     }
     if (patch.maxTopicRounds !== undefined) {
-      const nextTopic = Math.max(1, Math.min(20, Number(patch.maxTopicRounds) || 3));
+      const nextTopic = Math.max(1, Math.min(500, Number(patch.maxTopicRounds) || 3));
       if (nextTopic !== t.maxTopicRounds) {
         t.maxTopicRounds = nextTopic;
         changes.push(`单议题上限改为 ${nextTopic} 轮`);
@@ -1403,7 +1403,7 @@ function createHub({
     }
     if (patch.description !== undefined) meta.description = String(patch.description).trim();
     if (patch.maxTopicRounds !== undefined) {
-      const v = Math.max(1, Math.min(20, Number(patch.maxTopicRounds) || 3));
+      const v = Math.max(1, Math.min(500, Number(patch.maxTopicRounds) || 3));
       if (v !== meta.maxTopicRounds) {
         meta.maxTopicRounds = v;
         notes.push(`默认单议题上限改为 ${v} 轮`);

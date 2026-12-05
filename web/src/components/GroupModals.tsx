@@ -298,7 +298,7 @@ export function GroupStatusModal({
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const safeTopic = Math.max(1, Math.min(20, Number(tMaxTopic) || 3));
+      const safeTopic = Math.max(1, Math.min(500, Number(tMaxTopic) || 3));
       const safeMaxTotal = Math.max(3, Math.min(500, Number(tMaxTotal) || 20));
       const safeBudget = Math.max(safeMaxTotal, Math.min(10000, Number(tRoundBudget) || safeMaxTotal));
       if (addingTrack) {
@@ -513,11 +513,11 @@ export function GroupStatusModal({
               )}
               <div className={cn('grid gap-3', addingTrack ? 'grid-cols-2' : 'grid-cols-3')}>
                 <label className="block">
-                  <span className="text-[12px] text-[var(--text-secondary)]">单议题上限 (1–20)</span>
+                  <span className="text-[12px] text-[var(--text-secondary)]">单议题上限 (1–500)</span>
                   <input
                     type="number"
                     min={1}
-                    max={20}
+                    max={500}
                     value={tMaxTopic}
                     onChange={(e) => setTMaxTopic(Number(e.target.value) || 3)}
                     className="mt-1 w-full rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px]"
@@ -548,6 +548,9 @@ export function GroupStatusModal({
                   </label>
                 )}
               </div>
+              <p className="text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+                单议题上限：群主不插话时 AI 连续互聊/自驱的上限（群主发一条新消息会自动清零重算）；总轮次配额：本主线累计上限，用满后弹进度审查卡；每次续批步长：点「继续推进」时一次增加的总轮数。
+              </p>
               <label className="block">
                 <span className="text-[12px] text-[var(--text-secondary)]">固定必守规则（每行一条）</span>
                 <textarea
