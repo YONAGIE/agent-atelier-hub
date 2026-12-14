@@ -847,6 +847,63 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
     assert.equal(uSummaryAfter.latestUnreadMention.id, mentionOwnerRes.data.message.id);
     assert.equal(uSummaryAfter.latestUnreadMention.kind, 'direct');
     assert.equal(uSummaryAfter.latestUnreadMention.senderName, '自由干活-GPT');
+
+    // 13. Incremental delta sync (?afterId=...&lite=1), beforeId pagination, and PWA static assets
+    const litePage1 = await ownerApi(`${uPath}?limit=2&lite=1`);
+    assert.equal(litePage1.status, 200);
+    assert.equal(litePage1.data.incremental, false);
+    assert.equal(litePage1.data.messages.length, 2);
+    assert.equal(litePage1.data.hasMoreMessages, true);
+    assert.equal(litePage1.data.overview, undefined);
+    assert.equal(litePage1.data.stateSummary, undefined);
+    assert.ok(litePage1.data.totalMessageCount > 2);
+    assert.equal(litePage1.data.oldestMessageId, litePage1.data.messages[0].id);
+    assert.equal(litePage1.data.latestMessageId, litePage1.data.messages[1].id);
+
+    const liteOlder = await ownerApi(`${uPath}?beforeId=${litePage1.data.oldestMessageId}&limit=2&lite=1`);
+    assert.equal(liteOlder.status, 200);
+    assert.equal(liteOlder.data.messages.length, 2);
+    assert.ok(liteOlder.data.messages.every((m) => m.id < litePage1.data.oldestMessageId));
+
+    // Also test delta ?afterId=...&lite=1 plus updatedBlockers on blocker resolution
+    const deltaBaseId = litePage1.data.latestMessageId;
+    await ownerApi(uPath, { method: 'PATCH', body: JSON.stringify({ unlimitedMode: false }) });
+    const blkForDelta = await uWorkerApi(`${uPath}/tools/hub_raise_blocker`, {
+      method: 'POST',
+      body: JSON.stringify({ content: '增量同步测试卡点', options: ['通过', '重做'] }),
+    });
+    assert.equal(blkForDelta.status, 201);
+    const blkMsgId = blkForDelta.data.result?.message?.id || blkForDelta.data.message?.id;
+    assert.ok(blkMsgId, 'blocker message id returned');
+    const delta1 = await ownerApi(`${uPath}?afterId=${deltaBaseId}&lite=1`);
+    assert.equal(delta1.status, 200);
+    assert.equal(delta1.data.incremental, true);
+    assert.equal(delta1.data.overview, undefined);
+    assert.ok(delta1.data.messages.some((m) => m.id === blkMsgId));
+
+    const resolveBlk = await ownerApi(`${uPath}/tools/hub_resolve_blocker`, {
+      method: 'POST',
+      body: JSON.stringify({ blockerId: blkMsgId, action: 'resolve', decisionText: '通过' }),
+    });
+    assert.equal(resolveBlk.status, 200);
+    const delta2 = await ownerApi(`${uPath}?afterId=${delta1.data.latestMessageId}&lite=1`);
+    assert.equal(delta2.status, 200);
+    assert.equal(delta2.data.incremental, true);
+    assert.ok(Array.isArray(delta2.data.updatedBlockers));
+    assert.ok(delta2.data.updatedBlockers.some((b) => b.id === blkMsgId && b.blockerStatus === 'resolved'));
+
+    // Static PWA assets served cleanly on Node runtime
+    const [manifestRes, swRes, icon192Res, icon512Res] = await Promise.all([
+      fetch(`${baseUrl}/manifest.webmanifest`),
+      fetch(`${baseUrl}/sw.js`),
+      fetch(`${baseUrl}/icon-192.png`),
+      fetch(`${baseUrl}/icon-512.png`),
+    ]);
+    assert.equal(manifestRes.status, 200);
+    assert.ok((manifestRes.headers.get('content-type') || '').includes('manifest+json'));
+    assert.equal(swRes.status, 200);
+    assert.equal(icon192Res.status, 200);
+    assert.equal(icon512Res.status, 200);
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -344,6 +344,12 @@ export interface GroupDetail {
   };
   members: GroupMember[];
   messages: HubMessage[];
+  incremental?: boolean;
+  hasMoreMessages?: boolean;
+  oldestMessageId?: number | null;
+  latestMessageId?: number;
+  totalMessageCount?: number;
+  updatedBlockers?: HubMessage[];
   openBlockers: HubMessage[];
   overview?: GroupOverview;
   bridgeMeta?: BridgeSummary | null;

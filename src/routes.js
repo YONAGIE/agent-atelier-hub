@@ -5,7 +5,7 @@ import { buildToolActor, listToolsForActor, executeRegisteredTool } from './tool
 const cryptoApi = globalThis.crypto || webcrypto;
 const SECURE_OWNER_COOKIE = '__Host-hub_owner_token';
 const PLAIN_OWNER_COOKIE = 'hub_owner_token';
-const OWNER_SESSION_SECONDS = 30 * 24 * 60 * 60;
+const OWNER_SESSION_SECONDS = 90 * 24 * 60 * 60;
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 const OWNER_TOKEN_PATTERN = /^[0-9a-f]{64}\.[0-9a-f]{64}$/;
@@ -1239,19 +1239,24 @@ async function handleRequest(request, env, service) {
           const lastReadId = Number(full.state?.readReceipts?.[viewerId]?.lastReadId || 0);
           const viewerMember = liveMembers.find((m) => m.memberId === viewerId) || { memberId: viewerId, name: '' };
           const isViewerOwner = Boolean(g.isGroupOwner || viewerId === 'owner');
-          for (const m of full.messages || []) {
-            if (m.id <= lastReadId || m.memberId === viewerId || m.type === 'system') continue;
+          const msgs = full.messages || [];
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            const m = msgs[i];
+            if (m.id <= lastReadId) break;
+            if (m.memberId === viewerId || m.type === 'system') continue;
             unreadCount += 1;
             const hit = hub.isMessageMentioningMember(m, viewerMember, { isOwner: isViewerOwner });
             if (hit.matched) {
               unreadMentionCount += 1;
-              latestUnreadMention = {
-                id: m.id,
-                senderName: m.senderName || m.memberId || '',
-                content: String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
-                createdAt: m.createdAt || '',
-                kind: hit.kind,
-              };
+              if (!latestUnreadMention) {
+                latestUnreadMention = {
+                  id: m.id,
+                  senderName: m.senderName || m.memberId || '',
+                  content: String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+                  createdAt: m.createdAt || '',
+                  kind: hit.kind,
+                };
+              }
             }
           }
         }
@@ -1476,9 +1481,51 @@ async function handleRequest(request, env, service) {
       const openBlockers = group.messages.filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
       if (sub === '') {
         const liveMembers = hub.enrichMembersWithOwnership(group, service.overlayHumanPresence(groupId, group.members));
+        const rawLimit = Number(searchParams.get('limit') || 0);
+        const afterId = Number(searchParams.get('afterId') || 0);
+        const beforeId = Number(searchParams.get('beforeId') || 0);
+        const lite = searchParams.get('lite') === '1';
+        const allMessages = group.messages || [];
+        const totalMessageCount = allMessages.length;
+        const latestMessageId = totalMessageCount > 0 ? allMessages[totalMessageCount - 1].id : 0;
+
+        let messagesOut = allMessages;
+        let hasMoreMessages = false;
+        let incremental = false;
+        let updatedBlockers = undefined;
+
+        if (afterId > 0) {
+          incremental = true;
+          messagesOut = allMessages.filter((m) => m.id > afterId);
+          // Also ship recent blocker messages (<= afterId) so open -> resolved / held transitions sync cleanly in delta mode
+          updatedBlockers = allMessages
+            .slice(-120)
+            .filter((m) => m.type === 'blocker' && m.id <= afterId);
+        } else if (beforeId > 0) {
+          const lim = Math.max(1, Math.min(500, rawLimit || 60));
+          const older = allMessages.filter((m) => m.id < beforeId);
+          hasMoreMessages = older.length > lim;
+          messagesOut = older.slice(-lim);
+        } else if (rawLimit > 0) {
+          const lim = Math.max(1, Math.min(500, rawLimit));
+          hasMoreMessages = allMessages.length > lim;
+          messagesOut = allMessages.slice(-lim);
+        }
+
+        const oldestMessageId = messagesOut.length > 0 ? messagesOut[0].id : null;
         return {
-          ...group, state: hub.publicState(group.state), members: liveMembers, openBlockers,
-          overview: hub.buildGroupOverview(group, liveMembers),
+          ...group,
+          messages: messagesOut,
+          incremental,
+          hasMoreMessages,
+          oldestMessageId,
+          latestMessageId,
+          totalMessageCount,
+          ...(updatedBlockers ? { updatedBlockers } : {}),
+          state: hub.publicState(group.state),
+          members: liveMembers,
+          openBlockers,
+          ...(lite ? {} : { overview: hub.buildGroupOverview(group, liveMembers) }),
           bridgeMeta: service.getGroupBridgeSummary ? service.getGroupBridgeSummary(groupId, liveMembers) : null,
           viewer: {
             memberId: myHumanMemberId,
@@ -1489,7 +1536,7 @@ async function handleRequest(request, env, service) {
             isGroupAdmin,
             canManageGroup,
           },
-          stateSummary: hub.buildStateSummaryText(group.meta, group.state, liveMembers, openBlockers),
+          ...(lite ? {} : { stateSummary: hub.buildStateSummaryText(group.meta, group.state, liveMembers, openBlockers) }),
           roles: hub.ROLES, taskStates: hub.TASK_STATES, deliverableKinds: hub.DELIVERABLE_KINDS,
         };
       }
@@ -1732,14 +1779,15 @@ async function handleRequest(request, env, service) {
   }
   if (method === 'GET' && sub === 'messages') {
     const sinceId = Number(searchParams.get('sinceId') || 0);
+    const beforeId = Number(searchParams.get('beforeId') || 0);
     const limit = Number(searchParams.get('limit') || 100);
     const trackId = searchParams.get('trackId') || null;
     const readerId = scopedSession ? scopedSession.memberId : (isGroupHuman ? myHumanMemberId : null);
     const result = await service.run((hub) => {
-      const res = hub.getMessages(groupId, { sinceId, limit, trackId, viewerMemberId: scopedSession?.memberId });
+      const res = hub.getMessages(groupId, { sinceId, beforeId, limit, trackId, viewerMemberId: scopedSession?.memberId });
       let readChanged = false;
       const upTo = Number(res.latestId || 0);
-      if (readerId && upTo > 0) {
+      if (readerId && upTo > 0 && !(beforeId > 0)) {
         const rr = hub.markRead(groupId, readerId, upTo);
         readChanged = Boolean(rr.changed);
       }

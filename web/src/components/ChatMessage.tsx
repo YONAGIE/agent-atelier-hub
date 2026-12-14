@@ -53,6 +53,7 @@ interface ChatMessageProps {
   onDismissPending?: (tempId: string) => void;
   onOpenLightbox: (src: string) => void;
   onAvatarClick: (member: GroupMember, anchorEl: HTMLElement) => void;
+  onAvatarLongPress?: (member: GroupMember) => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -221,8 +222,28 @@ export const ChatMessage = React.memo(function ChatMessage({
   onDismissPending,
   onOpenLightbox,
   onAvatarClick,
+  onAvatarLongPress,
   onToast,
 }: ChatMessageProps) {
+  const avatarLongPressTimerRef = useRef<number | null>(null);
+  const avatarLongPressFiredRef = useRef(false);
+  const avatarPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (avatarLongPressTimerRef.current !== null) {
+        window.clearTimeout(avatarLongPressTimerRef.current);
+      }
+    };
+  }, []);
+
+  const clearAvatarLongPress = () => {
+    if (avatarLongPressTimerRef.current !== null) {
+      window.clearTimeout(avatarLongPressTimerRef.current);
+      avatarLongPressTimerRef.current = null;
+    }
+    avatarPressOriginRef.current = null;
+  };
   const bubbleRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const receiptWrapRef = useRef<HTMLDivElement>(null);
@@ -438,8 +459,51 @@ export const ChatMessage = React.memo(function ChatMessage({
         isMe ? 'flex-row-reverse' : 'flex-row',
       )}
     >
-      {/* Avatar */}
-      <div className="pt-0.5 shrink-0">
+      {/* Avatar (tap: live status card; long-press on others: @mention directly) */}
+      <div
+        className="pt-0.5 shrink-0 select-none"
+        title={!isMe && senderMember ? '点击查看状态 · 长按 @对方' : undefined}
+        onPointerDown={
+          !isMe && senderMember && onAvatarLongPress
+            ? (e) => {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                clearAvatarLongPress();
+                avatarLongPressFiredRef.current = false;
+                avatarPressOriginRef.current = { x: e.clientX, y: e.clientY };
+                const targetMember = senderMember;
+                avatarLongPressTimerRef.current = window.setTimeout(() => {
+                  avatarLongPressTimerRef.current = null;
+                  avatarLongPressFiredRef.current = true;
+                  try {
+                    navigator.vibrate?.(12);
+                  } catch {}
+                  onAvatarLongPress(targetMember);
+                }, 420);
+              }
+            : undefined
+        }
+        onPointerMove={
+          !isMe && senderMember && onAvatarLongPress
+            ? (e) => {
+                const origin = avatarPressOriginRef.current;
+                if (!origin) return;
+                if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 8) {
+                  clearAvatarLongPress();
+                }
+              }
+            : undefined
+        }
+        onPointerUp={clearAvatarLongPress}
+        onPointerCancel={clearAvatarLongPress}
+        onPointerLeave={clearAvatarLongPress}
+        onContextMenu={
+          !isMe && senderMember && onAvatarLongPress
+            ? (e) => {
+                e.preventDefault();
+              }
+            : undefined
+        }
+      >
         <HubAvatar
           avatar={avatarVal}
           name={displayName}
@@ -451,6 +515,10 @@ export const ChatMessage = React.memo(function ChatMessage({
             senderMember
               ? (e) => {
                   e.stopPropagation();
+                  if (avatarLongPressFiredRef.current) {
+                    avatarLongPressFiredRef.current = false;
+                    return;
+                  }
                   onAvatarClick(senderMember, e.currentTarget);
                 }
               : undefined

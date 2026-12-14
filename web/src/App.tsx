@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { MessageSquare, Plus, Sparkles, Upload, X } from 'lucide-react';
 import type {
@@ -36,18 +36,44 @@ import { ChatMessage, type ResolveBlockerPayload } from '@/components/ChatMessag
 import { Composer, type ComposerHandle } from '@/components/Composer';
 import { Inspector } from '@/components/Inspector';
 import { MemberStatusPopover } from '@/components/MemberStatusPopover';
-import { MemberDetailModal } from '@/components/MemberDetailModal';
-import { CreateGroupModal, GroupStatusModal, RedispatchModal } from '@/components/GroupModals';
-import { AiInviteModal, HumanInviteModal } from '@/components/InviteModals';
-import { BridgeModal } from '@/components/BridgeModal';
-import { TimelineOverlay } from '@/components/TimelineOverlay';
-import { CommandPalette } from '@/components/CommandPalette';
-import { SettingsModal, type UiPrefs } from '@/components/SettingsModal';
+import type { UiPrefs } from '@/components/SettingsModal';
 import {
   MessageContextMenu,
   TextSelectModal,
   type ContextMenuState,
 } from '@/components/MessageContextMenu';
+
+// Lazy-load secondary modals & overlays to cut initial mobile JS parse dramatically
+const MemberDetailModal = lazy(() =>
+  import('@/components/MemberDetailModal').then((m) => ({ default: m.MemberDetailModal })),
+);
+const CreateGroupModal = lazy(() =>
+  import('@/components/GroupModals').then((m) => ({ default: m.CreateGroupModal })),
+);
+const GroupStatusModal = lazy(() =>
+  import('@/components/GroupModals').then((m) => ({ default: m.GroupStatusModal })),
+);
+const RedispatchModal = lazy(() =>
+  import('@/components/GroupModals').then((m) => ({ default: m.RedispatchModal })),
+);
+const AiInviteModal = lazy(() =>
+  import('@/components/InviteModals').then((m) => ({ default: m.AiInviteModal })),
+);
+const HumanInviteModal = lazy(() =>
+  import('@/components/InviteModals').then((m) => ({ default: m.HumanInviteModal })),
+);
+const BridgeModal = lazy(() =>
+  import('@/components/BridgeModal').then((m) => ({ default: m.BridgeModal })),
+);
+const TimelineOverlay = lazy(() =>
+  import('@/components/TimelineOverlay').then((m) => ({ default: m.TimelineOverlay })),
+);
+const CommandPalette = lazy(() =>
+  import('@/components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
+const SettingsModal = lazy(() =>
+  import('@/components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
 
 function readStoredPalette(): PaletteMode {
   try {
@@ -387,22 +413,77 @@ export function App() {
     async (
       groupId: string,
       remoteHubId: string | null = null,
-      opts?: { silent?: boolean; skipInvites?: boolean },
+      opts?: { silent?: boolean; skipInvites?: boolean; forceFull?: boolean },
     ) => {
       try {
-        const detail = await api.getGroup(groupId, remoteHubId);
+        const prevGroup = currentGroupRef.current;
+        const prevTarget = activeTargetRef.current;
+        const sameGroupLoaded =
+          Boolean(prevGroup) &&
+          prevGroup!.meta.id === groupId &&
+          (prevTarget?.remoteHubId || null) === (remoteHubId || null);
+        const prevMsgs = sameGroupLoaded ? prevGroup!.messages || [] : [];
+        const prevMaxId = prevMsgs.length > 0 ? prevMsgs[prevMsgs.length - 1].id : 0;
+        const useDelta = sameGroupLoaded && !opts?.forceFull && prevMaxId > 0;
+
+        const detail = await api.getGroup(
+          groupId,
+          remoteHubId,
+          useDelta
+            ? { afterId: prevMaxId, lite: true }
+            : opts?.forceFull
+              ? { lite: true }
+              : { limit: 60, lite: true },
+        );
         // Only apply if still focused on this group
         const cur = activeTargetRef.current;
         if (cur && (cur.id !== groupId || cur.remoteHubId !== remoteHubId)) return;
 
-        setCurrentGroup(detail);
+        let mergedMessages: HubMessage[];
+        let nextHasMore = Boolean(detail.hasMoreMessages);
+        let nextOldestId = detail.oldestMessageId ?? null;
+
+        if (detail.incremental && sameGroupLoaded && currentGroupRef.current?.meta.id === groupId) {
+          const baseList = currentGroupRef.current.messages || [];
+          const blockerUpdateMap = new Map<number, HubMessage>();
+          for (const b of detail.updatedBlockers || []) {
+            blockerUpdateMap.set(b.id, b);
+          }
+          const seenIds = new Set<number>();
+          const combined: HubMessage[] = [];
+          for (const m of baseList) {
+            seenIds.add(m.id);
+            combined.push(blockerUpdateMap.get(m.id) || m);
+          }
+          for (const incoming of detail.messages || []) {
+            if (!seenIds.has(incoming.id)) {
+              seenIds.add(incoming.id);
+              combined.push(incoming);
+            }
+          }
+          mergedMessages = combined;
+          nextHasMore = Boolean(currentGroupRef.current.hasMoreMessages);
+          nextOldestId = currentGroupRef.current.oldestMessageId ?? (combined[0]?.id ?? null);
+        } else {
+          mergedMessages = detail.messages || [];
+        }
+
+        const mergedDetail: GroupDetail = {
+          ...detail,
+          messages: mergedMessages,
+          hasMoreMessages: nextHasMore,
+          oldestMessageId: nextOldestId,
+          incremental: false,
+        };
+
+        setCurrentGroup(mergedDetail);
         if (detail.roles) setRoles(detail.roles);
         if (detail.taskStates) setTaskStates(detail.taskStates);
 
         // Clean reconciled optimistic messages
         if (optimisticMsgsRef.current.length > 0) {
           const persistedClientIds = new Set(
-            (detail.messages || []).map((m) => m.clientMessageId).filter(Boolean),
+            mergedMessages.map((m) => m.clientMessageId).filter(Boolean),
           );
           if (persistedClientIds.size > 0) {
             setOptimisticMsgs((prev) =>
@@ -428,9 +509,9 @@ export function App() {
         }
 
         // Track @mentions targeting current human user in the active group
-        const msgs = detail.messages || [];
+        const msgs = mergedMessages;
         const latestMsg = msgs[msgs.length - 1];
-        const maxId = latestMsg?.id || 0;
+        const maxId = Math.max(latestMsg?.id || 0, detail.latestMessageId || 0);
         const groupKey = `${remoteHubId || 'local'}::${groupId}`;
         const myMemberId = detail.viewer?.memberId || 'owner';
         const meMem = (detail.members || []).find((m) => m.memberId === myMemberId);
@@ -489,12 +570,11 @@ export function App() {
 
         // Mark latest message read ONLY when latest message ID actually advanced
         if (
-          latestMsg &&
-          latestMsg.id > 0 &&
-          (lastMarkedReadRef.current.key !== groupKey || latestMsg.id > lastMarkedReadRef.current.msgId)
+          maxId > 0 &&
+          (lastMarkedReadRef.current.key !== groupKey || maxId > lastMarkedReadRef.current.msgId)
         ) {
-          lastMarkedReadRef.current = { key: groupKey, msgId: latestMsg.id };
-          api.markRead(groupId, latestMsg.id, remoteHubId).catch(() => {});
+          lastMarkedReadRef.current = { key: groupKey, msgId: maxId };
+          api.markRead(groupId, maxId, remoteHubId).catch(() => {});
         }
       } catch (err) {
         if (!opts?.silent) {
@@ -791,7 +871,9 @@ export function App() {
     return [...filtered, ...pendingForGroup];
   }, [currentGroup?.messages, selectedTrackId, optimisticMsgs]);
 
+  const hasServerOlder = Boolean(currentGroup?.hasMoreMessages);
   const hiddenOlderCount = Math.max(0, visibleMessages.length - visibleLimit);
+  const hasAnyOlderMessages = hiddenOlderCount > 0 || hasServerOlder;
   const renderedMessages = useMemo(
     () => (hiddenOlderCount > 0 ? visibleMessages.slice(-visibleLimit) : visibleMessages),
     [visibleMessages, visibleLimit, hiddenOlderCount],
@@ -810,19 +892,65 @@ export function App() {
     [currentGroup?.openBlockers, selectedTrackId],
   );
 
-  const loadOlderMessages = useCallback(() => {
-    if (hiddenOlderCount <= 0 || loadingOlderRef.current) return;
+  const loadOlderMessages = useCallback(async () => {
+    if (loadingOlderRef.current) return;
     const el = scrollContainerRef.current;
     const prevHeight = el?.scrollHeight || 0;
     const prevTop = el?.scrollTop || 0;
+
+    if (hiddenOlderCount > 0) {
+      loadingOlderRef.current = true;
+      setVisibleLimit((n) => n + 60);
+      requestAnimationFrame(() => {
+        if (el) {
+          el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+        }
+        loadingOlderRef.current = false;
+      });
+      return;
+    }
+
+    const grp = currentGroupRef.current;
+    const target = activeTargetRef.current;
+    const oldestId = grp?.oldestMessageId || grp?.messages?.[0]?.id || 0;
+    if (!grp?.hasMoreMessages || !target || oldestId <= 1) return;
+
     loadingOlderRef.current = true;
-    setVisibleLimit((n) => n + 60);
-    requestAnimationFrame(() => {
-      if (el) {
-        el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+    try {
+      const olderRes = await api.getGroup(target.id, target.remoteHubId, {
+        beforeId: oldestId,
+        limit: 60,
+        lite: true,
+      });
+      if (activeTargetRef.current?.id !== target.id) return;
+      const olderMsgs = olderRes.messages || [];
+      if (olderMsgs.length > 0) {
+        setVisibleLimit((n) => n + olderMsgs.length);
+        setCurrentGroup((prev) => {
+          if (!prev || prev.meta.id !== target.id) return prev;
+          const existingIds = new Set((prev.messages || []).map((m) => m.id));
+          const uniqueOlder = olderMsgs.filter((m) => !existingIds.has(m.id));
+          const combined = [...uniqueOlder, ...(prev.messages || [])];
+          return {
+            ...prev,
+            messages: combined,
+            hasMoreMessages: Boolean(olderRes.hasMoreMessages),
+            oldestMessageId: combined[0]?.id ?? prev.oldestMessageId,
+          };
+        });
+        requestAnimationFrame(() => {
+          if (el) {
+            el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+          }
+        });
+      } else {
+        setCurrentGroup((prev) => (prev ? { ...prev, hasMoreMessages: false } : prev));
       }
+    } catch {
+      // Ignore transient load-older error
+    } finally {
       loadingOlderRef.current = false;
-    });
+    }
   }, [hiddenOlderCount]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
@@ -856,10 +984,10 @@ export function App() {
     isNearBottomRef.current = near;
     setShowScrollBottom((prev) => (prev === !near ? prev : !near));
     if (near) setUnreadBelowCount((prev) => (prev === 0 ? prev : 0));
-    if (el.scrollTop < 80 && hiddenOlderCount > 0) {
-      loadOlderMessages();
+    if (el.scrollTop < 80 && hasAnyOlderMessages) {
+      void loadOlderMessages();
     }
-  }, [hiddenOlderCount, loadOlderMessages]);
+  }, [hasAnyOlderMessages, loadOlderMessages]);
 
   // ===== Select Group =====
   const handleSelectGroup = useCallback(
@@ -1119,11 +1247,22 @@ export function App() {
         setTimeout(() => {
           if (!scrollAndFlash()) pushToast(`未在当前列表中找到消息 #${msgId}`, 'info');
         }, 120);
+      } else if (currentGroupRef.current?.hasMoreMessages && activeTargetRef.current) {
+        const tgt = activeTargetRef.current;
+        loadGroupDetail(tgt.id, tgt.remoteHubId, { silent: true, skipInvites: true, forceFull: true })
+          .then(() => {
+            if (selectedTrackIdRef.current !== 'ALL') setSelectedTrackId('ALL');
+            setVisibleLimit((cur) => Math.max(cur, (currentGroupRef.current?.messages?.length || 200) + 20));
+            setTimeout(() => {
+              if (!scrollAndFlash()) pushToast(`未在当前列表中找到消息 #${msgId}`, 'info');
+            }, 180);
+          })
+          .catch(() => pushToast(`未在当前列表中找到消息 #${msgId}`, 'info'));
       } else {
         pushToast(`未在当前列表中找到消息 #${msgId}`, 'info');
       }
     },
-    [pushToast],
+    [pushToast, loadGroupDetail],
   );
   jumpToMessageRef.current = jumpToMessage;
 
@@ -1163,6 +1302,15 @@ export function App() {
   const handleMentionMember = useCallback((name: string) => {
     composerRef.current?.insertMention(name);
   }, []);
+
+  const handleAvatarLongPress = useCallback(
+    (mem: GroupMember) => {
+      if (!mem?.name) return;
+      composerRef.current?.insertMention(mem.name);
+      pushToast(`已 @${mem.name}`, 'info', { durationMs: 1400 });
+    },
+    [pushToast],
+  );
 
   // ===== Panel Resize Splitters (Left & Right) =====
   const startResize = (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
@@ -1411,14 +1559,16 @@ export function App() {
                     </div>
                   ) : (
                     <>
-                      {hiddenOlderCount > 0 && (
+                      {hasAnyOlderMessages && (
                         <div className="mb-3 flex justify-center">
                           <button
                             type="button"
-                            onClick={loadOlderMessages}
+                            onClick={() => void loadOlderMessages()}
                             className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] px-3.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition-colors cursor-pointer"
                           >
-                            加载更早的消息（还有 {hiddenOlderCount} 条）
+                            {hiddenOlderCount > 0
+                              ? `加载更早的消息（还有 ${hiddenOlderCount} 条）`
+                              : '加载更早的历史消息'}
                           </button>
                         </div>
                       )}
@@ -1458,6 +1608,7 @@ export function App() {
                             onDismissPending={dismissPendingMessage}
                             onOpenLightbox={handleOpenLightbox}
                             onAvatarClick={handleAvatarClick}
+                            onAvatarLongPress={handleAvatarLongPress}
                             onToast={pushToast}
                           />
                         );
@@ -1676,150 +1827,171 @@ export function App() {
         onToast={pushToast}
       />
 
-      <CreateGroupModal
-        open={createGroupOpen}
-        onOpenChange={setCreateGroupOpen}
-        onCreated={async (created) => {
-          await loadGroups();
-          const next = { id: created.meta.id, remoteHubId: null, remoteOrigin: null };
-          setActiveTarget(next);
-          activeTargetRef.current = next;
-          setSelectedTrackId('ALL');
-          setMobileView('chat');
-          await loadGroupDetail(created.meta.id, null);
-        }}
-        onToast={pushToast}
-      />
+      <Suspense fallback={null}>
+        {createGroupOpen && (
+          <CreateGroupModal
+            open={createGroupOpen}
+            onOpenChange={setCreateGroupOpen}
+            onCreated={async (created) => {
+              await loadGroups();
+              const next = { id: created.meta.id, remoteHubId: null, remoteOrigin: null };
+              setActiveTarget(next);
+              activeTargetRef.current = next;
+              setSelectedTrackId('ALL');
+              setMobileView('chat');
+              await loadGroupDetail(created.meta.id, null);
+            }}
+            onToast={pushToast}
+          />
+        )}
 
-      <GroupStatusModal
-        open={groupStatusOpen}
-        onOpenChange={setGroupStatusOpen}
-        group={currentGroup}
-        remoteHubId={activeTarget?.remoteHubId}
-        taskStates={taskStates}
-        onRefresh={async () => {
-          await loadGroups();
-          if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
-        }}
-        onGroupDeleted={async () => {
-          const remaining = await loadGroups();
-          if (remaining[0]) {
-            await handleSelectGroup(remaining[0]);
-          } else {
-            setActiveTarget(null);
-            setCurrentGroup(null);
-          }
-        }}
-        onToast={pushToast}
-      />
+        {groupStatusOpen && (
+          <GroupStatusModal
+            open={groupStatusOpen}
+            onOpenChange={setGroupStatusOpen}
+            group={currentGroup}
+            remoteHubId={activeTarget?.remoteHubId}
+            taskStates={taskStates}
+            onRefresh={async () => {
+              await loadGroups();
+              if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+            }}
+            onGroupDeleted={async () => {
+              const remaining = await loadGroups();
+              if (remaining[0]) {
+                await handleSelectGroup(remaining[0]);
+              } else {
+                setActiveTarget(null);
+                setCurrentGroup(null);
+              }
+            }}
+            onToast={pushToast}
+          />
+        )}
 
-      <TimelineOverlay
-        open={timelineOpen}
-        onOpenChange={setTimelineOpen}
-        group={currentGroup}
-        onJumpToMessage={jumpToMessage}
-      />
+        {timelineOpen && (
+          <TimelineOverlay
+            open={timelineOpen}
+            onOpenChange={setTimelineOpen}
+            group={currentGroup}
+            remoteHubId={activeTarget?.remoteHubId}
+            onJumpToMessage={jumpToMessage}
+          />
+        )}
 
-      <MemberDetailModal
-        member={selectedMemberId ? memberMap[selectedMemberId] || null : null}
-        group={currentGroup}
-        remoteHubId={activeTarget?.remoteHubId}
-        roles={roles}
-        personaPresets={authMeta.personaPresets || []}
-        onClose={() => setSelectedMemberId(null)}
-        onUpdated={async () => {
-          await loadGroups();
-          if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
-        }}
-        onOpenBridge={() => setBridgeOpen(true)}
-        onToast={pushToast}
-      />
+        {Boolean(selectedMemberId) && (
+          <MemberDetailModal
+            member={selectedMemberId ? memberMap[selectedMemberId] || null : null}
+            group={currentGroup}
+            remoteHubId={activeTarget?.remoteHubId}
+            roles={roles}
+            personaPresets={authMeta.personaPresets || []}
+            onClose={() => setSelectedMemberId(null)}
+            onUpdated={async () => {
+              await loadGroups();
+              if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+            }}
+            onOpenBridge={() => setBridgeOpen(true)}
+            onToast={pushToast}
+          />
+        )}
 
-      <AiInviteModal
-        open={aiInviteOpen}
-        onOpenChange={setAiInviteOpen}
-        group={currentGroup}
-        remoteHubId={activeTarget?.remoteHubId}
-        activeOrigin={activeOrigin}
-        roles={roles}
-        onCreated={async () => {
-          if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
-        }}
-        onToast={pushToast}
-      />
+        {aiInviteOpen && (
+          <AiInviteModal
+            open={aiInviteOpen}
+            onOpenChange={setAiInviteOpen}
+            group={currentGroup}
+            remoteHubId={activeTarget?.remoteHubId}
+            activeOrigin={activeOrigin}
+            roles={roles}
+            onCreated={async () => {
+              if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+            }}
+            onToast={pushToast}
+          />
+        )}
 
-      <HumanInviteModal
-        open={humanInviteOpen}
-        onOpenChange={setHumanInviteOpen}
-        group={currentGroup}
-        remoteHubId={activeTarget?.remoteHubId}
-        onCreated={async () => {
-          if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
-        }}
-        onToast={pushToast}
-      />
+        {humanInviteOpen && (
+          <HumanInviteModal
+            open={humanInviteOpen}
+            onOpenChange={setHumanInviteOpen}
+            group={currentGroup}
+            remoteHubId={activeTarget?.remoteHubId}
+            onCreated={async () => {
+              if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+            }}
+            onToast={pushToast}
+          />
+        )}
 
-      <BridgeModal
-        open={bridgeOpen}
-        onOpenChange={setBridgeOpen}
-        group={currentGroup}
-        remoteHubId={activeTarget?.remoteHubId}
-        activeOrigin={activeOrigin}
-        onToast={pushToast}
-      />
+        {bridgeOpen && (
+          <BridgeModal
+            open={bridgeOpen}
+            onOpenChange={setBridgeOpen}
+            group={currentGroup}
+            remoteHubId={activeTarget?.remoteHubId}
+            activeOrigin={activeOrigin}
+            onToast={pushToast}
+          />
+        )}
 
-      {currentGroup && activeTarget && (
-        <RedispatchModal
-          message={redispatchTarget}
-          members={currentGroup.members}
-          groupId={activeTarget.id}
-          remoteHubId={activeTarget.remoteHubId}
-          onClose={() => setRedispatchTarget(null)}
-          onDone={() => loadGroupDetail(activeTarget.id, activeTarget.remoteHubId)}
-          onToast={pushToast}
-        />
-      )}
+        {Boolean(redispatchTarget && currentGroup && activeTarget) && (
+          <RedispatchModal
+            message={redispatchTarget}
+            members={currentGroup!.members}
+            groupId={activeTarget!.id}
+            remoteHubId={activeTarget!.remoteHubId}
+            onClose={() => setRedispatchTarget(null)}
+            onDone={() => loadGroupDetail(activeTarget!.id, activeTarget!.remoteHubId)}
+            onToast={pushToast}
+          />
+        )}
 
-      <CommandPalette
-        open={commandOpen}
-        onOpenChange={setCommandOpen}
-        groups={groups}
-        currentGroup={currentGroup}
-        canCreateGroup={authMeta.canCreateGroup}
-        onSelectGroup={handleSelectGroup}
-        onSelectTrack={setSelectedTrackId}
-        onMentionMember={handleMentionMember}
-        onPaletteChange={setPalette}
-        onCreateGroup={() => setCreateGroupOpen(true)}
-        onOpenGroupStatus={() => setGroupStatusOpen(true)}
-        onOpenTimeline={() => setTimelineOpen(true)}
-        onOpenBridge={() => setBridgeOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
-      />
+        {commandOpen && (
+          <CommandPalette
+            open={commandOpen}
+            onOpenChange={setCommandOpen}
+            groups={groups}
+            currentGroup={currentGroup}
+            canCreateGroup={authMeta.canCreateGroup}
+            onSelectGroup={handleSelectGroup}
+            onSelectTrack={setSelectedTrackId}
+            onMentionMember={handleMentionMember}
+            onPaletteChange={setPalette}
+            onCreateGroup={() => setCreateGroupOpen(true)}
+            onOpenGroupStatus={() => setGroupStatusOpen(true)}
+            onOpenTimeline={() => setTimelineOpen(true)}
+            onOpenBridge={() => setBridgeOpen(true)}
+            onOpenSettings={() => setSettingsOpen(true)}
+          />
+        )}
 
-      <SettingsModal
-        open={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        authMeta={authMeta}
-        palette={palette}
-        onPaletteChange={setPalette}
-        uiPrefs={uiPrefs}
-        onUiPrefsChange={handleUiPrefsChange}
-        remoteHubsEnabled={remoteHubsEnabled}
-        remotes={remotes}
-        onRefreshRemotes={async () => {
-          await loadRemotes(authMeta);
-        }}
-        onRefreshAuth={async () => {
-          const me = await api.me();
-          setAuthMeta(me);
-        }}
-        onRefreshGroups={async () => {
-          await loadGroups();
-          if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
-        }}
-        onToast={pushToast}
-      />
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            onOpenChange={setSettingsOpen}
+            authMeta={authMeta}
+            palette={palette}
+            onPaletteChange={setPalette}
+            uiPrefs={uiPrefs}
+            onUiPrefsChange={handleUiPrefsChange}
+            remoteHubsEnabled={remoteHubsEnabled}
+            remotes={remotes}
+            onRefreshRemotes={async () => {
+              await loadRemotes(authMeta);
+            }}
+            onRefreshAuth={async () => {
+              const me = await api.me();
+              setAuthMeta(me);
+            }}
+            onRefreshGroups={async () => {
+              await loadGroups();
+              if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+            }}
+            onToast={pushToast}
+          />
+        )}
+      </Suspense>
 
       {/* Message Right-Click / Touch Long-Press Context Menu & Free Text Selection Modal */}
       <MessageContextMenu

@@ -1,0 +1,25 @@
+{
+  "name": "Agent Atelier Hub",
+  "short_name": "Atelier Hub",
+  "description": "多智能体实时协作群聊工作台",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#007aff",
+  "background_color": "#f5f7fb",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

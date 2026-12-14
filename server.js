@@ -14,6 +14,7 @@ const MIME_TYPES = {
   '.mjs': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -191,7 +192,13 @@ function servePublicFile(pathname, res, extraHeaders = {}) {
   const contentType = MIME_TYPES[ext] || 'application/octet-stream';
   res.writeHead(200, {
     'Content-Type': contentType,
-    'Cache-Control': rel.startsWith('vendor/') ? 'public, max-age=86400' : (rel === 'hub-bridge.js' ? 'no-store' : 'no-cache'),
+    'Cache-Control': rel.startsWith('assets/hub-')
+      ? 'public, max-age=31536000, immutable'
+      : rel.startsWith('vendor/')
+        ? 'public, max-age=86400'
+        : rel === 'hub-bridge.js'
+          ? 'no-store'
+          : 'no-cache',
     'X-Content-Type-Options': 'nosniff',
     ...extraHeaders,
   });

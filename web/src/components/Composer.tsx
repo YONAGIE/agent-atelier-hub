@@ -125,11 +125,32 @@ export const Composer = React.memo(
     const [mentionQuery, setMentionQuery] = useState('');
     const [mentionIndex, setMentionIndex] = useState(0);
 
-    // Clear draft when switching groups
+    const draftStorageKey = `hub_draft:${remoteHubId || 'local'}:${groupId}`;
+    const loadedDraftKeyRef = useRef<string>('');
+
+    // Restore per-group draft when opening or switching groups (never lose typed text on mobile app switches!)
     useEffect(() => {
-      setValue('');
+      let restored = '';
+      try {
+        restored = localStorage.getItem(draftStorageKey) || '';
+      } catch {
+        restored = '';
+      }
+      loadedDraftKeyRef.current = draftStorageKey;
+      setValue(restored);
       setMentionOpen(false);
-    }, [groupId, remoteHubId]);
+    }, [draftStorageKey]);
+
+    // Persist per-group draft cleanly whenever text changes
+    useEffect(() => {
+      if (loadedDraftKeyRef.current !== draftStorageKey) return;
+      try {
+        if (value) localStorage.setItem(draftStorageKey, value);
+        else localStorage.removeItem(draftStorageKey);
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, [value, draftStorageKey]);
 
     useImperativeHandle(ref, () => ({
       focus: () => {
@@ -150,7 +171,12 @@ export const Composer = React.memo(
           }
         });
       },
-      clear: () => setValue(''),
+      clear: () => {
+        setValue('');
+        try {
+          localStorage.removeItem(draftStorageKey);
+        } catch {}
+      },
     }));
 
     const mentionableMembers = useMemo(

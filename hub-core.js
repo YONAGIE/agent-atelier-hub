@@ -3232,12 +3232,24 @@ function createHub({
     return { blocker: target, decisionMessage: decisionMsg, meta, state: publicState(state), track: trk };
   }
 
-  function getMessages(groupId, { sinceId = 0, limit = 100, trackId = null, viewerMemberId = null } = {}) {
+  function getMessages(groupId, { sinceId = 0, beforeId = 0, limit = 100, trackId = null, viewerMemberId = null } = {}) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members, messages } = g;
     const scoped = trackId ? messages.filter((m) => !m.trackId || m.trackId === trackId) : messages;
-    const filtered = sinceId > 0 ? scoped.filter((m) => m.id > Number(sinceId)) : scoped.slice(-Number(limit || 100));
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+    let filtered;
+    let hasMoreMessages = false;
+    if (beforeId > 0) {
+      const older = scoped.filter((m) => m.id < Number(beforeId));
+      hasMoreMessages = older.length > safeLimit;
+      filtered = older.slice(-safeLimit);
+    } else if (sinceId > 0) {
+      filtered = scoped.filter((m) => m.id > Number(sinceId));
+    } else {
+      hasMoreMessages = scoped.length > safeLimit;
+      filtered = scoped.slice(-safeLimit);
+    }
     const openBlockers = scoped.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
     return {
       group: meta,
@@ -3245,6 +3257,8 @@ function createHub({
       members,
       stateSummary: buildStateSummaryText(meta, state, members, openBlockers, trackId),
       messages: filtered,
+      hasMoreMessages,
+      totalMessageCount: scoped.length,
       openBlockers,
       latestId: messages.length > 0 ? messages[messages.length - 1].id : 0,
       ...(viewerMemberId && { agentContext: getAgentContext(g, viewerMemberId) }),

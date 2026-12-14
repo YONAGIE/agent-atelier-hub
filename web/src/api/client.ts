@@ -231,8 +231,19 @@ export const api = {
     remoteHubId?: string | null,
   ) => requestJson<GroupDetail>('/api/groups', { method: 'POST', body: payload, remoteHubId }),
 
-  getGroup: (groupId: string, remoteHubId?: string | null) =>
-    requestJson<GroupDetail>(`/api/groups/${encodeURIComponent(groupId)}`, { remoteHubId }),
+  getGroup: (
+    groupId: string,
+    remoteHubId?: string | null,
+    opts?: { limit?: number; afterId?: number; beforeId?: number; lite?: boolean },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
+    if (opts?.afterId && opts.afterId > 0) qs.set('afterId', String(opts.afterId));
+    if (opts?.beforeId && opts.beforeId > 0) qs.set('beforeId', String(opts.beforeId));
+    if (opts?.lite) qs.set('lite', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<GroupDetail>(`/api/groups/${encodeURIComponent(groupId)}${suffix}`, { remoteHubId });
+  },
 
   updateGroupMeta: (
     groupId: string,

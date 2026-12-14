@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { GroupDetail, TimelineItem } from '@/types/hub';
+import { api } from '@/api/client';
 import { cn, formatTime } from '@/lib/utils';
 import { Modal } from '@/components/ui/Dialog';
 import { LiquidGlassSegmented } from '@/components/ui/LiquidGlassSegmented';
@@ -17,6 +18,7 @@ interface TimelineOverlayProps {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   group: GroupDetail | null;
+  remoteHubId?: string | null;
   onJumpToMessage: (msgId: number) => void;
 }
 
@@ -48,11 +50,26 @@ const KIND_STYLE: Record<TimelineItem['kind'], { label: string; tone: string; ic
   },
 };
 
-export function TimelineOverlay({ open, onOpenChange, group, onJumpToMessage }: TimelineOverlayProps) {
+export function TimelineOverlay({ open, onOpenChange, group, remoteHubId, onJumpToMessage }: TimelineOverlayProps) {
   const [kindFilter, setKindFilter] = useState<'all' | 'deliverable' | 'review' | 'blocker'>('all');
   const [trackFilter, setTrackFilter] = useState<string>('ALL');
+  const [fetchedItems, setFetchedItems] = useState<TimelineItem[] | null>(null);
 
-  const items = group?.overview?.timeline || [];
+  useEffect(() => {
+    if (!open || !group?.meta?.id) return;
+    let active = true;
+    api
+      .getOverview(group.meta.id, remoteHubId)
+      .then((ov) => {
+        if (active) setFetchedItems(ov.timeline || []);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open, group?.meta?.id, group?.messages?.length, remoteHubId]);
+
+  const items = fetchedItems ?? group?.overview?.timeline ?? [];
   const tracks = group?.state?.tracks || [];
 
   const filtered = useMemo(() => {

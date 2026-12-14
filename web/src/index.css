@@ -212,6 +212,13 @@ body,
   .mobile-safe-bottom {
     padding-bottom: max(10px, env(safe-area-inset-bottom, 0px));
   }
+
+  /* Avoid expensive multi-layer GPU backdrop blur repaints while scrolling on mobile */
+  .apple-glass,
+  .apple-glass-soft {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
 }
 
 .no-scrollbar {
@@ -239,6 +246,8 @@ body,
 /* Layout/paint isolation for smooth 60fps scrolling on long chat histories */
 .chat-msg-row {
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 92px;
 }
 
 /* Signature Apple Liquid Glass Lens (Resting pill -> Crystal Refractive Droplet on press/drag) */

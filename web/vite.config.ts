@@ -86,6 +86,20 @@ export default defineConfig({
         entryFileNames: 'assets/hub-app-[hash].js',
         chunkFileNames: 'assets/hub-chunk-[name]-[hash].js',
         assetFileNames: 'assets/hub-asset-[name]-[hash][extname]',
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('katex')) return 'vendor-katex';
+          if (id.includes('highlight.js') || id.includes('lowlight') || id.includes('rehype-highlight')) {
+            return 'vendor-highlight';
+          }
+          if (id.includes('react-markdown') || id.includes('remark-') || id.includes('rehype-') || id.includes('mdast-') || id.includes('hast-') || id.includes('micromark')) {
+            return 'vendor-markdown';
+          }
+          if (id.includes('motion') || id.includes('framer-motion')) return 'vendor-motion';
+          if (id.includes('lucide-react')) return 'vendor-icons';
+          if (id.includes('react-dom') || id.includes('/react/') || id.includes('\\react\\')) return 'vendor-react';
+          return undefined;
+        },
       },
     },
   },
