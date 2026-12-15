@@ -1796,15 +1796,21 @@ async function handleRequest(request, env, service) {
     const readerId = scopedSession ? scopedSession.memberId : (isGroupHuman ? myHumanMemberId : null);
     const result = await service.run((hub) => {
       const res = hub.getMessages(groupId, { sinceId, beforeId, limit, trackId, viewerMemberId: scopedSession?.memberId });
-      let readChanged = false;
+      let readReceipt = null;
       const upTo = Number(res.latestId || 0);
       if (readerId && upTo > 0 && !(beforeId > 0)) {
         const rr = hub.markRead(groupId, readerId, upTo);
-        readChanged = Boolean(rr.changed);
+        if (rr.changed) readReceipt = rr;
       }
-      return { res: { ...res, lastMessageId: upTo }, readChanged };
+      return { res: { ...res, lastMessageId: upTo }, readReceipt };
     }, {
-      changed: (out) => (out.readChanged ? { groupId, kind: 'read_updated' } : null),
+      changed: (out) => (out.readReceipt ? {
+        groupId,
+        kind: 'read_updated',
+        readerId: out.readReceipt.memberId,
+        lastReadId: out.readReceipt.lastReadId,
+        lastReadAt: out.readReceipt.lastReadAt,
+      } : null),
     });
     return json(200, result.res);
   }
@@ -1815,7 +1821,15 @@ async function handleRequest(request, env, service) {
       : (isGroupHuman ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
     const receipt = await service.run(
       (hub) => hub.markRead(groupId, memberId, body.upToMessageId || body.lastReadId),
-      { changed: (r) => (r.changed ? { groupId, kind: 'read_updated' } : null) },
+      {
+        changed: (r) => (r.changed ? {
+          groupId,
+          kind: 'read_updated',
+          readerId: r.memberId,
+          lastReadId: r.lastReadId,
+          lastReadAt: r.lastReadAt,
+        } : null),
+      },
     );
     return json(200, { receipt });
   }

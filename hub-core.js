@@ -703,8 +703,9 @@ function createHub({
   function writeJsonAtomic(filePath, data) {
     if (fs.writeJsonAtomic) return fs.writeJsonAtomic(filePath, data);
     ensureDir(path.dirname(filePath));
+    const compact = typeof filePath === 'string' && /[\\/]messages\.json$/i.test(filePath);
     const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(tmp, (compact ? JSON.stringify(data) : JSON.stringify(data, null, 2)) + '\n', 'utf8');
     fs.renameSync(tmp, filePath);
   }
 
@@ -1004,7 +1005,26 @@ function createHub({
     const { meta, state, members, messages } = full;
     const defaultTrack = state.tracks[0];
     const openBlockers = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
-    const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+    const lastMsgRaw = messages.length > 0 ? messages[messages.length - 1] : null;
+    const lastMsg = lastMsgRaw
+      ? {
+          id: lastMsgRaw.id,
+          memberId: lastMsgRaw.memberId,
+          senderName: lastMsgRaw.senderName,
+          type: lastMsgRaw.type,
+          content: String(lastMsgRaw.content || '').slice(0, 180),
+          createdAt: lastMsgRaw.createdAt,
+          ...(Array.isArray(lastMsgRaw.attachments) && lastMsgRaw.attachments.length > 0
+            ? {
+                attachments: lastMsgRaw.attachments.slice(0, 2).map((a) => ({
+                  id: a.id,
+                  name: a.name,
+                  isImage: Boolean(a.isImage),
+                })),
+              }
+            : {}),
+        }
+      : null;
     return {
       ...meta,
       trackCount: state.tracks.length,
@@ -3344,43 +3364,45 @@ function createHub({
   }
 
   function markRead(groupId, memberId, upToMessageId = null) {
-    const g = getGroup(groupId);
-    if (!g) throw new Error(`群组不存在: ${groupId}`);
-    const member = g.members.find((m) => m.memberId === memberId);
-    if (!member) throw new Error(`成员不存在: ${memberId}`);
+    const metaAndMembers = getGroupMetaAndMembers(groupId);
+    if (!metaAndMembers) throw new Error(`群组不存在: ${groupId}`);
+    const memberIdx = metaAndMembers.members.findIndex((m) => m.memberId === memberId);
+    if (memberIdx === -1) throw new Error(`成员不存在: ${memberId}`);
 
-    const maxId = g.messages.length ? g.messages[g.messages.length - 1].id : 0;
+    const rawMessages = readJsonRO(messagesPath(groupId), []);
+    const maxId = Array.isArray(rawMessages) && rawMessages.length > 0
+      ? Number(rawMessages[rawMessages.length - 1].id || 0)
+      : 0;
     const requested = upToMessageId != null && upToMessageId !== '' ? Math.trunc(Number(upToMessageId)) : maxId;
     const targetId = Number.isFinite(requested) ? Math.min(maxId, Math.max(0, requested)) : maxId;
 
-    if (!g.state.readReceipts || typeof g.state.readReceipts !== 'object') g.state.readReceipts = {};
-    const prev = Number(g.state.readReceipts[memberId]?.lastReadId || 0);
+    const state = ensureState(groupId, metaAndMembers.meta);
+    if (!state.readReceipts || typeof state.readReceipts !== 'object') state.readReceipts = {};
+    const prev = Number(state.readReceipts[memberId]?.lastReadId || 0);
     if (targetId <= prev) {
       return {
         changed: false,
         memberId,
         lastReadId: prev,
-        lastReadAt: g.state.readReceipts[memberId]?.lastReadAt || null,
+        lastReadAt: state.readReceipts[memberId]?.lastReadAt || null,
       };
     }
 
     const ts = nowIso();
-    g.state.readReceipts[memberId] = { lastReadId: targetId, lastReadAt: ts };
-    let msgsChanged = false;
-    for (const m of g.messages) {
-      if (m.id > prev && m.id <= targetId && m.type !== 'system' && m.memberId !== memberId) {
-        if (!m.readBy || typeof m.readBy !== 'object') m.readBy = {};
-        if (!m.readBy[memberId]) {
-          m.readBy[memberId] = ts;
-          msgsChanged = true;
-        }
+    state.readReceipts[memberId] = { lastReadId: targetId, lastReadAt: ts };
+    state.updatedAt = ts;
+    writeJsonAtomic(statePath(groupId), state);
+
+    // Avoid rewriting members.json on every single read receipt unless lastSeenAt is >60s stale
+    const prevSeenMs = Date.parse(metaAndMembers.members[memberIdx].lastSeenAt || '') || 0;
+    if (Date.now() - prevSeenMs > 60_000) {
+      const mutableMembers = readJson(membersPath(groupId), []);
+      const idx = mutableMembers.findIndex((m) => m.memberId === memberId);
+      if (idx >= 0) {
+        mutableMembers[idx].lastSeenAt = ts;
+        writeJsonAtomic(membersPath(groupId), mutableMembers);
       }
     }
-    member.lastSeenAt = ts;
-    g.state.updatedAt = ts;
-    writeJsonAtomic(statePath(groupId), g.state);
-    writeJsonAtomic(membersPath(groupId), g.members);
-    if (msgsChanged) writeJsonAtomic(messagesPath(groupId), g.messages);
     return { changed: true, memberId, lastReadId: targetId, lastReadAt: ts };
   }
 

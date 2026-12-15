@@ -981,6 +981,16 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
       assert.ok(resEv, 'SSE hub_update embeds resolved blocker & decision message');
       assert.equal(resEv.updatedBlocker.blockerStatus, 'resolved');
       assert.equal(resEv.message?.type, 'decision');
+
+      // markRead SSE embeds readerId & lastReadId directly so clients patch readReceipts with 0 extra HTTP GET
+      const markReadRes = await ownerApi(`${uPath}/read`, {
+        method: 'POST',
+        body: JSON.stringify({ upToMessageId: resEv.latestMessageId || sseBlkId }),
+      });
+      assert.equal(markReadRes.status, 200);
+      const readEv = await waitForEvent((e) => e.groupId === uGid && e.kind === 'read_updated' && e.readerId === 'owner');
+      assert.ok(readEv, 'SSE read_updated embeds readerId and lastReadId directly');
+      assert.ok(readEv.lastReadId >= sseBlkId);
     } finally {
       sseAbort.abort();
       await pumpSse;

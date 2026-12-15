@@ -304,7 +304,8 @@ export class SqlFiles {
   }
 
   writeJsonAtomic(name, data) {
-    this.writeFileSync(name, JSON.stringify(data, null, 2) + '\n');
+    const compact = typeof name === 'string' && name.endsWith('/messages.json');
+    this.writeFileSync(name, (compact ? JSON.stringify(data) : JSON.stringify(data, null, 2)) + '\n');
   }
 
   rmSync(name) {

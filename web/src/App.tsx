@@ -202,7 +202,7 @@ export function App() {
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [optimisticMsgs, setOptimisticMsgs] = useState<HubMessage[]>([]);
-  const [visibleLimit, setVisibleLimit] = useState(60);
+  const [visibleLimit, setVisibleLimit] = useState(25);
   const [expandedMsgIds, setExpandedMsgIds] = useState<Set<number>>(() => new Set());
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
@@ -234,8 +234,12 @@ export function App() {
   const lastMsgCountRef = useRef(0);
   const lastMarkedReadRef = useRef<{ key: string; msgId: number }>({ key: '', msgId: 0 });
   const loadingOlderRef = useRef(false);
+  const scrollPruneRafRef = useRef<number | null>(null);
+  const pendingMentionsCountRef = useRef(0);
+  pendingMentionsCountRef.current = pendingMentions.length;
   const detailAbortRef = useRef<AbortController | null>(null);
   const detailSeqRef = useRef(0);
+  const lastDetailAtRef = useRef(Date.now());
   const invitesLoadedKeyRef = useRef('');
   const reconnectSseRef = useRef<() => void>(() => {});
   const activeTargetRef = useRef(activeTarget);
@@ -552,6 +556,7 @@ export function App() {
         };
 
         groupCache.setGroup(cacheKey, mergedDetail);
+        lastDetailAtRef.current = Date.now();
         setSwitchingGroup(null);
         setGroupLoadError(null);
         setCurrentGroup(mergedDetail);
@@ -701,7 +706,14 @@ export function App() {
         if (!m || typeof m.id !== 'number') continue;
         if (existingIds.has(m.id)) {
           const idx = nextMessages.findIndex((x) => x.id === m.id);
-          if (idx >= 0) {
+          const prevMsg = idx >= 0 ? nextMessages[idx] : null;
+          if (
+            prevMsg &&
+            (prevMsg.content !== m.content ||
+              prevMsg.blockerStatus !== m.blockerStatus ||
+              prevMsg.heldAt !== m.heldAt ||
+              prevMsg.resolutionNote !== m.resolutionNote)
+          ) {
             nextMessages[idx] = m;
             changed = true;
           }
@@ -743,6 +755,7 @@ export function App() {
 
       const groupKey = `${remoteHubId || 'local'}::${groupId}`;
       groupCache.setGroup(groupKey, nextDetail);
+      lastDetailAtRef.current = Date.now();
       currentGroupRef.current = nextDetail;
       setCurrentGroup(nextDetail);
 
@@ -943,7 +956,6 @@ export function App() {
     let pendingInvites = false;
     let detailBusy = false;
     let groupsBusy = false;
-    let lastDetailAt = Date.now();
     let lastGroupsAt = Date.now();
 
     const flushRefresh = () => {
@@ -961,7 +973,7 @@ export function App() {
         pendingDetail = false;
         pendingInvites = false;
         detailBusy = true;
-        lastDetailAt = Date.now();
+        lastDetailAtRef.current = Date.now();
         loadGroupDetail(cur.id, cur.remoteHubId, { silent: true, skipInvites: !wantInvites })
           .catch(() => {})
           .finally(() => {
@@ -1009,6 +1021,9 @@ export function App() {
         updatedBlocker?: HubMessage;
         messageTruncated?: boolean;
         latestMessageId?: number;
+        readerId?: string;
+        lastReadId?: number;
+        lastReadAt?: string;
       } = {};
       try {
         payload = JSON.parse(ev.data || '{}');
@@ -1024,6 +1039,46 @@ export function App() {
       const touchesInvites =
         kind.includes('member') || kind.includes('invite') || kind.includes('meta');
       const touchesGroups = kind !== 'read_updated';
+
+      // Zero-RTT Fast Path for read_updated: patch readReceipts in-place without triggering a redundant GET /group!
+      if (kind === 'read_updated' && payload.readerId && typeof payload.lastReadId === 'number' && payload.groupId) {
+        if (touchesCurrent && cur && currentGroupRef.current?.meta.id === cur.id) {
+          const base = currentGroupRef.current;
+          const prevEntry = base.state?.readReceipts?.[payload.readerId];
+          if (!prevEntry || Number(prevEntry.lastReadId || 0) < payload.lastReadId) {
+            const nextReceipts = {
+              ...(base.state?.readReceipts || {}),
+              [payload.readerId]: {
+                lastReadId: payload.lastReadId,
+                lastReadAt: payload.lastReadAt || new Date().toISOString(),
+              },
+            };
+            const nextDetail: GroupDetail = {
+              ...base,
+              state: { ...base.state, readReceipts: nextReceipts },
+            };
+            groupCache.setGroup(`local::${cur.id}`, nextDetail);
+            currentGroupRef.current = nextDetail;
+            setCurrentGroup(nextDetail);
+          }
+          return;
+        }
+        // Non-active group read_updated: patch L1 cache silently and return
+        groupCache.patchGroupMem(`local::${payload.groupId}`, (prev) => ({
+          ...prev,
+          state: {
+            ...prev.state,
+            readReceipts: {
+              ...(prev.state?.readReceipts || {}),
+              [payload.readerId!]: {
+                lastReadId: payload.lastReadId!,
+                lastReadAt: payload.lastReadAt || new Date().toISOString(),
+              },
+            },
+          },
+        }));
+        return;
+      }
 
       // Zero-RTT Fast Path: directly apply embedded message/blocker payload to active group without an extra HTTP GET!
       const isPureMessageEvent =
@@ -1044,7 +1099,7 @@ export function App() {
             payload.updatedBlocker || null,
           );
           if (applied) {
-            lastDetailAt = Date.now();
+            lastDetailAtRef.current = Date.now();
             // Active group is already up to date in 0ms; no follow-up GET /group needed!
             return;
           }
@@ -1174,7 +1229,7 @@ export function App() {
       const interval = hasLocalStream ? SAFETY_LOCAL_STREAM_MS : SAFETY_POLL_TICK_MS;
       const detailInterval = force ? BATCH_MS : interval;
       const groupsInterval = force ? BATCH_MS : cur ? interval * (hasLocalStream ? 2 : 3) : interval;
-      const detailDue = Boolean(cur) && now - lastDetailAt >= detailInterval;
+      const detailDue = Boolean(cur) && now - lastDetailAtRef.current >= detailInterval;
       const groupsDue = now - lastGroupsAt >= groupsInterval;
       if (detailDue || groupsDue) {
         scheduleRefresh({ detail: detailDue, groups: groupsDue, invites: false });
@@ -1383,7 +1438,12 @@ export function App() {
     isNearBottomRef.current = near;
     setShowScrollBottom((prev) => (prev === !near ? prev : !near));
     if (near) setUnreadBelowCount((prev) => (prev === 0 ? prev : 0));
-    pruneVisibleMentions();
+    if (pendingMentionsCountRef.current > 0 && scrollPruneRafRef.current === null) {
+      scrollPruneRafRef.current = requestAnimationFrame(() => {
+        scrollPruneRafRef.current = null;
+        pruneVisibleMentions();
+      });
+    }
     if (el.scrollTop < 80 && hasAnyOlderMessages) {
       void loadOlderMessages();
     }
@@ -1405,7 +1465,7 @@ export function App() {
       setActiveTarget(next);
       activeTargetRef.current = next;
       setSelectedTrackId('ALL');
-      setVisibleLimit(60);
+      setVisibleLimit(25);
       setReplyTo(null);
       setPendingAttachments([]);
       setOptimisticMsgs([]);

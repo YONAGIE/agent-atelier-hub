@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -122,8 +122,13 @@ const TYPE_META: Record<string, { label: string; tone: string; icon?: React.Reac
   decision: { label: '群主拍板', tone: 'bg-indigo-500/14 text-indigo-600 dark:text-indigo-300' },
 };
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath];
-const REHYPE_PLUGINS = [[rehypeKatex, { throwOnError: false, strict: 'ignore' }], rehypeHighlight] as const;
+const REMARK_BASE = [remarkGfm];
+const REMARK_WITH_MATH = [remarkGfm, remarkMath];
+const REHYPE_NONE: never[] = [];
+const REHYPE_MATH_ONLY = [[rehypeKatex, { throwOnError: false, strict: 'ignore' }]] as const;
+const REHYPE_CODE_ONLY = [rehypeHighlight] as const;
+const REHYPE_BOTH = [[rehypeKatex, { throwOnError: false, strict: 'ignore' }], rehypeHighlight] as const;
+const MATH_HINT_RE = /\$|\\[\[(]|\\begin\{/;
 
 const MarkdownContent = React.memo(function MarkdownContent({
   content,
@@ -134,10 +139,18 @@ const MarkdownContent = React.memo(function MarkdownContent({
   contentFormat?: 'markdown' | 'text';
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
+  const hasMath = useMemo(() => contentFormat !== 'text' && MATH_HINT_RE.test(content), [content, contentFormat]);
+  const hasCode = useMemo(() => content.includes('```'), [content]);
+
   const preparedMarkdown = useMemo(
-    () => (contentFormat === 'text' ? content : preprocessLatexDelimiters(content)),
-    [content, contentFormat],
+    () => (contentFormat === 'text' || !hasMath ? content : preprocessLatexDelimiters(content)),
+    [content, contentFormat, hasMath],
   );
+
+  const remarkPlugins = hasMath ? REMARK_WITH_MATH : REMARK_BASE;
+  const rehypePlugins = hasMath
+    ? (hasCode ? REHYPE_BOTH : REHYPE_MATH_ONLY)
+    : (hasCode ? REHYPE_CODE_ONLY : REHYPE_NONE);
 
   const components = useMemo(
     () => ({
@@ -194,9 +207,9 @@ const MarkdownContent = React.memo(function MarkdownContent({
 
   return (
     <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS}
+      remarkPlugins={remarkPlugins}
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      rehypePlugins={REHYPE_PLUGINS as any}
+      rehypePlugins={rehypePlugins as any}
       components={components}
     >
       {preparedMarkdown}
@@ -328,10 +341,27 @@ export const ChatMessage = React.memo(function ChatMessage({
     };
   }, [showReceipts, isMe]);
 
-  useLayoutEffect(() => {
-    const el = bodyRef.current;
-    if (!el) return;
-    setNeedsCollapse(el.scrollHeight > COLLAPSE_HEIGHT + 32);
+  // Skip expensive DOM scrollHeight reflow on short messages; measure long candidates asynchronously after paint
+  useEffect(() => {
+    const text = message.content || '';
+    const lineBreaks = (text.match(/\n/g) || []).length;
+    const obviouslyShort =
+      text.length < 220 &&
+      lineBreaks < 6 &&
+      !text.includes('```') &&
+      !text.includes('|---') &&
+      !text.includes('$$');
+    if (obviouslyShort) {
+      setNeedsCollapse((prev) => (prev ? false : prev));
+      return;
+    }
+    const rafId = requestAnimationFrame(() => {
+      const el = bodyRef.current;
+      if (!el) return;
+      const tall = el.scrollHeight > COLLAPSE_HEIGHT + 32;
+      setNeedsCollapse((prev) => (prev === tall ? prev : tall));
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [message.content]);
 
   // System event pill
