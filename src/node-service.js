@@ -2480,7 +2480,7 @@ export class NodeHubService {
     ]);
     let recordedBridgeWait = false;
     const readNew = async () => this.run((hub) => {
-      const g = hub.getGroup(groupId);
+      const g = hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId);
       if (!g) {
         return { revoked: true, dissolved: true, hasNew: false, reason: '群主已解散该群组，请停止监听并退出后台进程', messages: [], lastMessageId: sinceId };
       }

@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { MessageSquare, Plus, Sparkles, Upload, X } from 'lucide-react';
+import { AlertCircle, ChevronLeft, MessageSquare, Plus, RefreshCw, Sparkles, Upload, WifiOff, X } from 'lucide-react';
 import type {
   AiInviteRecord,
   AttachmentRecord,
@@ -15,7 +15,8 @@ import type {
   RoleMeta,
   TaskStateMeta,
 } from '@/types/hub';
-import { api } from '@/api/client';
+import { ApiError, api, isAbortError } from '@/api/client';
+import { groupCache } from '@/lib/groupCache';
 import { buildHandoffPrompt } from '@/lib/prompts';
 import {
   checkMessageMentionsMe,
@@ -188,6 +189,9 @@ export function App() {
     remoteOrigin: string | null;
   } | null>(null);
   const [currentGroup, setCurrentGroup] = useState<GroupDetail | null>(null);
+  const [switchingGroup, setSwitchingGroup] = useState<GroupSummary | null>(null);
+  const [groupLoadError, setGroupLoadError] = useState<string | null>(null);
+  const [sseStatus, setSseStatus] = useState<'connected' | 'connecting' | 'reconnecting' | 'offline'>('connecting');
   const [selectedTrackId, setSelectedTrackId] = useState<string>('ALL');
   const [invites, setInvites] = useState<AiInviteRecord[]>([]);
   const [humanInviteCards, setHumanInviteCards] = useState<HumanInviteCardRecord[]>([]);
@@ -230,6 +234,10 @@ export function App() {
   const lastMsgCountRef = useRef(0);
   const lastMarkedReadRef = useRef<{ key: string; msgId: number }>({ key: '', msgId: 0 });
   const loadingOlderRef = useRef(false);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const detailSeqRef = useRef(0);
+  const invitesLoadedKeyRef = useRef('');
+  const reconnectSseRef = useRef<() => void>(() => {});
   const activeTargetRef = useRef(activeTarget);
   activeTargetRef.current = activeTarget;
   const currentGroupRef = useRef(currentGroup);
@@ -404,47 +412,114 @@ export function App() {
       }
 
       setGroups(merged);
+      groupCache.saveGroupList(merged);
       return merged;
     },
     [remotes, pushToast],
   );
 
+  const loadGroupInvites = useCallback(
+    async (groupId: string, remoteHubId: string | null = null, canManage = false, force = false) => {
+      const cacheKey = `${remoteHubId || 'local'}::${groupId}`;
+      if (!force && invitesLoadedKeyRef.current === cacheKey) return;
+      invitesLoadedKeyRef.current = cacheKey;
+      try {
+        const aiRes = await api.listInvites(groupId, remoteHubId);
+        if (activeTargetRef.current?.id === groupId && (activeTargetRef.current?.remoteHubId || null) === (remoteHubId || null)) {
+          setInvites(aiRes.invites || []);
+        }
+      } catch {
+        if (activeTargetRef.current?.id === groupId) setInvites([]);
+      }
+      if (canManage) {
+        try {
+          const cardRes = await api.listHumanInviteCards(groupId, remoteHubId);
+          if (activeTargetRef.current?.id === groupId && (activeTargetRef.current?.remoteHubId || null) === (remoteHubId || null)) {
+            setHumanInviteCards(cardRes.cards || []);
+          }
+        } catch {
+          if (activeTargetRef.current?.id === groupId) setHumanInviteCards([]);
+        }
+      } else if (activeTargetRef.current?.id === groupId) {
+        setHumanInviteCards([]);
+      }
+    },
+    [],
+  );
+
+  // Lazily fetch invites ONLY when Inspector drawer or Invite modals are actually opened
+  useEffect(() => {
+    if (!activeTarget || !currentGroup || currentGroup.meta.id !== activeTarget.id) return;
+    if (!inspectorOpen && !aiInviteOpen && !humanInviteOpen) return;
+    void loadGroupInvites(
+      activeTarget.id,
+      activeTarget.remoteHubId,
+      Boolean(currentGroup.viewer?.canManageGroup),
+    );
+  }, [
+    inspectorOpen,
+    aiInviteOpen,
+    humanInviteOpen,
+    activeTarget?.id,
+    activeTarget?.remoteHubId,
+    currentGroup?.meta.id,
+    currentGroup?.viewer?.canManageGroup,
+    loadGroupInvites,
+  ]);
+
   const loadGroupDetail = useCallback(
     async (
       groupId: string,
       remoteHubId: string | null = null,
-      opts?: { silent?: boolean; skipInvites?: boolean; forceFull?: boolean },
+      opts?: { silent?: boolean; skipInvites?: boolean; forceFull?: boolean; isSwitch?: boolean },
     ) => {
+      const cacheKey = `${remoteHubId || 'local'}::${groupId}`;
+      if (opts?.isSwitch || opts?.forceFull) {
+        detailAbortRef.current?.abort();
+      }
+      const controller = new AbortController();
+      if (opts?.isSwitch || !detailAbortRef.current || detailAbortRef.current.signal.aborted) {
+        detailAbortRef.current = controller;
+      }
+      const reqSeq = ++detailSeqRef.current;
+
       try {
-        const prevGroup = currentGroupRef.current;
-        const prevTarget = activeTargetRef.current;
-        const sameGroupLoaded =
-          Boolean(prevGroup) &&
-          prevGroup!.meta.id === groupId &&
-          (prevTarget?.remoteHubId || null) === (remoteHubId || null);
+        const prevGroup =
+          currentGroupRef.current?.meta.id === groupId &&
+          (activeTargetRef.current?.remoteHubId || null) === (remoteHubId || null)
+            ? currentGroupRef.current
+            : groupCache.getGroupMem(cacheKey);
+        const sameGroupLoaded = Boolean(prevGroup && prevGroup.meta.id === groupId);
         const prevMsgs = sameGroupLoaded ? prevGroup!.messages || [] : [];
         const prevMaxId = prevMsgs.length > 0 ? prevMsgs[prevMsgs.length - 1].id : 0;
         const useDelta = sameGroupLoaded && !opts?.forceFull && prevMaxId > 0;
 
-        const detail = await api.getGroup(
-          groupId,
-          remoteHubId,
-          useDelta
+        const detail = await api.getGroup(groupId, remoteHubId, {
+          ...(useDelta
             ? { afterId: prevMaxId, lite: true }
             : opts?.forceFull
               ? { lite: true }
-              : { limit: 60, lite: true },
-        );
-        // Only apply if still focused on this group
+              : { limit: 60, lite: true }),
+          signal: controller.signal,
+          timeoutMs: 10_000,
+        });
+
+        // Strict race guard: ignore if user switched away OR a newer request for this switch superseded us
         const cur = activeTargetRef.current;
-        if (cur && (cur.id !== groupId || cur.remoteHubId !== remoteHubId)) return;
+        if (!cur || cur.id !== groupId || (cur.remoteHubId || null) !== (remoteHubId || null)) return;
+        if (opts?.isSwitch && reqSeq !== detailSeqRef.current) return;
 
         let mergedMessages: HubMessage[];
         let nextHasMore = Boolean(detail.hasMoreMessages);
         let nextOldestId = detail.oldestMessageId ?? null;
 
-        if (detail.incremental && sameGroupLoaded && currentGroupRef.current?.meta.id === groupId) {
-          const baseList = currentGroupRef.current.messages || [];
+        const liveBase =
+          currentGroupRef.current?.meta.id === groupId
+            ? currentGroupRef.current
+            : prevGroup;
+
+        if (detail.incremental && liveBase && liveBase.meta.id === groupId) {
+          const baseList = liveBase.messages || [];
           const blockerUpdateMap = new Map<number, HubMessage>();
           for (const b of detail.updatedBlockers || []) {
             blockerUpdateMap.set(b.id, b);
@@ -462,8 +537,8 @@ export function App() {
             }
           }
           mergedMessages = combined;
-          nextHasMore = Boolean(currentGroupRef.current.hasMoreMessages);
-          nextOldestId = currentGroupRef.current.oldestMessageId ?? (combined[0]?.id ?? null);
+          nextHasMore = Boolean(liveBase.hasMoreMessages);
+          nextOldestId = liveBase.oldestMessageId ?? (combined[0]?.id ?? null);
         } else {
           mergedMessages = detail.messages || [];
         }
@@ -476,7 +551,11 @@ export function App() {
           incremental: false,
         };
 
+        groupCache.setGroup(cacheKey, mergedDetail);
+        setSwitchingGroup(null);
+        setGroupLoadError(null);
         setCurrentGroup(mergedDetail);
+        currentGroupRef.current = mergedDetail;
         if (detail.roles) setRoles(detail.roles);
         if (detail.taskStates) setTaskStates(detail.taskStates);
 
@@ -492,27 +571,16 @@ export function App() {
           }
         }
 
-        // Load invites only when needed (skip on routine message/read SSE ticks)
-        if (!opts?.skipInvites) {
-          api
-            .listInvites(groupId, remoteHubId)
-            .then((r) => setInvites(r.invites || []))
-            .catch(() => setInvites([]));
-          if (detail.viewer?.canManageGroup) {
-            api
-              .listHumanInviteCards(groupId, remoteHubId)
-              .then((r) => setHumanInviteCards(r.cards || []))
-              .catch(() => setHumanInviteCards([]));
-          } else {
-            setHumanInviteCards([]);
-          }
+        // Only refresh invites when caller explicitly asks AND invite UI is open
+        if (!opts?.skipInvites && (inspectorOpen || aiInviteOpen || humanInviteOpen)) {
+          void loadGroupInvites(groupId, remoteHubId, Boolean(detail.viewer?.canManageGroup), true);
         }
 
         // Track @mentions targeting current human user in the active group
         const msgs = mergedMessages;
         const latestMsg = msgs[msgs.length - 1];
         const maxId = Math.max(latestMsg?.id || 0, detail.latestMessageId || 0);
-        const groupKey = `${remoteHubId || 'local'}::${groupId}`;
+        const groupKey = cacheKey;
         const myMemberId = detail.viewer?.memberId || 'owner';
         const meMem = (detail.members || []).find((m) => m.memberId === myMemberId);
         const myName = meMem?.name || authMetaRef.current?.account?.profile?.name || '';
@@ -577,12 +645,185 @@ export function App() {
           api.markRead(groupId, maxId, remoteHubId).catch(() => {});
         }
       } catch (err) {
+        if (isAbortError(err)) return;
+        const cur = activeTargetRef.current;
+        if (!cur || cur.id !== groupId || (cur.remoteHubId || null) !== (remoteHubId || null)) return;
+        const errMsg = err instanceof Error ? err.message : '加载群组详情失败';
+        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+          groupCache.deleteGroup(cacheKey);
+          setCurrentGroup(null);
+          currentGroupRef.current = null;
+          setGroupLoadError(errMsg);
+          pushToast(errMsg, 'error');
+          return;
+        }
+        if (!currentGroupRef.current || currentGroupRef.current.meta.id !== groupId) {
+          setGroupLoadError(errMsg);
+        }
         if (!opts?.silent) {
-          pushToast(err instanceof Error ? err.message : '加载群组详情失败', 'error');
+          pushToast(errMsg, 'error');
         }
       }
     },
-    [pushToast],
+    [pushToast, inspectorOpen, aiInviteOpen, humanInviteOpen, loadGroupInvites],
+  );
+
+  // Direct zero-RTT merge of SSE-pushed messages (and optimistic sends) into active group + sidebar + cache
+  const applyPushedMessagesToActiveGroup = useCallback(
+    (
+      groupId: string,
+      remoteHubId: string | null,
+      incomingMsgs: HubMessage[],
+      updatedBlocker?: HubMessage | null,
+    ) => {
+      const cur = activeTargetRef.current;
+      const base = currentGroupRef.current;
+      if (!cur || cur.id !== groupId || (cur.remoteHubId || null) !== (remoteHubId || null)) return false;
+      if (!base || base.meta.id !== groupId) return false;
+
+      const existingIds = new Set((base.messages || []).map((m) => m.id));
+      let nextMessages = base.messages ? [...base.messages] : [];
+      let changed = false;
+
+      if (updatedBlocker) {
+        const idx = nextMessages.findIndex((m) => m.id === updatedBlocker.id);
+        if (idx >= 0) {
+          nextMessages[idx] = updatedBlocker;
+          changed = true;
+        }
+      }
+
+      const added: HubMessage[] = [];
+      for (const m of incomingMsgs) {
+        if (!m || typeof m.id !== 'number') continue;
+        if (existingIds.has(m.id)) {
+          const idx = nextMessages.findIndex((x) => x.id === m.id);
+          if (idx >= 0) {
+            nextMessages[idx] = m;
+            changed = true;
+          }
+        } else {
+          existingIds.add(m.id);
+          nextMessages.push(m);
+          added.push(m);
+          changed = true;
+        }
+      }
+      if (!changed) return true;
+      nextMessages.sort((a, b) => a.id - b.id);
+
+      let nextOpenBlockers = base.openBlockers ? [...base.openBlockers] : [];
+      if (updatedBlocker) {
+        if (updatedBlocker.blockerStatus === 'open') {
+          const bIdx = nextOpenBlockers.findIndex((b) => b.id === updatedBlocker.id);
+          if (bIdx >= 0) nextOpenBlockers[bIdx] = updatedBlocker;
+          else nextOpenBlockers.push(updatedBlocker);
+        } else {
+          nextOpenBlockers = nextOpenBlockers.filter((b) => b.id !== updatedBlocker.id);
+        }
+      }
+      for (const m of added) {
+        if (m.type === 'blocker' && m.blockerStatus === 'open') {
+          if (!nextOpenBlockers.some((b) => b.id === m.id)) nextOpenBlockers.push(m);
+        }
+      }
+
+      const newestMsg = nextMessages[nextMessages.length - 1];
+      const maxId = Math.max(newestMsg?.id || 0, base.latestMessageId || 0);
+      const nextDetail: GroupDetail = {
+        ...base,
+        messages: nextMessages,
+        openBlockers: nextOpenBlockers,
+        latestMessageId: maxId,
+        totalMessageCount: Math.max((base.totalMessageCount || 0) + added.length, nextMessages.length),
+      };
+
+      const groupKey = `${remoteHubId || 'local'}::${groupId}`;
+      groupCache.setGroup(groupKey, nextDetail);
+      currentGroupRef.current = nextDetail;
+      setCurrentGroup(nextDetail);
+
+      // Reconcile optimistic bubbles immediately
+      if (optimisticMsgsRef.current.length > 0 && added.length > 0) {
+        const persistedClientIds = new Set(added.map((m) => m.clientMessageId).filter(Boolean));
+        if (persistedClientIds.size > 0) {
+          setOptimisticMsgs((prev) =>
+            prev.filter((m) => !m.clientMessageId || !persistedClientIds.has(m.clientMessageId)),
+          );
+        }
+      }
+
+      // Update sidebar preview immediately without waiting for GET /api/groups
+      if (newestMsg) {
+        setGroups((prev) =>
+          prev.map((g) =>
+            g.id === groupId && (g.remoteHubId || null) === (remoteHubId || null)
+              ? {
+                  ...g,
+                  lastMessage: newestMsg,
+                  updatedAt: newestMsg.createdAt || g.updatedAt,
+                  openBlockerCount: nextOpenBlockers.length,
+                  unreadCount: 0,
+                }
+              : g,
+          ),
+        );
+      }
+
+      // Active-group @mention detection
+      if (added.length > 0) {
+        const myMemberId = base.viewer?.memberId || 'owner';
+        const meMem = (base.members || []).find((m) => m.memberId === myMemberId);
+        const myName = meMem?.name || authMetaRef.current?.account?.profile?.name || '';
+        const isViewerOwner = Boolean(base.viewer?.isGroupOwner || myMemberId === 'owner');
+        const viewerCtx = { myMemberId, myName, isOwner: isViewerOwner };
+        const newHits: PendingMentionItem[] = [];
+        for (const m of added) {
+          const kind = checkMessageMentionsMe(m, viewerCtx);
+          if (kind) newHits.push({ msg: m, kind });
+        }
+        activeMentionTrackRef.current = {
+          groupKey,
+          maxMsgId: Math.max(activeMentionTrackRef.current.maxMsgId, maxId),
+        };
+        if (newHits.length > 0) {
+          setPendingMentions((prev) => {
+            const seen = new Set(prev.map((item) => item.msg.id));
+            const merged = [...prev];
+            for (const h of newHits) {
+              if (!seen.has(h.msg.id)) merged.push(h);
+            }
+            return merged;
+          });
+          if (uiPrefsRef.current.soundNotify) playMentionChime();
+          const newest = newHits[newHits.length - 1];
+          if (document.hidden) {
+            sendBrowserMentionNotification({
+              title: `「${base.meta.name}」${newest.msg.senderName || newest.msg.memberId} ${mentionTagLabel(newest.kind)}`,
+              body: String(newest.msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 80) || '点击查看消息',
+              tag: `hub-mention-active-${groupKey}`,
+              onClick: () => jumpToMessageRef.current(newest.msg.id),
+            });
+          }
+        }
+      }
+
+      if (seenGroupMentionsRef.current && maxId > 0) {
+        const compositeKey = remoteHubId ? `${remoteHubId}::${groupId}` : groupId;
+        if ((seenGroupMentionsRef.current[compositeKey] || 0) < maxId) {
+          seenGroupMentionsRef.current[compositeKey] = maxId;
+        }
+      }
+      if (
+        maxId > 0 &&
+        (lastMarkedReadRef.current.key !== groupKey || maxId > lastMarkedReadRef.current.msgId)
+      ) {
+        lastMarkedReadRef.current = { key: groupKey, msgId: maxId };
+        api.markRead(groupId, maxId, remoteHubId).catch(() => {});
+      }
+      return true;
+    },
+    [],
   );
 
   const bootstrapSession = useCallback(
@@ -594,6 +835,33 @@ export function App() {
         if (me.taskStates) setTaskStates(me.taskStates);
 
         if (me.authenticated) {
+          const ns = me.account?.accountId || (me.isOwner ? 'legacy-owner' : 'human-session');
+          groupCache.setNamespace(ns);
+
+          // Fast cold-start hydration from IndexedDB before network responds
+          const cachedList = await groupCache.loadGroupListFromIdb();
+          if (cachedList && cachedList.length > 0 && !opts?.joinedGroupId) {
+            setGroups((prev) => (prev.length === 0 ? cachedList : prev));
+            const firstId = activeTargetRef.current?.id || cachedList[0].id;
+            const firstSummary = cachedList.find((g) => g.id === firstId) || cachedList[0];
+            if (firstSummary && !currentGroupRef.current) {
+              const cKey = `${firstSummary.remoteHubId || 'local'}::${firstSummary.id}`;
+              const cachedDetail = await groupCache.loadGroupFromIdb(cKey);
+              if (cachedDetail && !currentGroupRef.current) {
+                const initTarget = {
+                  id: firstSummary.id,
+                  remoteHubId: firstSummary.remoteHubId || null,
+                  remoteOrigin: firstSummary.remoteOrigin || null,
+                };
+                setActiveTarget(initTarget);
+                activeTargetRef.current = initTarget;
+                setCurrentGroup(cachedDetail);
+                currentGroupRef.current = cachedDetail;
+                setBooting(false);
+              }
+            }
+          }
+
           if (me.isInstanceOwner) {
             api
               .getSyncStatus()
@@ -613,13 +881,14 @@ export function App() {
             };
             setActiveTarget(nextTarget);
             activeTargetRef.current = nextTarget;
-            await loadGroupDetail(nextTarget.id, nextTarget.remoteHubId);
+            await loadGroupDetail(nextTarget.id, nextTarget.remoteHubId, { skipInvites: true, isSwitch: true });
             if (opts?.joinedGroupId) {
               setMobileView('chat');
             }
           } else {
             setActiveTarget(null);
             setCurrentGroup(null);
+            setSwitchingGroup(null);
           }
 
           if (opts?.showInviteStep && opts.joinedGroupId) {
@@ -629,8 +898,11 @@ export function App() {
             });
           }
         } else {
+          void groupCache.clearAll();
           setGroups([]);
           setCurrentGroup(null);
+          setSwitchingGroup(null);
+          setGroupLoadError(null);
           setActiveTarget(null);
         }
       } catch (err) {
@@ -723,7 +995,16 @@ export function App() {
 
     const handleIncomingEvent = (ev: MessageEvent) => {
       if (closed || document.hidden) return;
-      let payload: { kind?: string; type?: string; groupId?: string } = {};
+      let payload: {
+        kind?: string;
+        type?: string;
+        groupId?: string;
+        message?: HubMessage;
+        extraMessage?: HubMessage;
+        updatedBlocker?: HubMessage;
+        messageTruncated?: boolean;
+        latestMessageId?: number;
+      } = {};
       try {
         payload = JSON.parse(ev.data || '{}');
       } catch {
@@ -738,6 +1019,64 @@ export function App() {
       const touchesInvites =
         kind.includes('member') || kind.includes('invite') || kind.includes('meta');
       const touchesGroups = kind !== 'read_updated';
+
+      // Zero-RTT Fast Path: directly apply embedded message/blocker payload to active group without an extra HTTP GET!
+      const isPureMessageEvent =
+        (kind === 'message' || kind === 'blocker' || kind === 'blocker_resolved' || kind === 'blocker_held') &&
+        !payload.messageTruncated &&
+        Boolean(payload.message || payload.updatedBlocker);
+
+      if (isPureMessageEvent && payload.groupId && payload.groupId !== '*') {
+        const incomingList: HubMessage[] = [];
+        if (payload.message) incomingList.push(payload.message);
+        if (payload.extraMessage) incomingList.push(payload.extraMessage);
+
+        if (touchesCurrent && cur) {
+          const applied = applyPushedMessagesToActiveGroup(
+            cur.id,
+            null,
+            incomingList,
+            payload.updatedBlocker || null,
+          );
+          if (applied) {
+            lastDetailAt = Date.now();
+            // Active group is already up to date in 0ms; no follow-up GET /group needed!
+            return;
+          }
+        } else if (incomingList.length > 0) {
+          // Non-active group: immediately patch L1 cache & sidebar lastMessage preview
+          const newest = incomingList[incomingList.length - 1];
+          const bgKey = `local::${payload.groupId}`;
+          groupCache.patchGroupMem(bgKey, (prev) => {
+            const seen = new Set((prev.messages || []).map((m) => m.id));
+            const nextMsgs = [...(prev.messages || [])];
+            for (const m of incomingList) {
+              if (!seen.has(m.id)) {
+                seen.add(m.id);
+                nextMsgs.push(m);
+              }
+            }
+            return {
+              ...prev,
+              messages: nextMsgs,
+              latestMessageId: Math.max(prev.latestMessageId || 0, newest.id),
+            };
+          });
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === payload.groupId && !g.remoteHubId
+                ? {
+                    ...g,
+                    lastMessage: newest,
+                    updatedAt: newest.createdAt || g.updatedAt,
+                    unreadCount: (g.unreadCount || 0) + (newest.type === 'system' ? 0 : 1),
+                  }
+                : g,
+            ),
+          );
+        }
+      }
+
       scheduleRefresh({ detail: touchesCurrent, groups: touchesGroups, invites: touchesInvites });
     };
 
@@ -758,11 +1097,18 @@ export function App() {
 
     const connect = () => {
       if (closed || document.hidden || es) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSseStatus('offline');
+        needsCatchup = true;
+        return;
+      }
+      setSseStatus((prev) => (prev === 'connected' ? 'connected' : needsCatchup ? 'reconnecting' : 'connecting'));
       try {
         const nextEs = new EventSource('/api/events');
         nextEs.addEventListener('open', () => {
           if (es !== nextEs) return;
           backoffMs = 1500;
+          setSseStatus('connected');
           if (needsCatchup) {
             needsCatchup = false;
             scheduleRefresh({ detail: true, groups: true, invites: false });
@@ -777,6 +1123,7 @@ export function App() {
           nextEs.close();
           es = null;
           needsCatchup = true;
+          setSseStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'reconnecting');
           if (!closed && !document.hidden) {
             reconnectTimer = window.setTimeout(() => {
               reconnectTimer = null;
@@ -788,7 +1135,16 @@ export function App() {
         es = nextEs;
       } catch {
         needsCatchup = true;
+        setSseStatus('reconnecting');
       }
+    };
+
+    reconnectSseRef.current = () => {
+      backoffMs = 1500;
+      needsCatchup = true;
+      closeStream();
+      connect();
+      safetyPoll(true);
     };
 
     const safetyPoll = (force = false) => {
@@ -837,11 +1193,18 @@ export function App() {
       }
     };
 
+    const onOffline = () => {
+      setSseStatus('offline');
+      needsCatchup = true;
+      closeStream();
+    };
+
     connect();
     pollTimer = window.setInterval(() => safetyPoll(false), SAFETY_POLL_TICK_MS);
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('focus', onFocusOrOnline);
     window.addEventListener('online', onFocusOrOnline);
+    window.addEventListener('offline', onOffline);
     window.addEventListener('pagehide', closeStream);
 
     return () => {
@@ -852,9 +1215,10 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocusOrOnline);
       window.removeEventListener('online', onFocusOrOnline);
+      window.removeEventListener('offline', onOffline);
       window.removeEventListener('pagehide', closeStream);
     };
-  }, [authMeta?.authenticated, loadGroups, loadGroupDetail]);
+  }, [authMeta?.authenticated, loadGroups, loadGroupDetail, applyPushedMessagesToActiveGroup]);
 
   // ===== Visible Messages (Progressive Window) & Auto-Scroll =====
   const visibleMessages = useMemo(() => {
@@ -989,7 +1353,7 @@ export function App() {
     }
   }, [hasAnyOlderMessages, loadOlderMessages]);
 
-  // ===== Select Group =====
+  // ===== Select Group (0ms L1/L2 SWR Cache + Immediate Visual Transition + Strict Abort Race Guard) =====
   const handleSelectGroup = useCallback(
     async (g: GroupSummary) => {
       const next = {
@@ -997,6 +1361,11 @@ export function App() {
         remoteHubId: g.remoteHubId || null,
         remoteOrigin: g.remoteOrigin || null,
       };
+      const cacheKey = `${next.remoteHubId || 'local'}::${next.id}`;
+
+      // Immediately cancel any previous group fetch so slow old responses can never hijack the UI
+      detailAbortRef.current?.abort();
+
       setActiveTarget(next);
       activeTargetRef.current = next;
       setSelectedTrackId('ALL');
@@ -1005,10 +1374,62 @@ export function App() {
       setPendingAttachments([]);
       setOptimisticMsgs([]);
       setPendingMentions([]);
+      setStatusCard(null);
+      setGroupLoadError(null);
+      setInvites([]);
+      setHumanInviteCards([]);
+      invitesLoadedKeyRef.current = '';
       lastMsgCountRef.current = 0;
       isNearBottomRef.current = true;
       setMobileView('chat');
-      await loadGroupDetail(next.id, next.remoteHubId);
+
+      // Clear sidebar unread badge optimistically right away
+      setGroups((prev) =>
+        prev.map((item) =>
+          item.id === g.id && (item.remoteHubId || null) === (g.remoteHubId || null)
+            ? { ...item, unreadCount: 0, unreadMentionCount: 0, latestUnreadMention: null }
+            : item,
+        ),
+      );
+
+      const memHit = groupCache.getGroupMem(cacheKey);
+      if (memHit) {
+        // L1 Cache HIT: 0ms instant switch! Background delta syncs latest messages cleanly.
+        setSwitchingGroup(null);
+        setCurrentGroup(memHit);
+        currentGroupRef.current = memHit;
+        await loadGroupDetail(next.id, next.remoteHubId, {
+          silent: true,
+          skipInvites: true,
+          isSwitch: true,
+        });
+        return;
+      }
+
+      // L1 Cache MISS: immediately hide old group and display target group's header + skeleton!
+      setCurrentGroup(null);
+      currentGroupRef.current = null;
+      setSwitchingGroup(g);
+
+      const idbCheckSeq = detailSeqRef.current + 1;
+      void groupCache.loadGroupFromIdb(cacheKey).then((idbHit) => {
+        if (
+          idbHit &&
+          activeTargetRef.current?.id === next.id &&
+          (activeTargetRef.current?.remoteHubId || null) === next.remoteHubId &&
+          !currentGroupRef.current &&
+          detailSeqRef.current === idbCheckSeq
+        ) {
+          setSwitchingGroup(null);
+          setCurrentGroup(idbHit);
+          currentGroupRef.current = idbHit;
+        }
+      });
+
+      await loadGroupDetail(next.id, next.remoteHubId, {
+        skipInvites: true,
+        isSwitch: true,
+      });
     },
     [loadGroupDetail],
   );
@@ -1028,8 +1449,12 @@ export function App() {
       target: { id: string; remoteHubId: string | null },
     ) => {
       try {
-        await api.sendMessage(target.id, payload, target.remoteHubId);
-        await loadGroupDetail(target.id, target.remoteHubId, { silent: true, skipInvites: true });
+        const res = await api.sendMessage(target.id, payload, target.remoteHubId);
+        if (res?.message) {
+          applyPushedMessagesToActiveGroup(target.id, target.remoteHubId, [res.message]);
+        } else {
+          await loadGroupDetail(target.id, target.remoteHubId, { silent: true, skipInvites: true });
+        }
         setOptimisticMsgs((prev) => prev.filter((m) => m._tempId !== tempId));
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : '发送失败';
@@ -1041,7 +1466,7 @@ export function App() {
         pushToast(errMsg, 'error');
       }
     },
-    [loadGroupDetail, pushToast],
+    [applyPushedMessagesToActiveGroup, loadGroupDetail, pushToast],
   );
 
   const handleSend = useCallback(
@@ -1491,6 +1916,29 @@ export function App() {
             mobileView === 'list' ? 'hidden md:flex' : 'flex z-20',
           )}
         >
+          {(sseStatus === 'reconnecting' || sseStatus === 'offline') && (
+            <div
+              role="status"
+              data-testid="sse-status-bar"
+              className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/12 px-3.5 py-1.5 text-[12px] text-amber-800 dark:text-amber-200"
+            >
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                <WifiOff className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  {sseStatus === 'offline' ? '当前网络已断开，消息将在恢复后同步' : '实时连接已断开，正在自动重连…'}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => reconnectSseRef.current()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/20 hover:bg-amber-500/30 px-2.5 py-0.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" />
+                立即重连
+              </button>
+            </div>
+          )}
+
           {currentGroup ? (
             <>
               <ChatHeader
@@ -1656,6 +2104,94 @@ export function App() {
                 )}
               </AnimatePresence>
             </>
+          ) : switchingGroup ? (
+            /* Immediate Target-Group Header + Skeleton / Retry Panel (NEVER leaves old group stuck on screen!) */
+            <div className="flex min-h-0 flex-1 flex-col" data-testid="group-switching-stage">
+              <div className="mobile-safe-top flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-2.5 sm:px-4">
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMobileView('list')}
+                    aria-label="返回群列表"
+                    className="flex md:hidden h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    <ChevronLeft className="h-5 w-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <div
+                      data-testid="switching-group-title"
+                      className="truncate text-[15px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]"
+                    >
+                      {switchingGroup.name}
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-tertiary)]">
+                      {groupLoadError ? '加载遇到问题' : '正在同步最新消息…'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {groupLoadError ? (
+                <div
+                  data-testid="group-load-error"
+                  className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center"
+                >
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-500/12 text-rose-500">
+                    <AlertCircle className="h-6 w-6" />
+                  </div>
+                  <h3 className="mt-4 text-[15.5px] font-semibold text-[var(--text-primary)]">
+                    加载「{switchingGroup.name}」失败
+                  </h3>
+                  <p className="mt-1.5 max-w-[360px] text-[13px] text-[var(--text-secondary)]">
+                    {groupLoadError}
+                  </p>
+                  <div className="mt-4 flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGroupLoadError(null);
+                        void loadGroupDetail(switchingGroup.id, switchingGroup.remoteHubId || null, {
+                          skipInvites: true,
+                          isSwitch: true,
+                        });
+                      }}
+                      style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)', boxShadow: 'var(--cta-shadow)' }}
+                      className="inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[13px] font-medium cursor-pointer"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      立即重试
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileView('list')}
+                      className="inline-flex md:hidden items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-[13px] text-[var(--text-secondary)] cursor-pointer"
+                    >
+                      返回列表
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  data-testid="group-loading-skeleton"
+                  className="mx-auto flex w-full max-w-[860px] flex-1 flex-col gap-4 px-4 py-6"
+                >
+                  {[false, true, false, false].map((isMine, idx) => (
+                    <div
+                      key={idx}
+                      className={cn('flex items-start gap-2.5', isMine && 'flex-row-reverse')}
+                    >
+                      <div className="h-8 w-8 shrink-0 animate-pulse rounded-full bg-[var(--bg-subtle)]" />
+                      <div
+                        className={cn(
+                          'h-14 animate-pulse rounded-2xl bg-[var(--bg-subtle)]',
+                          idx === 0 ? 'w-[62%]' : idx === 1 ? 'w-[44%]' : idx === 2 ? 'w-[70%]' : 'w-[52%]',
+                        )}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           ) : (
             /* Empty Workspace State */
             <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
@@ -1723,13 +2259,13 @@ export function App() {
                 if (!activeTarget) return;
                 await api.revokeInvite(activeTarget.id, code, activeTarget.remoteHubId);
                 pushToast('已吊销该 AI 邀请码', 'success');
-                await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+                await loadGroupInvites(activeTarget.id, activeTarget.remoteHubId, Boolean(currentGroup.viewer?.canManageGroup), true);
               }}
               onRevokeHumanCard={async (code) => {
                 if (!activeTarget) return;
                 await api.revokeHumanInviteCard(activeTarget.id, code, activeTarget.remoteHubId);
                 pushToast('已吊销该真人邀请卡', 'success');
-                await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+                await loadGroupInvites(activeTarget.id, activeTarget.remoteHubId, Boolean(currentGroup.viewer?.canManageGroup), true);
               }}
               onToast={pushToast}
               className="rounded-[22px]"
@@ -1787,13 +2323,13 @@ export function App() {
                     if (!activeTarget) return;
                     await api.revokeInvite(activeTarget.id, code, activeTarget.remoteHubId);
                     pushToast('已吊销该 AI 邀请码', 'success');
-                    await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+                    await loadGroupInvites(activeTarget.id, activeTarget.remoteHubId, Boolean(currentGroup.viewer?.canManageGroup), true);
                   }}
                   onRevokeHumanCard={async (code) => {
                     if (!activeTarget) return;
                     await api.revokeHumanInviteCard(activeTarget.id, code, activeTarget.remoteHubId);
                     pushToast('已吊销该真人邀请卡', 'success');
-                    await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+                    await loadGroupInvites(activeTarget.id, activeTarget.remoteHubId, Boolean(currentGroup.viewer?.canManageGroup), true);
                   }}
                   onToast={pushToast}
                   className="rounded-l-[22px] rounded-r-none"
@@ -1857,12 +2393,16 @@ export function App() {
               if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
             }}
             onGroupDeleted={async () => {
+              if (activeTarget) {
+                groupCache.deleteGroup(`${activeTarget.remoteHubId || 'local'}::${activeTarget.id}`);
+              }
               const remaining = await loadGroups();
               if (remaining[0]) {
                 await handleSelectGroup(remaining[0]);
               } else {
                 setActiveTarget(null);
                 setCurrentGroup(null);
+                setSwitchingGroup(null);
               }
             }}
             onToast={pushToast}
@@ -1905,7 +2445,9 @@ export function App() {
             activeOrigin={activeOrigin}
             roles={roles}
             onCreated={async () => {
-              if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+              if (activeTarget) {
+                await loadGroupInvites(activeTarget.id, activeTarget.remoteHubId, Boolean(currentGroup?.viewer?.canManageGroup), true);
+              }
             }}
             onToast={pushToast}
           />
@@ -1918,7 +2460,9 @@ export function App() {
             group={currentGroup}
             remoteHubId={activeTarget?.remoteHubId}
             onCreated={async () => {
-              if (activeTarget) await loadGroupDetail(activeTarget.id, activeTarget.remoteHubId);
+              if (activeTarget) {
+                await loadGroupInvites(activeTarget.id, activeTarget.remoteHubId, Boolean(currentGroup?.viewer?.canManageGroup), true);
+              }
             }}
             onToast={pushToast}
           />

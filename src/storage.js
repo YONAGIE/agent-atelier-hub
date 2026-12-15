@@ -2,6 +2,67 @@ import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 
 const CHUNK_BYTES = 256 * 1024;
+const MAX_CACHE_FILE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+
+export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
+  const files = new Map();
+  const dirs = new Map();
+  let totalBytes = 0;
+
+  function removeFileKey(key) {
+    const prev = files.get(key);
+    if (!prev) return;
+    totalBytes = Math.max(0, totalBytes - (prev.size || 0));
+    files.delete(key);
+  }
+
+  function evictIfNeeded() {
+    while (totalBytes > maxBytes && files.size > 0) {
+      const oldestKey = files.keys().next().value;
+      if (oldestKey === undefined) break;
+      removeFileKey(oldestKey);
+    }
+  }
+
+  return {
+    files,
+    dirs,
+    getTotalBytes: () => totalBytes,
+    getFile(key) {
+      const entry = files.get(key);
+      if (!entry) return undefined;
+      // Touch LRU order
+      files.delete(key);
+      files.set(key, entry);
+      return entry;
+    },
+    setFile(key, entry) {
+      removeFileKey(key);
+      const size = entry.size || 0;
+      if (size > MAX_CACHE_FILE_BYTES) return;
+      files.set(key, entry);
+      totalBytes += size;
+      evictIfNeeded();
+    },
+    deleteFile: removeFileKey,
+    deletePrefix(key) {
+      const prefix = key + '/';
+      for (const k of [...files.keys()]) {
+        if (k === key || k.startsWith(prefix)) removeFileKey(k);
+      }
+      dirs.clear();
+    },
+    clearDirs() {
+      dirs.clear();
+    },
+    clear() {
+      files.clear();
+      dirs.clear();
+      totalBytes = 0;
+    },
+  };
+}
 
 export function createSchema(sql) {
   sql.exec(`
@@ -106,10 +167,11 @@ export function first(sql, query, ...params) {
 }
 
 export class SqlFiles {
-  constructor(sql, scope, queue = true) {
+  constructor(sql, scope, queue = true, cache = null) {
     this.sql = sql;
     this.scope = scope;
     this.queue = queue;
+    this.cache = cache || null;
   }
 
   path(name) {
@@ -123,22 +185,40 @@ export class SqlFiles {
   mkdirSync() {}
 
   existsSync(name) {
-    return Boolean(first(this.sql, 'SELECT 1 FROM files WHERE scope = ? AND path = ?', this.scope, this.path(name)));
+    const key = this.path(name);
+    const cached = this.cache?.getFile(key);
+    if (cached !== undefined) return cached.exists;
+    const exists = Boolean(first(this.sql, 'SELECT 1 FROM files WHERE scope = ? AND path = ?', this.scope, key));
+    if (!exists && this.cache) {
+      this.cache.setFile(key, { exists: false, size: 0 });
+    }
+    return exists;
   }
 
   readdirSync(name) {
     const prefix = this.path(name) + '/';
+    const cachedDir = this.cache?.dirs.get(prefix);
+    if (cachedDir) return [...cachedDir];
     const rows = this.sql.exec('SELECT path FROM files WHERE scope = ? AND path >= ? AND path < ?',
       this.scope, prefix, prefix.slice(0, -1) + '0');
     const children = new Set();
     for (const { path } of rows) children.add(path.slice(prefix.length).split('/')[0]);
-    return [...children].sort();
+    const list = [...children].sort();
+    this.cache?.dirs.set(prefix, list);
+    return [...list];
   }
 
-  readFileSync(name, encoding) {
-    const key = this.path(name);
-    const record = first(this.sql, 'SELECT size FROM files WHERE scope = ? AND path = ?', this.scope, key);
-    if (!record) throw new Error('存储文件不存在');
+  #readEntry(key) {
+    const cached = this.cache?.getFile(key);
+    if (cached !== undefined) {
+      if (!cached.exists) return null;
+      if (cached.buf) return cached;
+    }
+    const record = first(this.sql, 'SELECT size, digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
+    if (!record) {
+      this.cache?.setFile(key, { exists: false, size: 0 });
+      return null;
+    }
     const data = Buffer.alloc(record.size);
     let offset = 0;
     const rows = this.sql.exec('SELECT bytes FROM chunks WHERE scope = ? AND path = ? ORDER BY part', this.scope, key);
@@ -147,14 +227,51 @@ export class SqlFiles {
       data.set(chunk, offset);
       offset += chunk.length;
     }
-    return encoding ? data.toString(encoding) : data;
+    const entry = { exists: true, buf: data, digest: record.digest, size: data.length };
+    if (this.cache && data.length <= MAX_CACHE_FILE_BYTES) {
+      this.cache.setFile(key, entry);
+    }
+    return entry;
+  }
+
+  readFileSync(name, encoding) {
+    const key = this.path(name);
+    const entry = this.#readEntry(key);
+    if (!entry) throw new Error('存储文件不存在');
+    if (encoding === 'utf8' || encoding === 'utf-8') {
+      if (entry.utf8 === undefined) entry.utf8 = entry.buf.toString('utf8');
+      return entry.utf8;
+    }
+    return encoding ? entry.buf.toString(encoding) : entry.buf;
+  }
+
+  readJsonReadOnly(name, fallback) {
+    try {
+      const key = this.path(name);
+      const entry = this.#readEntry(key);
+      if (!entry) return fallback;
+      if (entry.hasJson) return entry.json;
+      if (entry.utf8 === undefined) entry.utf8 = entry.buf.toString('utf8');
+      if (!entry.utf8.trim()) return fallback;
+      const parsed = JSON.parse(entry.utf8);
+      entry.json = parsed;
+      entry.hasJson = true;
+      return parsed;
+    } catch {
+      return fallback;
+    }
   }
 
   writeFileSync(name, input) {
     const key = this.path(name);
-    const bytes = typeof input === 'string' ? Buffer.from(input, 'utf8') : input;
+    const isStr = typeof input === 'string';
+    const bytes = isStr ? Buffer.from(input, 'utf8') : input;
     const digest = createHash('sha256').update(bytes).digest('hex');
-    const existing = first(this.sql, 'SELECT digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
+    const cached = this.cache?.getFile(key);
+    if (cached?.exists && cached.digest === digest) return;
+    const existing = cached !== undefined
+      ? (cached.exists ? { digest: cached.digest } : null)
+      : first(this.sql, 'SELECT digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
     if (existing?.digest === digest) return;
     this.sql.exec(`INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
       ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest`,
@@ -169,6 +286,20 @@ export class SqlFiles {
       this.sql.exec(`INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, ?, ?, 0)
         ON CONFLICT(path) DO UPDATE SET digest = excluded.digest, queued_at = excluded.queued_at, deleted = 0`,
       key, digest, Date.now());
+    }
+    if (this.cache) {
+      if (!existing) this.cache.clearDirs();
+      if (bytes.length <= MAX_CACHE_FILE_BYTES) {
+        this.cache.setFile(key, {
+          exists: true,
+          buf: Buffer.from(bytes),
+          utf8: isStr ? input : undefined,
+          digest,
+          size: bytes.length,
+        });
+      } else {
+        this.cache.deleteFile(key);
+      }
     }
   }
 
@@ -193,6 +324,9 @@ export class SqlFiles {
           ON CONFLICT(path) DO UPDATE SET digest = '__deleted__', queued_at = excluded.queued_at, deleted = 1`,
         path, now);
       }
+    }
+    if (this.cache) {
+      this.cache.deletePrefix(key);
     }
   }
 }

@@ -693,6 +693,13 @@ function createHub({
     }
   }
 
+  function readJsonRO(filePath, fallback) {
+    if (typeof fs.readJsonReadOnly === 'function') {
+      return fs.readJsonReadOnly(filePath, fallback);
+    }
+    return readJson(filePath, fallback);
+  }
+
   function writeJsonAtomic(filePath, data) {
     if (fs.writeJsonAtomic) return fs.writeJsonAtomic(filePath, data);
     ensureDir(path.dirname(filePath));
@@ -993,46 +1000,46 @@ function createHub({
     }
   }
 
+  function buildGroupSummaryFromFull(full) {
+    const { meta, state, members, messages } = full;
+    const defaultTrack = state.tracks[0];
+    const openBlockers = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+    const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+    return {
+      ...meta,
+      trackCount: state.tracks.length,
+      tracksSummary: state.tracks.map((t) => ({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        statusLabel: TASK_STATES[t.status]?.label || t.status,
+        currentTopicRound: t.currentTopicRound,
+        maxTopicRounds: t.maxTopicRounds,
+        currentTotalRound: t.currentTotalRound,
+        totalRoundBudget: t.totalRoundBudget,
+        rulesCount: (t.rules || []).length,
+      })),
+      taskStatus: defaultTrack?.status || 'pending_clarify',
+      taskStatusLabel: TASK_STATES[defaultTrack?.status]?.label || '待明确',
+      goal: defaultTrack?.goal || meta.description,
+      memberCount: members.length,
+      onlineCount: members.filter((m) => m.status === 'online').length,
+      messageCount: messages.length,
+      attachmentCount: (state.attachments || []).filter((a) => !a.isAvatar).length,
+      openBlockerCount: openBlockers.length,
+      latestBlocker: openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null,
+      lastMessage: lastMsg,
+    };
+  }
+
   function listGroups() {
     ensureDir(GROUPS_DIR);
     const dirs = fs.readdirSync(GROUPS_DIR);
     const groups = [];
     for (const d of dirs) {
-      const mp = path.join(GROUPS_DIR, d, 'meta.json');
-      if (!fs.existsSync(mp)) continue;
-      const meta = migrateMeta(readJson(mp, null));
-      if (!meta) continue;
-      const state = ensureState(meta.id, meta);
-      const defaultTrack = state.tracks[0];
-      const members = readJson(membersPath(meta.id), []).map((m) => migrateMember(m, defaultTrack?.id || null));
-      const messages = readJson(messagesPath(meta.id), []);
-      const openBlockers = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
-      const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
-      groups.push({
-        ...meta,
-        trackCount: state.tracks.length,
-        tracksSummary: state.tracks.map((t) => ({
-          id: t.id,
-          title: t.title,
-          status: t.status,
-          statusLabel: TASK_STATES[t.status]?.label || t.status,
-          currentTopicRound: t.currentTopicRound,
-          maxTopicRounds: t.maxTopicRounds,
-          currentTotalRound: t.currentTotalRound,
-          totalRoundBudget: t.totalRoundBudget,
-          rulesCount: (t.rules || []).length,
-        })),
-        taskStatus: defaultTrack?.status || 'pending_clarify',
-        taskStatusLabel: TASK_STATES[defaultTrack?.status]?.label || '待明确',
-        goal: defaultTrack?.goal || meta.description,
-        memberCount: members.length,
-        onlineCount: members.filter((m) => m.status === 'online').length,
-        messageCount: messages.length,
-        attachmentCount: (state.attachments || []).filter((a) => !a.isAvatar).length,
-        openBlockerCount: openBlockers.length,
-        latestBlocker: openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null,
-        lastMessage: lastMsg,
-      });
+      const full = getGroupReadOnly(d);
+      if (!full) continue;
+      groups.push(buildGroupSummaryFromFull(full));
     }
     groups.sort((a, b) => {
       if ((b.openBlockerCount > 0) !== (a.openBlockerCount > 0)) {
@@ -1041,6 +1048,31 @@ function createHub({
       return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
     });
     return groups;
+  }
+
+  function getGroupMetaAndMembers(groupId) {
+    const rawMeta = readJsonRO(metaPath(groupId), null);
+    if (!rawMeta) return null;
+    const meta = migrateMeta({ ...rawMeta });
+    const rawMembers = readJsonRO(membersPath(groupId), []);
+    const members = Array.isArray(rawMembers) ? rawMembers.map((m) => migrateMember({ ...m }, null)) : [];
+    return { meta, members };
+  }
+
+  function getGroupReadOnly(groupId) {
+    const rawMeta = readJsonRO(metaPath(groupId), null);
+    if (!rawMeta) return null;
+    const meta = migrateMeta({ ...rawMeta });
+    const rawState = readJsonRO(statePath(groupId), null);
+    if (!rawState || !Array.isArray(rawState.tracks) || rawState.tracks.length === 0) {
+      return getGroup(groupId);
+    }
+    const defaultTrackId = rawState.tracks[0]?.id || null;
+    const rawMembers = readJsonRO(membersPath(groupId), []);
+    const members = Array.isArray(rawMembers) ? rawMembers.map((m) => migrateMember({ ...m }, defaultTrackId)) : [];
+    const rawMessages = readJsonRO(messagesPath(groupId), []);
+    const messages = Array.isArray(rawMessages) ? rawMessages : [];
+    return { meta, state: rawState, members, messages };
   }
 
   function getGroup(groupId) {
@@ -3495,7 +3527,7 @@ function createHub({
 
   function findAccountMembership(groupId, accountId) {
     if (!groupId || !accountId) return null;
-    const g = getGroup(groupId);
+    const g = getGroupMetaAndMembers(groupId);
     if (!g) return null;
     const ownerAccId = getGroupOwnerAccountId(g);
     if (ownerAccId === String(accountId)) {
@@ -3509,23 +3541,37 @@ function createHub({
   function listGroupsForAccount(accountId) {
     const acc = getAccount(accountId);
     if (!acc) return [];
-    const all = listGroups();
+    ensureDir(GROUPS_DIR);
+    const dirs = fs.readdirSync(GROUPS_DIR);
     const visible = [];
-    for (const summary of all) {
-      const full = getGroup(summary.id);
+    const accStr = String(accountId);
+    for (const d of dirs) {
+      const lite = getGroupMetaAndMembers(d);
+      if (!lite) continue;
+      const ownerAccId = getGroupOwnerAccountId(lite);
+      const isGrpOwner = ownerAccId === accStr;
+      const mem = isGrpOwner
+        ? (lite.members.find((m) => m.memberId === 'owner')
+          || lite.members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human'))
+          || null)
+        : (lite.members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human')) || null);
+      if (!mem) continue;
+      const full = getGroupReadOnly(lite.meta.id);
       if (!full) continue;
-      const mem = findAccountMembership(summary.id, accountId);
-      if (mem) {
-        const isGrpOwner = isGroupOwnerAccount(full, accountId);
-        visible.push({
-          ...summary,
-          myMemberId: mem.memberId,
-          isGroupOwner: isGrpOwner,
-          isGroupAdmin: Boolean(!isGrpOwner && mem.isGroupAdmin),
-          isOwnerRole: isGrpOwner,
-        });
-      }
+      visible.push({
+        ...buildGroupSummaryFromFull(full),
+        myMemberId: mem.memberId,
+        isGroupOwner: isGrpOwner,
+        isGroupAdmin: Boolean(!isGrpOwner && mem.isGroupAdmin),
+        isOwnerRole: isGrpOwner,
+      });
     }
+    visible.sort((a, b) => {
+      if ((b.openBlockerCount > 0) !== (a.openBlockerCount > 0)) {
+        return b.openBlockerCount > 0 ? 1 : -1;
+      }
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    });
     return visible;
   }
 
@@ -3571,6 +3617,8 @@ function createHub({
     ensureDefaultGroup,
     listGroups,
     getGroup,
+    getGroupMetaAndMembers,
+    getGroupReadOnly,
     getGroupOwnerAccountId,
     isGroupOwnerAccount,
     resolveMemberOwnerInfo,

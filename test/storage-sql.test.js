@@ -69,3 +69,65 @@ test('SqlFiles (Cloudflare Durable Object storage): write, chunked read, and del
   const row = first(sql, 'SELECT deleted FROM pending WHERE path = ?', 'data/groups/g1/meta.json');
   assert.equal(row.deleted, 0);
 });
+
+test('SqlFiles RAM cache (createFileCache): zero-SQLite hot hits, write-through invalidation, rollback clear & LRU cap', { skip: !DatabaseSync }, async (t) => {
+  const { createSchema, createFileCache, SqlFiles } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'storage.js')).href);
+  const baseSql = createDoSqlAdapter();
+  t.after(() => baseSql.close());
+
+  let selectCount = 0;
+  const sql = {
+    exec(query, ...params) {
+      if (/^\s*SELECT\b/i.test(query)) selectCount += 1;
+      return baseSql.exec(query, ...params);
+    },
+    close: () => baseSql.close(),
+  };
+
+  createSchema(sql);
+  const cache = createFileCache({ maxBytes: 1024 * 1024 });
+  const files = new SqlFiles(sql, 'live', true, cache);
+
+  files.writeJsonAtomic('/data/groups/g1/meta.json', { id: 'g1', name: '热缓存群' });
+  files.writeJsonAtomic('/data/groups/g1/messages.json', [{ id: 1, content: '第一条' }]);
+  assert.deepEqual(files.readdirSync('/data/groups'), ['g1']);
+
+  // Reset SELECT counter after priming cache
+  selectCount = 0;
+  assert.equal(files.existsSync('/data/groups/g1/meta.json'), true);
+  assert.deepEqual(files.readdirSync('/data/groups'), ['g1']);
+  const msgs1 = files.readJsonReadOnly('/data/groups/g1/messages.json', []);
+  const msgs2 = files.readJsonReadOnly('/data/groups/g1/messages.json', []);
+  assert.equal(msgs1.length, 1);
+  assert.equal(msgs1, msgs2, 'readJsonReadOnly returns cached parsed JSON pointer on hit');
+  assert.equal(selectCount, 0, 'hot cache hits must execute 0 SQLite SELECT queries');
+
+  // No-op identical write must also skip SQLite SELECT/UPDATE
+  files.writeJsonAtomic('/data/groups/g1/meta.json', { id: 'g1', name: '热缓存群' });
+  assert.equal(selectCount, 0, 'identical digest write short-circuits in RAM');
+
+  // Mutating write updates cache and invalidates cached parsed JSON
+  files.writeJsonAtomic('/data/groups/g1/messages.json', [{ id: 1, content: '第一条' }, { id: 2, content: '第二条' }]);
+  const msgs3 = files.readJsonReadOnly('/data/groups/g1/messages.json', []);
+  assert.equal(msgs3.length, 2);
+  assert.equal(msgs3[1].content, '第二条');
+
+  // rmSync evicts cached file and dir entries cleanly
+  files.rmSync('/data/groups/g1');
+  assert.equal(files.existsSync('/data/groups/g1/meta.json'), false);
+  assert.deepEqual(files.readdirSync('/data/groups'), []);
+
+  // cache.clear() (simulating rollback/restore) forces fresh SQLite reads
+  files.writeJsonAtomic('/data/groups/g2/meta.json', { id: 'g2', name: '恢复校验群' });
+  cache.clear();
+  selectCount = 0;
+  const g2Meta = files.readJsonReadOnly('/data/groups/g2/meta.json', null);
+  assert.equal(g2Meta.name, '恢复校验群');
+  assert.ok(selectCount > 0, 'cleared cache re-reads from SQLite cleanly');
+
+  // Oversized file (>4MB) bypasses RAM cache without breaking readFileSync
+  const huge = Buffer.alloc(4 * 1024 * 1024 + 16, 0x41);
+  files.writeFileSync('/data/groups/g2/attachments/huge.bin', huge);
+  assert.equal(cache.getFile('data/groups/g2/attachments/huge.bin'), undefined);
+  assert.equal(files.readFileSync('/data/groups/g2/attachments/huge.bin').length, huge.length);
+});

@@ -19,6 +19,55 @@ const ALLOWED_TRACK_STATUSES = new Set([
   'done',
 ]);
 
+const MAX_SSE_EMBED_BYTES = 24 * 1024;
+
+function embeddableMessage(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  try {
+    return JSON.stringify(msg).length <= MAX_SSE_EMBED_BYTES ? msg : null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildMessageChangeEvent(groupId, sent) {
+  if (!sent || sent.deduplicated) return null;
+  const kind = sent.autoCheckpointBlocker
+    ? 'blocker'
+    : (sent.message?.type === 'blocker' ? 'blocker' : 'message');
+  const embedded = embeddableMessage(sent.message);
+  const embeddedExtra = sent.autoCheckpointBlocker ? embeddableMessage(sent.autoCheckpointBlocker) : null;
+  const latestMessageId = Math.max(
+    Number(sent.message?.id || 0),
+    Number(sent.autoCheckpointBlocker?.id || 0),
+  );
+  return {
+    groupId,
+    kind,
+    ...(latestMessageId > 0 ? { latestMessageId } : {}),
+    ...(embedded ? { message: embedded } : { messageTruncated: Boolean(sent.message) }),
+    ...(embeddedExtra ? { extraMessage: embeddedExtra } : {}),
+  };
+}
+
+export function buildBlockerResolveChangeEvent(groupId, resolved) {
+  if (!resolved) return null;
+  const kind = resolved.blocker?.blockerStatus === 'open' ? 'blocker_held' : 'blocker_resolved';
+  const blocker = embeddableMessage(resolved.blocker);
+  const decisionMessage = embeddableMessage(resolved.decisionMessage);
+  const latestMessageId = Math.max(
+    Number(resolved.blocker?.id || 0),
+    Number(resolved.decisionMessage?.id || 0),
+  );
+  return {
+    groupId,
+    kind,
+    ...(latestMessageId > 0 ? { latestMessageId } : {}),
+    ...(blocker ? { updatedBlocker: blocker } : {}),
+    ...(decisionMessage ? { message: decisionMessage } : {}),
+  };
+}
+
 function toolError(status, message, extra = {}) {
   return Object.assign(new Error(message), { status, ...extra });
 }
@@ -323,7 +372,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       return {
         status: sent.deduplicated ? 200 : 201,
         result: sent,
-        changed: sent.deduplicated ? null : { groupId: group.meta.id, kind: sent.autoCheckpointBlocker ? 'blocker' : 'message' },
+        changed: buildMessageChangeEvent(group.meta.id, sent),
       };
     },
   },
@@ -370,7 +419,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       return {
         status: 201,
         result: sent,
-        changed: { groupId: group.meta.id, kind: 'blocker' },
+        changed: buildMessageChangeEvent(group.meta.id, sent),
       };
     },
   },
@@ -421,10 +470,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       });
       return {
         result: resolved,
-        changed: {
-          groupId: group.meta.id,
-          kind: resolved.blocker?.blockerStatus === 'open' ? 'blocker_held' : 'blocker_resolved',
-        },
+        changed: buildBlockerResolveChangeEvent(group.meta.id, resolved),
       };
     },
   },
@@ -489,7 +535,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       return {
         status: 201,
         result: sent,
-        changed: { groupId: group.meta.id, kind: sent.autoCheckpointBlocker ? 'blocker' : 'message' },
+        changed: buildMessageChangeEvent(group.meta.id, sent),
       };
     },
   },
@@ -541,7 +587,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       return {
         status: 201,
         result: sent,
-        changed: { groupId: group.meta.id, kind: sent.autoCheckpointBlocker ? 'blocker' : 'message' },
+        changed: buildMessageChangeEvent(group.meta.id, sent),
       };
     },
   },

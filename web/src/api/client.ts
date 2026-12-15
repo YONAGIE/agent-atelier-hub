@@ -31,6 +31,17 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      (('name' in err && (err as { name?: unknown }).name === 'AbortError') ||
+        ('code' in err && (err as { code?: unknown }).code === 20)),
+  );
+}
+
+const DEFAULT_TIMEOUT_MS = 12_000;
+
 export function apiPrefix(remoteHubId?: string | null): string {
   return remoteHubId ? `/api/remotes/${encodeURIComponent(remoteHubId)}` : '';
 }
@@ -51,6 +62,7 @@ async function requestJson<T>(
     body?: unknown;
     remoteHubId?: string | null;
     signal?: AbortSignal;
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
   const rawMethod = opts.method || 'GET';
@@ -70,13 +82,44 @@ async function requestJson<T>(
   }
 
   const url = `${apiPrefix(opts.remoteHubId)}${path}`;
-  const res = await fetch(url, {
-    method: fetchMethod,
-    headers,
-    body: bodyStr,
-    credentials: 'same-origin',
-    signal: opts.signal,
-  });
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      controller.abort();
+    } else {
+      opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: fetchMethod,
+      headers,
+      body: bodyStr,
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut && !opts.signal?.aborted) {
+      throw new ApiError(408, '网络请求超时，请检查网络或点击重试');
+    }
+    throw err;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+    if (opts.signal) opts.signal.removeEventListener('abort', onExternalAbort);
+  }
 
   const text = await res.text();
   let data: unknown = null;
@@ -208,12 +251,12 @@ export const api = {
     ),
 
   // ===== Groups =====
-  listGroups: (remoteHubId?: string | null) =>
+  listGroups: (remoteHubId?: string | null, opts?: { signal?: AbortSignal; timeoutMs?: number }) =>
     requestJson<{
       groups: GroupSummary[];
       roles?: Record<string, RoleMeta>;
       taskStates?: Record<string, TaskStateMeta>;
-    }>('/api/groups', { remoteHubId }),
+    }>('/api/groups', { remoteHubId, signal: opts?.signal, timeoutMs: opts?.timeoutMs }),
 
   createGroup: (
     payload: {
@@ -234,7 +277,14 @@ export const api = {
   getGroup: (
     groupId: string,
     remoteHubId?: string | null,
-    opts?: { limit?: number; afterId?: number; beforeId?: number; lite?: boolean },
+    opts?: {
+      limit?: number;
+      afterId?: number;
+      beforeId?: number;
+      lite?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
   ) => {
     const qs = new URLSearchParams();
     if (opts?.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
@@ -242,7 +292,11 @@ export const api = {
     if (opts?.beforeId && opts.beforeId > 0) qs.set('beforeId', String(opts.beforeId));
     if (opts?.lite) qs.set('lite', '1');
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return requestJson<GroupDetail>(`/api/groups/${encodeURIComponent(groupId)}${suffix}`, { remoteHubId });
+    return requestJson<GroupDetail>(`/api/groups/${encodeURIComponent(groupId)}${suffix}`, {
+      remoteHubId,
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+    });
   },
 
   updateGroupMeta: (
@@ -371,6 +425,7 @@ export const api = {
       method: 'POST',
       body: payload,
       remoteHubId,
+      timeoutMs: 60_000,
     }),
 
   // ===== Members & Sessions =====
@@ -529,12 +584,26 @@ export const api = {
   resolveSyncConflict: (payload: {
     action: 'overwrite_remote' | 'overwrite_local' | 'keep_local_paused';
     snapshotToken: string;
-  }) => requestJson<{ ok: boolean; status: SyncStatusData }>('/api/sync/resolve-conflict', { method: 'POST', body: payload }),
+  }) =>
+    requestJson<{ ok: boolean; status: SyncStatusData }>('/api/sync/resolve-conflict', {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 60_000,
+    }),
 
-  triggerSyncPush: () => requestJson<{ result: unknown; status: SyncStatusData }>('/api/sync', { method: 'POST', body: {} }),
+  triggerSyncPush: () =>
+    requestJson<{ result: unknown; status: SyncStatusData }>('/api/sync', {
+      method: 'POST',
+      body: {},
+      timeoutMs: 60_000,
+    }),
 
   triggerSyncPull: () =>
-    requestJson<{ result: unknown; status: SyncStatusData }>('/api/sync/pull', { method: 'POST', body: {} }),
+    requestJson<{ result: unknown; status: SyncStatusData }>('/api/sync/pull', {
+      method: 'POST',
+      body: {},
+      timeoutMs: 60_000,
+    }),
 
   updateSyncConfig: (maxRetries: number) =>
     requestJson<{ ok: boolean; status: SyncStatusData }>('/api/sync/config', {

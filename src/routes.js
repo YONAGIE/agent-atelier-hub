@@ -1,6 +1,12 @@
 import { webcrypto } from 'node:crypto';
 import { hashPassword, verifyPassword, normalizeUsername, validatePassword, randomCode } from './auth-crypto.js';
-import { buildToolActor, listToolsForActor, executeRegisteredTool } from './tool-registry.js';
+import {
+  buildToolActor,
+  listToolsForActor,
+  executeRegisteredTool,
+  buildMessageChangeEvent,
+  buildBlockerResolveChangeEvent,
+} from './tool-registry.js';
 
 const cryptoApi = globalThis.crypto || webcrypto;
 const SECURE_OWNER_COOKIE = '__Host-hub_owner_token';
@@ -1228,7 +1234,7 @@ async function handleRequest(request, env, service) {
           });
       }
       const groups = filtered.map((g) => {
-        const full = hub.getGroup(g.id);
+        const full = hub.getGroupReadOnly ? hub.getGroupReadOnly(g.id) : hub.getGroup(g.id);
         const liveMembers = service.overlayHumanPresence(g.id, full?.members || []);
         const onlineCount = liveMembers.filter((m) => m.status === 'online' || m.status === 'working').length;
         const viewerId = g.myMemberId;
@@ -1296,7 +1302,7 @@ async function handleRequest(request, env, service) {
   let myAccountId = accountObj?.accountId || null;
   if (legacyOwner) {
     const legacyInfo = await service.run((hub) => {
-      const g = hub.getGroup(groupId);
+      const g = hub.getGroupMetaAndMembers ? hub.getGroupMetaAndMembers(groupId) : hub.getGroup(groupId);
       const ownerAcc = hub.getOwnerAccount();
       return {
         member: g?.members?.find((m) => m.memberId === 'owner') || null,
@@ -1308,10 +1314,14 @@ async function handleRequest(request, env, service) {
     isGroupOwner = true;
   } else if (accountObj) {
     const membership = await service.run((hub) => {
-      const g = hub.getGroup(groupId);
+      const g = hub.getGroupMetaAndMembers ? hub.getGroupMetaAndMembers(groupId) : hub.getGroup(groupId);
       if (!g) return { missingGroup: true, member: null, isGroupOwner: false };
-      const mem = hub.findAccountMembership(groupId, accountObj.accountId);
       const grpOwner = hub.isGroupOwnerAccount(g, accountObj.accountId);
+      const mem = grpOwner
+        ? (g.members.find((m) => m.memberId === 'owner')
+          || g.members.find((m) => m.accountId === accountObj.accountId && (m.isHuman || m.clientType === 'human'))
+          || null)
+        : (g.members.find((m) => m.accountId === accountObj.accountId && (m.isHuman || m.clientType === 'human')) || null);
       return { missingGroup: false, member: mem, isGroupOwner: grpOwner };
     });
     if (!membership.missingGroup && !membership.member) {
@@ -1321,7 +1331,7 @@ async function handleRequest(request, env, service) {
     isGroupOwner = Boolean(membership.isGroupOwner);
   } else if (humanSession) {
     groupViewerMember = await service.run((hub) => {
-      const g = hub.getGroup(groupId);
+      const g = hub.getGroupMetaAndMembers ? hub.getGroupMetaAndMembers(groupId) : hub.getGroup(groupId);
       return g?.members?.find((m) => m.memberId === humanSession.memberId) || null;
     });
     if (!groupViewerMember) throw new RouteError(403, '无权访问该群组（你已被移出）');
@@ -1477,7 +1487,8 @@ async function handleRequest(request, env, service) {
 
   if (method === 'GET' && (sub === '' || sub === 'state')) {
     return json(200, await service.run((hub) => {
-      const group = requireGroup(hub, groupId);
+      const group = hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId);
+      if (!group) throw new RouteError(404, `群组不存在: ${groupId}`);
       const openBlockers = group.messages.filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
       if (sub === '') {
         const liveMembers = hub.enrichMembersWithOwnership(group, service.overlayHumanPresence(groupId, group.members));
@@ -1831,7 +1842,7 @@ async function handleRequest(request, env, service) {
         throw new RouteError(403, '主线互斥拦截：只能提交或验收自己所属的主线');
       }
       return hub.sendMessage(groupId, { ...body, memberId, turnId });
-    }, { changed: (data) => (data.deduplicated ? null : ({ groupId, kind: data.autoCheckpointBlocker ? 'blocker' : 'message' })) });
+    }, { changed: (data) => buildMessageChangeEvent(groupId, data) });
     return json(result.deduplicated ? 200 : 201, result);
   }
   const redispatchRoute = /^messages\/(\d+)\/redispatch$/.exec(sub);
@@ -1845,7 +1856,7 @@ async function handleRequest(request, env, service) {
       targetMemberId: body.targetMemberId || null,
       note: body.note || '',
       turnId,
-    }), { changed: (data) => ({ groupId, kind: data.autoCheckpointBlocker ? 'blocker' : 'message' }) });
+    }), { changed: (data) => buildMessageChangeEvent(groupId, data) });
     return json(201, result);
   }
   const blockerRoute = /^blockers\/(\d+)\/resolve$/.exec(sub);
@@ -1854,7 +1865,7 @@ async function handleRequest(request, env, service) {
     const body = await readJson(request);
     const result = await service.run((hub) => hub.resolveBlocker(groupId, Number(blockerRoute[1]), {
       ...body, resolvedBy: myHumanMemberId || 'owner',
-    }), { changed: (out) => ({ groupId, kind: out.blocker.blockerStatus === 'open' ? 'blocker_held' : 'blocker_resolved' }) });
+    }), { changed: (out) => buildBlockerResolveChangeEvent(groupId, out) });
     return json(200, result);
   }
 

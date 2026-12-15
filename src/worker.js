@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { posix } from 'node:path';
 import core from '../hub-core.js';
 import { createSyncProvider, listSyncDrivers, normalizeSyncRetries } from './sync-provider.js';
-import { createSchema, first, SqlFiles } from './storage.js';
+import { createSchema, createFileCache, first, SqlFiles } from './storage.js';
 import { routeRequest, buildSkillMarkdown } from './routes.js';
 
 const RESTORE_BATCH = 20;
@@ -22,6 +22,7 @@ export class HubRoomDO extends DurableObject {
     this.waiters = new Set();
     this.humanPresence = new Map();
     this.bridgeRegistry = new core.BridgeTelemetryRegistry();
+    this.liveCache = createFileCache();
     this.syncProvider = createSyncProvider(env);
     this.github = this.syncProvider;
     this.local = env.HUB_LOCAL_TEST === '1';
@@ -48,8 +49,17 @@ export class HubRoomDO extends DurableObject {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, JSON.stringify(value));
   }
 
+  invalidateLiveCache() {
+    this.liveCache?.clear();
+  }
+
   hub(scope = 'live') {
-    const fs = new SqlFiles(this.sql, scope, scope === 'live' && !this.local && this.syncProvider.enabled);
+    const fs = new SqlFiles(
+      this.sql,
+      scope,
+      scope === 'live' && !this.local && this.syncProvider.enabled,
+      scope === 'live' ? this.liveCache : null,
+    );
     return core.createHub({ fs, path: posix, dataDir: '/data' });
   }
 
@@ -160,6 +170,7 @@ export class HubRoomDO extends DurableObject {
             if (!localHasData) {
               this.sql.exec("DELETE FROM files WHERE scope = 'live'");
               this.sql.exec("DELETE FROM chunks WHERE scope = 'live'");
+              this.invalidateLiveCache();
             }
             this.setMeta('ready', true);
             this.setMeta('emptyRemote', true);
@@ -211,6 +222,7 @@ export class HubRoomDO extends DurableObject {
         this.setMeta('lastPullAt', new Date().toISOString());
         this.setMeta('lastError', null);
       });
+      this.invalidateLiveCache();
       this.broadcast({ groupId: '*', kind: 'github_pulled' });
       return { restored: true, emptyRemote: false, remaining: 0 };
     } catch (error) {
@@ -258,7 +270,7 @@ export class HubRoomDO extends DurableObject {
         batch.push(row);
         total += row.size;
       }
-      const live = new SqlFiles(this.sql, 'live');
+      const live = new SqlFiles(this.sql, 'live', true, this.liveCache);
       const payload = batch.map((row) => ({
         path: row.path,
         bytes: (row.deleted || !row.live_path) ? null : live.readFileSync(row.path),
@@ -293,14 +305,20 @@ export class HubRoomDO extends DurableObject {
       }
     }
     let result;
-    this.ctx.storage.transactionSync(() => {
-      result = operation(this.hub());
-      if (memberClaim) {
-        const { groupId, memberId, tokenHash } = memberClaim(result);
-        this.sql.exec(`INSERT INTO member_tokens(group_id, member_id, token) VALUES (?, ?, ?)
-          ON CONFLICT(group_id, member_id) DO UPDATE SET token = excluded.token`, groupId, memberId, tokenHash);
-      }
-    });
+    try {
+      this.ctx.storage.transactionSync(() => {
+        result = operation(this.hub());
+        if (memberClaim) {
+          const { groupId, memberId, tokenHash } = memberClaim(result);
+          this.sql.exec(`INSERT INTO member_tokens(group_id, member_id, token) VALUES (?, ?, ?)
+            ON CONFLICT(group_id, member_id) DO UPDATE SET token = excluded.token`, groupId, memberId, tokenHash);
+        }
+      });
+    } catch (err) {
+      // If transactionSync aborted/rolled back after partial writes, clear RAM cache to keep 100% SQLite parity
+      this.invalidateLiveCache();
+      throw err;
+    }
     if (changed) {
       const event = typeof changed === 'function' ? changed(result) : changed;
       if (event) this.broadcast(event);
@@ -312,7 +330,7 @@ export class HubRoomDO extends DurableObject {
   }
 
   readAttachment(found) {
-    return new SqlFiles(this.sql, 'live').readFileSync(found.fullPath);
+    return new SqlFiles(this.sql, 'live', true, this.liveCache).readFileSync(found.fullPath);
   }
 
   hasMember(groupId, memberId, tokenHash) {
@@ -1007,7 +1025,7 @@ export class HubRoomDO extends DurableObject {
     ]);
     let recordedBridgeWait = false;
     const readNew = async () => this.run((hub) => {
-      const g = hub.getGroup(groupId);
+      const g = hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId);
       if (!g) {
         return { revoked: true, dissolved: true, hasNew: false, reason: '群主已解散该群组，请停止监听并退出后台进程', messages: [], lastMessageId: sinceId };
       }

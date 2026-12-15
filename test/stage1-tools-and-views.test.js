@@ -904,6 +904,87 @@ test('Stage 1: Unified Tool Registry, RBAC filtering & 403 guards, currentTask, 
     assert.equal(swRes.status, 200);
     assert.equal(icon192Res.status, 200);
     assert.equal(icon512Res.status, 200);
+
+    // 14. Zero-RTT SSE push: hub_update frames embed message & blocker payloads directly
+    const sseAbort = new AbortController();
+    const sseEvents = [];
+    const sseRes = await fetch(`${baseUrl}/api/events`, {
+      headers: { Cookie: cookie },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const sseReader = sseRes.body.getReader();
+    const sseDecoder = new TextDecoder();
+    let sseBuf = '';
+    const pumpSse = (async () => {
+      try {
+        for (;;) {
+          const { done, value } = await sseReader.read();
+          if (done) break;
+          sseBuf += sseDecoder.decode(value, { stream: true });
+          let sep;
+          while ((sep = sseBuf.indexOf('\n\n')) >= 0) {
+            const rawFrame = sseBuf.slice(0, sep);
+            sseBuf = sseBuf.slice(sep + 2);
+            const dataLine = rawFrame.split('\n').find((l) => l.startsWith('data: '));
+            if (dataLine) {
+              try {
+                sseEvents.push(JSON.parse(dataLine.slice(6)));
+              } catch {}
+            }
+          }
+        }
+      } catch {
+        // Expected on abort
+      }
+    })();
+
+    const waitForEvent = async (pred, timeoutMs = 4000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const hit = sseEvents.find(pred);
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return null;
+    };
+
+    try {
+      const sseMsgRes = await uWorkerApi(`${uPath}/tools/hub_send_message`, {
+        method: 'POST',
+        body: JSON.stringify({ content: 'SSE 零往返直推验收消息', clientMessageId: 'sse_zero_rtt_001' }),
+      });
+      assert.equal(sseMsgRes.status, 201);
+      const pushedMsgId = sseMsgRes.data.result.message.id;
+      const msgEv = await waitForEvent((e) => e.groupId === uGid && e.kind === 'message' && e.message?.id === pushedMsgId);
+      assert.ok(msgEv, 'SSE hub_update embeds message payload directly');
+      assert.equal(msgEv.message.content, 'SSE 零往返直推验收消息');
+      assert.equal(msgEv.message.clientMessageId, 'sse_zero_rtt_001');
+      assert.equal(msgEv.latestMessageId, pushedMsgId);
+
+      // Blocker raise + resolve also embed updatedBlocker & decision message in SSE
+      const sseBlkRes = await uWorkerApi(`${uPath}/tools/hub_raise_blocker`, {
+        method: 'POST',
+        body: JSON.stringify({ content: 'SSE 拍板直推验证卡点', options: ['同意', '延后'] }),
+      });
+      assert.equal(sseBlkRes.status, 201);
+      const sseBlkId = sseBlkRes.data.result.message.id;
+      const blkEv = await waitForEvent((e) => e.groupId === uGid && e.kind === 'blocker' && e.message?.id === sseBlkId);
+      assert.ok(blkEv, 'SSE hub_update embeds blocker message directly');
+
+      const sseResolveRes = await ownerApi(`${uPath}/tools/hub_resolve_blocker`, {
+        method: 'POST',
+        body: JSON.stringify({ blockerId: sseBlkId, action: 'resolve', decisionText: '同意并直推' }),
+      });
+      assert.equal(sseResolveRes.status, 200);
+      const resEv = await waitForEvent((e) => e.groupId === uGid && e.kind === 'blocker_resolved' && e.updatedBlocker?.id === sseBlkId);
+      assert.ok(resEv, 'SSE hub_update embeds resolved blocker & decision message');
+      assert.equal(resEv.updatedBlocker.blockerStatus, 'resolved');
+      assert.equal(resEv.message?.type, 'decision');
+    } finally {
+      sseAbort.abort();
+      await pumpSse;
+    }
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
