@@ -607,14 +607,17 @@ export function App() {
           }
           activeMentionTrackRef.current.maxMsgId = maxId;
           if (newHits.length > 0) {
-            setPendingMentions((prev) => {
-              const seenIds = new Set(prev.map((item) => item.msg.id));
-              const mergedHits = [...prev];
-              for (const h of newHits) {
-                if (!seenIds.has(h.msg.id)) mergedHits.push(h);
-              }
-              return mergedHits;
-            });
+            // Only show top MentionBanner if user is scrolled up or tab is hidden (if already at bottom looking at chat, user sees it directly!)
+            if (document.hidden || !isNearBottomRef.current) {
+              setPendingMentions((prev) => {
+                const seenIds = new Set(prev.map((item) => item.msg.id));
+                const mergedHits = [...prev];
+                for (const h of newHits) {
+                  if (!seenIds.has(h.msg.id)) mergedHits.push(h);
+                }
+                return mergedHits;
+              });
+            }
             if (uiPrefsRef.current.soundNotify) playMentionChime();
             const newest = newHits[newHits.length - 1];
             if (document.hidden) {
@@ -787,14 +790,16 @@ export function App() {
           maxMsgId: Math.max(activeMentionTrackRef.current.maxMsgId, maxId),
         };
         if (newHits.length > 0) {
-          setPendingMentions((prev) => {
-            const seen = new Set(prev.map((item) => item.msg.id));
-            const merged = [...prev];
-            for (const h of newHits) {
-              if (!seen.has(h.msg.id)) merged.push(h);
-            }
-            return merged;
-          });
+          if (document.hidden || !isNearBottomRef.current) {
+            setPendingMentions((prev) => {
+              const seen = new Set(prev.map((item) => item.msg.id));
+              const merged = [...prev];
+              for (const h of newHits) {
+                if (!seen.has(h.msg.id)) merged.push(h);
+              }
+              return merged;
+            });
+          }
           if (uiPrefsRef.current.soundNotify) playMentionChime();
           const newest = newHits[newHits.length - 1];
           if (document.hidden) {
@@ -1317,14 +1322,44 @@ export function App() {
     }
   }, [hiddenOlderCount]);
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior });
-    setUnreadBelowCount(0);
-    setShowScrollBottom(false);
-    isNearBottomRef.current = true;
+  const pruneVisibleMentions = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container || document.hidden) return;
+    const cRect = container.getBoundingClientRect();
+    if (cRect.height <= 0) return;
+    setPendingMentions((prev) => {
+      if (prev.length === 0) return prev;
+      const remaining = prev.filter((item) => {
+        const el = container.querySelector<HTMLElement>(`[data-msg-id="${item.msg.id}"]`);
+        if (!el) return true;
+        const mRect = el.getBoundingClientRect();
+        const isVisibleInViewport = mRect.top < cRect.bottom - 12 && mRect.bottom > cRect.top + 12;
+        return !isVisibleInViewport;
+      });
+      return remaining.length === prev.length ? prev : remaining;
+    });
   }, []);
+
+  useEffect(() => {
+    if (pendingMentions.length === 0) return;
+    const timer = window.setTimeout(() => {
+      requestAnimationFrame(() => pruneVisibleMentions());
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [pendingMentions.length, currentGroup?.meta.id, visibleMessages.length, pruneVisibleMentions]);
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = 'smooth') => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      el.scrollTo({ top: el.scrollHeight, behavior });
+      setUnreadBelowCount(0);
+      setShowScrollBottom(false);
+      isNearBottomRef.current = true;
+      window.setTimeout(() => pruneVisibleMentions(), 160);
+    },
+    [pruneVisibleMentions],
+  );
 
   useEffect(() => {
     const count = visibleMessages.length;
@@ -1348,10 +1383,11 @@ export function App() {
     isNearBottomRef.current = near;
     setShowScrollBottom((prev) => (prev === !near ? prev : !near));
     if (near) setUnreadBelowCount((prev) => (prev === 0 ? prev : 0));
+    pruneVisibleMentions();
     if (el.scrollTop < 80 && hasAnyOlderMessages) {
       void loadOlderMessages();
     }
-  }, [hasAnyOlderMessages, loadOlderMessages]);
+  }, [hasAnyOlderMessages, loadOlderMessages, pruneVisibleMentions]);
 
   // ===== Select Group (0ms L1/L2 SWR Cache + Immediate Visual Transition + Strict Abort Race Guard) =====
   const handleSelectGroup = useCallback(
@@ -1516,6 +1552,7 @@ export function App() {
       setOptimisticMsgs((prev) => [...prev, optimistic]);
       setReplyTo(null);
       setPendingAttachments([]);
+      setPendingMentions([]);
       setSending(true);
       isNearBottomRef.current = true;
       requestAnimationFrame(() => scrollToBottom('smooth'));

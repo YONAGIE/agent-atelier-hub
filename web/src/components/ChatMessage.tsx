@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -247,8 +248,10 @@ export const ChatMessage = React.memo(function ChatMessage({
   const bubbleRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const receiptWrapRef = useRef<HTMLDivElement>(null);
+  const receiptPopoverRef = useRef<HTMLDivElement>(null);
   const [needsCollapse, setNeedsCollapse] = useState(false);
   const [showReceipts, setShowReceipts] = useState(false);
+  const [receiptPos, setReceiptPos] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null);
   const [customDecision, setCustomDecision] = useState('');
   const [resolving, setResolving] = useState(false);
   const [touchPressing, setTouchPressing] = useState(false);
@@ -282,24 +285,48 @@ export const ChatMessage = React.memo(function ChatMessage({
 
   useEffect(() => clearLongPress, []);
 
-  // Dismiss read-receipt popover when clicking anywhere outside or pressing Escape
+  // Dismiss read-receipt popover when clicking anywhere outside, scrolling, or pressing Escape
   useEffect(() => {
     if (!showReceipts) return;
+    const updatePos = () => {
+      const anchor = receiptWrapRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const width = Math.min(228, window.innerWidth - 24);
+      const rawLeft = isMe ? rect.right - width : rect.left;
+      const left = Math.max(12, Math.min(rawLeft, window.innerWidth - width - 12));
+      if (rect.top > 190) {
+        setReceiptPos({ left, bottom: Math.max(12, window.innerHeight - rect.top + 8), width });
+      } else {
+        setReceiptPos({ left, top: Math.min(window.innerHeight - 120, rect.bottom + 8), width });
+      }
+    };
+    updatePos();
     const onPointerDown = (e: PointerEvent) => {
-      if (receiptWrapRef.current && !receiptWrapRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        receiptWrapRef.current &&
+        !receiptWrapRef.current.contains(target) &&
+        (!receiptPopoverRef.current || !receiptPopoverRef.current.contains(target))
+      ) {
         setShowReceipts(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setShowReceipts(false);
     };
+    const onScroll = () => setShowReceipts(false);
     document.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', onScroll, true);
     };
-  }, [showReceipts]);
+  }, [showReceipts, isMe]);
 
   useLayoutEffect(() => {
     const el = bodyRef.current;
@@ -915,31 +942,39 @@ export const ChatMessage = React.memo(function ChatMessage({
               >
                 {readList.length}人已读 · {unreadList.length}人未读
               </button>
-              {showReceipts && (
-                <div
-                  role="dialog"
-                  aria-label="消息已读未读详情"
-                  data-testid="read-receipts-popover"
-                  style={{ boxShadow: 'var(--shadow-popover)' }}
-                  className={cn(
-                    'absolute bottom-full z-40 mb-1.5 w-[216px] max-w-[calc(100vw-28px)] rounded-[14px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]',
-                    isMe ? 'right-0' : 'left-0',
-                  )}
-                >
-                  <div className="font-semibold text-emerald-600 dark:text-emerald-400">
-                    已读 ({readList.length})
-                  </div>
-                  <div className="mt-0.5 text-[var(--text-secondary)]">
-                    {readList.length ? readList.map((m) => m.name).join('、') : '暂无'}
-                  </div>
-                  <div className="mt-2 font-semibold text-[var(--text-tertiary)]">
-                    未读 ({unreadList.length})
-                  </div>
-                  <div className="mt-0.5 text-[var(--text-secondary)]">
-                    {unreadList.length ? unreadList.map((m) => m.name).join('、') : '全员已读'}
-                  </div>
-                </div>
-              )}
+              {showReceipts &&
+                receiptPos &&
+                createPortal(
+                  <div
+                    ref={receiptPopoverRef}
+                    role="dialog"
+                    aria-label="消息已读未读详情"
+                    data-testid="read-receipts-popover"
+                    style={{
+                      position: 'fixed',
+                      left: receiptPos.left,
+                      ...(receiptPos.top !== undefined ? { top: receiptPos.top } : {}),
+                      ...(receiptPos.bottom !== undefined ? { bottom: receiptPos.bottom } : {}),
+                      width: receiptPos.width,
+                      boxShadow: 'var(--shadow-popover)',
+                    }}
+                    className="z-[95] max-h-[42vh] overflow-y-auto rounded-[14px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]"
+                  >
+                    <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+                      已读 ({readList.length})
+                    </div>
+                    <div className="mt-0.5 text-[var(--text-secondary)]">
+                      {readList.length ? readList.map((m) => m.name).join('、') : '暂无'}
+                    </div>
+                    <div className="mt-2 font-semibold text-[var(--text-tertiary)]">
+                      未读 ({unreadList.length})
+                    </div>
+                    <div className="mt-0.5 text-[var(--text-secondary)]">
+                      {unreadList.length ? unreadList.map((m) => m.name).join('、') : '全员已读'}
+                    </div>
+                  </div>,
+                  document.body,
+                )}
             </div>
           )}
         </div>

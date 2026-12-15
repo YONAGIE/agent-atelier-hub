@@ -243,11 +243,9 @@ body,
   -webkit-backdrop-filter: blur(12px) saturate(150%);
 }
 
-/* Layout/paint isolation for smooth 60fps scrolling on long chat histories */
+/* Keep message rows free of paint containment so floating badges/popovers never get clipped */
 .chat-msg-row {
-  contain: layout style;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 92px;
+  position: relative;
 }
 
 /* Signature Apple Liquid Glass Lens (Resting pill -> Crystal Refractive Droplet on press/drag) */
