@@ -1,10 +1,51 @@
 'use strict';
 
 const http = require('node:http');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const { pathToFileURL } = require('node:url');
+
+const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const WS_MAX_INBOUND_BYTES = 64 * 1024;
+
+function encodeWsFrame(opcode, payload) {
+  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload ?? ''), 'utf8');
+  const len = buf.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, buf]);
+}
+
+function writeUpgradeError(socket, status, message) {
+  const reason = status === 401 ? 'Unauthorized' : (status === 403 ? 'Forbidden' : (status === 404 ? 'Not Found' : 'Bad Request'));
+  const body = JSON.stringify({ error: message || reason });
+  try {
+    socket.write(
+      `HTTP/1.1 ${status} ${reason}\r\n`
+      + 'Content-Type: application/json; charset=utf-8\r\n'
+      + `Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n`
+      + 'Connection: close\r\n\r\n'
+      + body,
+    );
+  } catch { /* ignore */ }
+  try { socket.destroy(); } catch { /* ignore */ }
+}
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -54,6 +95,7 @@ async function loadRuntimeModules() {
     ]);
     cachedModules = {
       routeRequest: routesMod.routeRequest,
+      authenticateRealtimeRequest: routesMod.authenticateRealtimeRequest,
       buildSkillMarkdown: routesMod.buildSkillMarkdown,
       NodeHubService: serviceMod.NodeHubService,
     };
@@ -206,7 +248,7 @@ function servePublicFile(pathname, res, extraHeaders = {}) {
 }
 
 async function createHubServer(options = {}) {
-  const { routeRequest, buildSkillMarkdown, NodeHubService } = await loadRuntimeModules();
+  const { routeRequest, authenticateRealtimeRequest, buildSkillMarkdown, NodeHubService } = await loadRuntimeModules();
   const env = { ...process.env, ...(options.env || {}) };
   if (options.ownerPasscode !== undefined) env.OWNER_PASSCODE = options.ownerPasscode;
   if (options.agentApiKey !== undefined) env.AGENT_API_KEY = options.agentApiKey;
@@ -292,6 +334,177 @@ async function createHubServer(options = {}) {
     servePublicFile(urlObj.pathname, res, extraHeaders);
   });
 
+  server.on('upgrade', async (req, socket, head) => {
+    const proto = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+    const host = req.headers.host || `${env.HOST || '127.0.0.1'}:${env.PORT || 3899}`;
+    const origin = `${proto}://${host}`;
+    let urlObj;
+    try {
+      urlObj = new URL(req.url || '/', origin);
+    } catch {
+      writeUpgradeError(socket, 400, 'Invalid request URL');
+      return;
+    }
+    if (urlObj.pathname !== '/api/ws') {
+      writeUpgradeError(socket, 404, 'WebSocket 路径不存在');
+      return;
+    }
+    const upgradeHeader = String(req.headers.upgrade || '').toLowerCase();
+    const wsKey = String(req.headers['sec-websocket-key'] || '').trim();
+    if (upgradeHeader !== 'websocket' || !wsKey) {
+      writeUpgradeError(socket, 400, '缺少有效的 WebSocket 握手头');
+      return;
+    }
+
+    let authCtx;
+    try {
+      const headers = new Headers();
+      for (const [key, val] of Object.entries(req.headers)) {
+        if (val === undefined) continue;
+        if (Array.isArray(val)) {
+          for (const item of val) headers.append(key, item);
+        } else {
+          headers.set(key, val);
+        }
+      }
+      const wsRequest = new Request(urlObj, { method: 'GET', headers });
+      authCtx = await authenticateRealtimeRequest(wsRequest, env, service);
+    } catch (err) {
+      const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 401;
+      writeUpgradeError(socket, status, err?.message || '未认证');
+      return;
+    }
+
+    const accept = crypto.createHash('sha1').update(wsKey + WS_MAGIC_GUID).digest('base64');
+    try {
+      socket.setNoDelay?.(true);
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n'
+        + 'Upgrade: websocket\r\n'
+        + 'Connection: Upgrade\r\n'
+        + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+    } catch {
+      try { socket.destroy(); } catch { /* ignore */ }
+      return;
+    }
+
+    let socketClosed = false;
+    const sendFrame = (opcode, payload) => {
+      if (socketClosed || socket.destroyed || !socket.writable) {
+        throw new Error('WebSocket socket closed');
+      }
+      socket.write(encodeWsFrame(opcode, payload));
+    };
+    const closeSocket = (code = 1000, reason = '') => {
+      if (socketClosed) return;
+      socketClosed = true;
+      try {
+        const reasonBuf = Buffer.from(String(reason || '').slice(0, 120), 'utf8');
+        const closePayload = Buffer.allocUnsafe(2 + reasonBuf.length);
+        closePayload.writeUInt16BE(Number(code) || 1000, 0);
+        reasonBuf.copy(closePayload, 2);
+        if (!socket.destroyed && socket.writable) {
+          socket.write(encodeWsFrame(0x8, closePayload));
+        }
+      } catch { /* ignore */ }
+      try { socket.end(); } catch { /* ignore */ }
+      try { socket.destroy(); } catch { /* ignore */ }
+    };
+
+    const reg = service.registerWebSocketClient({
+      ...authCtx,
+      sendText: (text) => sendFrame(0x1, Buffer.from(String(text), 'utf8')),
+      close: closeSocket,
+    });
+
+    let recvBuf = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+    const processFrames = () => {
+      while (recvBuf.length >= 2) {
+        const firstByte = recvBuf[0];
+        const secondByte = recvBuf[1];
+        const opcode = firstByte & 0x0f;
+        const masked = (secondByte & 0x80) !== 0;
+        let payloadLen = secondByte & 0x7f;
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (recvBuf.length < 4) return;
+          payloadLen = recvBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (recvBuf.length < 10) return;
+          const bigLen = recvBuf.readBigUInt64BE(2);
+          if (bigLen > BigInt(WS_MAX_INBOUND_BYTES)) {
+            reg.unregister();
+            return;
+          }
+          payloadLen = Number(bigLen);
+          offset = 10;
+        }
+        if (payloadLen > WS_MAX_INBOUND_BYTES) {
+          reg.unregister();
+          return;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (recvBuf.length < offset + maskLen + payloadLen) return;
+        const maskKey = masked ? recvBuf.subarray(offset, offset + 4) : null;
+        offset += maskLen;
+        const payload = Buffer.from(recvBuf.subarray(offset, offset + payloadLen));
+        recvBuf = recvBuf.subarray(offset + payloadLen);
+        if (maskKey) {
+          for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i & 3];
+        }
+
+        if (opcode === 0x8) {
+          reg.unregister();
+          return;
+        }
+        if (opcode === 0x9) {
+          if (!reg.touch()) return;
+          try { sendFrame(0xA, payload); } catch { reg.unregister(); return; }
+          continue;
+        }
+        if (opcode === 0xA) {
+          reg.touch();
+          continue;
+        }
+        if (opcode === 0x1) {
+          if (!reg.touch()) return;
+          const text = payload.toString('utf8');
+          if (text === 'ping') {
+            try { sendFrame(0x1, Buffer.from('pong', 'utf8')); } catch { reg.unregister(); return; }
+          } else if (text.startsWith('{')) {
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed?.type === 'ping' || parsed?.kind === 'ping') {
+                sendFrame(0x1, Buffer.from(JSON.stringify({ kind: 'pong', ts: new Date().toISOString() }), 'utf8'));
+              }
+            } catch { /* ignore */ }
+          }
+        }
+      }
+    };
+
+    if (recvBuf.length > 0) processFrames();
+    socket.on('data', (chunk) => {
+      if (socketClosed) return;
+      recvBuf = recvBuf.length > 0 ? Buffer.concat([recvBuf, chunk]) : chunk;
+      if (recvBuf.length > WS_MAX_INBOUND_BYTES * 2) {
+        reg.unregister();
+        return;
+      }
+      processFrames();
+    });
+    socket.on('close', () => reg.unregister());
+    socket.on('end', () => reg.unregister());
+    socket.on('error', () => reg.unregister());
+  });
+
+  const origClose = server.close.bind(server);
+  server.close = (cb) => {
+    service.dispose();
+    return origClose(cb);
+  };
   server.on('close', () => {
     service.dispose();
   });

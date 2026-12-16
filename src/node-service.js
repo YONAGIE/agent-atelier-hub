@@ -526,8 +526,10 @@ export class NodeHubService {
     this.runtimeStatePath = path.join(this.dataDir, '.hub-runtime.json');
     this.syncStatePath = path.join(this.dataDir, SYNC_STATE_FILENAME);
     this.clients = new Set();
+    this.wsClients = new Set();
     this.waiters = new Set();
     this.humanPresence = new Map();
+    this.liveActivities = new Map();
     this.bridgeRegistry = new core.BridgeTelemetryRegistry();
     this.bridgeScriptPath = bridgeScriptPath
       ? path.resolve(bridgeScriptPath)
@@ -2325,6 +2327,11 @@ export class NodeHubService {
         if (predicate(client)) client.close();
       } catch { /* ignore */ }
     }
+    for (const client of [...this.wsClients]) {
+      try {
+        if (predicate(client)) client.close(4001, 'session_revoked');
+      } catch { /* ignore */ }
+    }
   }
 
   isClientSessionActive(client) {
@@ -2373,14 +2380,27 @@ export class NodeHubService {
   }
 
   broadcast(change) {
-    const data = encoder.encode('event: hub_update\ndata: ' + JSON.stringify({ ...change, ts: new Date().toISOString() }) + '\n\n');
-    for (const client of [...this.clients]) {
-      if (!this.canClientReceiveEvent(client, change)) continue;
-      try {
-        if (client.controller.desiredSize <= 0) client.close();
-        else client.controller.enqueue(data);
-      } catch {
-        client.close();
+    const payloadJson = JSON.stringify({ ...change, ts: new Date().toISOString() });
+    if (this.clients.size > 0) {
+      const data = encoder.encode('event: hub_update\ndata: ' + payloadJson + '\n\n');
+      for (const client of [...this.clients]) {
+        if (!this.canClientReceiveEvent(client, change)) continue;
+        try {
+          if (client.controller.desiredSize <= 0) client.close();
+          else client.controller.enqueue(data);
+        } catch {
+          client.close();
+        }
+      }
+    }
+    if (this.wsClients.size > 0) {
+      for (const client of [...this.wsClients]) {
+        if (!this.canClientReceiveEvent(client, change)) continue;
+        try {
+          client.sendText(payloadJson);
+        } catch {
+          client.close(1011, 'send_failed');
+        }
       }
     }
     const wakeKinds = [
@@ -2396,6 +2416,92 @@ export class NodeHubService {
         }
       }
     }
+  }
+
+  setLiveActivity(groupId, memberId, info = {}) {
+    if (!groupId || !memberId) return null;
+    const now = Date.now();
+    const phaseRaw = String(info.phase || 'thinking').trim().toLowerCase();
+    const phase = ['thinking', 'tool', 'streaming', 'idle'].includes(phaseRaw) ? phaseRaw : 'thinking';
+    const key = `${groupId}:${memberId}`;
+    if (phase === 'idle') {
+      const existed = this.liveActivities.delete(key);
+      const cleared = {
+        groupId,
+        memberId,
+        phase: 'idle',
+        active: false,
+        updatedAt: new Date(now).toISOString(),
+      };
+      if (existed || info.forceBroadcast) {
+        this.broadcast({ groupId, kind: 'agent_activity', activity: cleared });
+      }
+      return cleared;
+    }
+    const ttlMs = Math.max(5_000, Math.min(90_000, Number(info.ttlMs) || 45_000));
+    const item = {
+      groupId,
+      memberId,
+      memberName: String(info.memberName || '').trim().slice(0, 64),
+      memberAvatar: info.memberAvatar || null,
+      trackId: info.trackId ? String(info.trackId).slice(0, 64) : null,
+      phase,
+      active: true,
+      text: String(info.text || '').replace(/\r/g, '').trim().slice(0, 200),
+      toolName: info.toolName ? String(info.toolName).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 64) : null,
+      preview: info.preview ? String(info.preview).replace(/\r/g, '').trim().slice(0, 600) : '',
+      updatedAt: new Date(now).toISOString(),
+      expiresAt: now + ttlMs,
+    };
+    this.liveActivities.set(key, item);
+    this.broadcast({ groupId, kind: 'agent_activity', activity: item });
+    return item;
+  }
+
+  clearLiveActivity(groupId, memberId) {
+    if (!groupId || !memberId) return false;
+    const key = `${groupId}:${memberId}`;
+    const existed = this.liveActivities.delete(key);
+    if (existed) {
+      this.broadcast({
+        groupId,
+        kind: 'agent_activity',
+        activity: {
+          groupId,
+          memberId,
+          phase: 'idle',
+          active: false,
+          updatedAt: new Date().toISOString(),
+        },
+      });
+    }
+    return existed;
+  }
+
+  clearGroupLiveActivities(groupId) {
+    if (!groupId) return;
+    const prefix = `${groupId}:`;
+    for (const k of [...this.liveActivities.keys()]) {
+      if (k.startsWith(prefix)) this.liveActivities.delete(k);
+    }
+  }
+
+  listLiveActivities(groupId) {
+    if (!groupId || this.liveActivities.size === 0) return [];
+    const now = Date.now();
+    const prefix = `${groupId}:`;
+    const out = [];
+    for (const [k, item] of this.liveActivities.entries()) {
+      if (item.expiresAt <= now) {
+        this.liveActivities.delete(k);
+        continue;
+      }
+      if (k.startsWith(prefix)) {
+        out.push(item);
+      }
+    }
+    out.sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt)));
+    return out;
   }
 
   getLatestBridgeVersion() {
@@ -2571,6 +2677,10 @@ export class NodeHubService {
       if (memberId === 'owner' && c.memberId === 'owner') return true;
       if (memberId !== 'owner' && c.memberId === memberId && (c.groupId === groupId || c.groupId === '*')) return true;
     }
+    for (const c of this.wsClients) {
+      if (memberId === 'owner' && c.memberId === 'owner') return true;
+      if (memberId !== 'owner' && c.memberId === memberId && (c.groupId === groupId || c.groupId === '*')) return true;
+    }
     return false;
   }
 
@@ -2611,6 +2721,58 @@ export class NodeHubService {
         bridge: this.bridgeRegistry.getMemberBridgeView(groupId, m, { latestVersion }),
       };
     });
+  }
+
+  registerWebSocketClient({
+    sendText,
+    close,
+    memberId = null,
+    groupId = null,
+    isOwner = false,
+    accountId = null,
+    sessionType = null,
+    sessionTokenHash = null,
+  } = {}) {
+    let closed = false;
+    const client = {
+      sendText,
+      memberId: memberId || null,
+      groupId: groupId || '*',
+      isOwner: Boolean(isOwner),
+      accountId: accountId || null,
+      sessionType: sessionType || null,
+      sessionTokenHash: sessionTokenHash || null,
+      close: (code = 1000, reason = '') => {
+        if (closed) return;
+        closed = true;
+        this.wsClients.delete(client);
+        try { close?.(code, reason); } catch { /* ignore */ }
+        if (client.memberId && !this.hasActiveSse(client.groupId, client.memberId)) {
+          this.clearHumanPresence(client.groupId, client.memberId);
+        }
+      },
+    };
+    this.wsClients.add(client);
+    if (client.memberId) this.touchHumanPresence(client.groupId, client.memberId);
+    try {
+      sendText(JSON.stringify({ kind: 'connected', ok: true, transport: 'ws' }));
+    } catch {
+      client.close(1011, 'init_failed');
+    }
+    return {
+      client,
+      touch: () => {
+        if (!this.isClientSessionActive(client)) {
+          client.close(4001, 'session_expired');
+          return false;
+        }
+        if (client.memberId) {
+          this.humanPresence.set(this.presenceKey(client.groupId, client.memberId), Date.now());
+        }
+        return true;
+      },
+      unregister: () => client.close(1000, 'closed'),
+    };
   }
 
   events(request, { memberId = null, groupId = null, isOwner = false, accountId = null, sessionType = null, sessionTokenHash = null } = {}) {
@@ -2662,6 +2824,7 @@ export class NodeHubService {
       this.syncTimer = null;
     }
     for (const c of [...this.clients]) c.close();
+    for (const c of [...this.wsClients]) c.close(1001, 'server_shutdown');
     for (const w of [...this.waiters]) w.wake('shutdown');
   }
 }

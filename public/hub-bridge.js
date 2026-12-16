@@ -19,7 +19,7 @@ const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 const { StringDecoder } = require('string_decoder');
 
-const BRIDGE_VERSION = '2.4.3';
+const BRIDGE_VERSION = '2.5.0';
 const ATTACHMENT_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024;
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const AUTO_UPDATE_BACKOFF_MS = [60_000, 300_000, 900_000];
@@ -88,6 +88,7 @@ function redactText(text, secrets) {
 function createStreamRedactor(secrets, onSafeText) {
   const list = normalizeSecrets(secrets);
   const holdback = list.length ? Math.max(0, list[0].length - 1) : 0;
+  const secretsSingleLine = list.every((s) => !s.includes('\n') && !s.includes('\r'));
   let pending = '';
   return {
     push(chunk) {
@@ -97,6 +98,13 @@ function createStreamRedactor(secrets, onSafeText) {
         if (pending) onSafeText(pending);
         pending = '';
         return;
+      }
+      if (secretsSingleLine) {
+        const lastNl = pending.lastIndexOf('\n');
+        if (lastNl >= 0) {
+          onSafeText(pending.slice(0, lastNl + 1));
+          pending = pending.slice(lastNl + 1);
+        }
       }
       if (pending.length > holdback) {
         const safeLen = pending.length - holdback;
@@ -140,6 +148,10 @@ function parseArgs(argv) {
     rpcOut: '',
     rpcDeliverableKind: '',
     rpcPurpose: '',
+    rpcPhase: '',
+    rpcText: '',
+    rpcToolName: '',
+    rpcPreview: '',
     rpcStdin: false,
     wakeCmd: '',
     wakeArgs: [],
@@ -191,6 +203,10 @@ function parseArgs(argv) {
     else if ((k === '--out' || k === '--save-path' || k === '--path') && v !== undefined) { out.rpcOut = v.trim(); i++; }
     else if (k === '--deliverable-kind' && v) { out.rpcDeliverableKind = v.trim().toLowerCase(); i++; }
     else if (k === '--purpose' && v !== undefined) { out.rpcPurpose = v; i++; }
+    else if (k === '--phase' && v) { out.rpcPhase = v.trim().toLowerCase(); i++; }
+    else if (k === '--text' && v !== undefined) { out.rpcText = v; i++; }
+    else if (k === '--tool-name' && v !== undefined) { out.rpcToolName = v.trim(); i++; }
+    else if (k === '--preview' && v !== undefined) { out.rpcPreview = v; i++; }
     else if (k === '--stdin') { out.rpcStdin = true; }
     else if (k === '--wake-cmd' && v) { out.wakeCmd = v; i++; }
     else if (k === '--wake-arg' && v !== undefined) { out.wakeArgs.push(v); i++; }
@@ -924,6 +940,10 @@ async function runDesktopRpcClient(opts) {
     savePath: opts.rpcOut || '',
     deliverableKind: opts.rpcDeliverableKind || '',
     purpose: opts.rpcPurpose || '',
+    phase: opts.rpcPhase || '',
+    text: opts.rpcText || '',
+    toolName: opts.rpcToolName || '',
+    preview: opts.rpcPreview || '',
   };
   if (opts.rpcJson) {
     try {
@@ -1004,7 +1024,7 @@ function buildDesktopWakePrompt(opts, turn) {
     ...(unlimitedLine ? [unlimitedLine] : []),
     '按顺序用下方单文件桌面管道命令与 Hub 交互（凭证保存在桥接内存中，禁止读取或输出凭证）：',
     `1. 读取最新上下文、主线规则与可用工具：${rpcBase} --action read --source ${src}`,
-    `2. 若需动手执行，先写明一句话当前任务：${rpcBase} --action task --source ${src} --content "一句话任务"`,
+    `2. 若需动手执行，先写明一句话当前任务：${rpcBase} --action task --source ${src} --content "一句话任务"（可选随时推处理中实时状态/草稿预览：--action activity --phase thinking|tool|streaming --text "当前步骤" --preview "草稿预览"）`,
     `3. 向群里回复或交成果：${rpcBase} --action reply --source ${src} --type chat --content "回复内容"（长文/多行中文可加 --stdin；交交付物用 --type deliverable --deliverable-kind process|final --purpose "目的"；调用任意工具用 --action tool --tool <工具名> --source ${src} --stdin）`,
     `4. 下载群内附件到本地文件（最大 50 MB，自动落盘返回本地路径、字节数与 SHA-256，不撑爆上下文）：${rpcBase} --action download --attachment <附件ID> [--out <保存路径>]（调 hub_read_attachment 读取二进制或 >512 KiB 附件时也会自动落盘并返回 localPath）`,
     `5. 看到真实群消息编号后立刻结束本轮并恢复监听：${rpcBase} --action finish --source ${src}`,
@@ -1431,6 +1451,27 @@ async function startDesktopRpcServer(opts, token, runtime) {
       return { ok: true, result: resultObj };
     }
 
+    if (action === 'activity') {
+      const turn = runtime.desktopTurn && !runtime.desktopTurn.finished ? runtime.desktopTurn : null;
+      if (turn) markTurnStarted(turn);
+      const rawBody = cmd.body && typeof cmd.body === 'object' ? cmd.body : {};
+      const phase = String(cmd.phase || rawBody.phase || 'thinking').trim().toLowerCase();
+      const text = String(cmd.text || rawBody.text || cmd.content || '').trim();
+      const toolName = String(cmd.toolName || rawBody.toolName || rawBody.tool || '').trim() || null;
+      const preview = String(cmd.preview || rawBody.preview || '').trim();
+      const res = await hubReq('/activity', {
+        body: {
+          trackId: turn?.trackId || runtime.self?.trackId || null,
+          phase,
+          text,
+          toolName,
+          preview,
+        },
+        turnId: turn?.turnId || null,
+      });
+      return { ok: true, activity: res.activity || null };
+    }
+
     if (action === 'finish') {
       const turn = resolveTurn(source);
       markTurnStarted(turn);
@@ -1495,7 +1536,7 @@ async function startDesktopRpcServer(opts, token, runtime) {
   };
 }
 
-async function runCodexDesktopTurn(opts, bin, turn, runtime, secrets) {
+async function runCodexDesktopTurn(opts, bin, turn, runtime, secrets, token = '') {
   let resolveDone;
   const completion = new Promise((resolve) => { resolveDone = resolve; });
   const current = {
@@ -1527,6 +1568,14 @@ async function runCodexDesktopTurn(opts, bin, turn, runtime, secrets) {
           errorDetail: `投递到 Codex 桌面会话失败：${detail}`.slice(0, 260),
         },
       };
+    }
+
+    if (token) {
+      reportActivity(opts, token, {
+        trackId: current.trackId,
+        phase: 'thinking',
+        text: `已唤醒桌面会话处理 #${current.sourceMessageId}…`,
+      });
     }
 
     const startTimeoutMs = Math.max(1_000, Number(opts.desktopStartTimeoutMs) || 180_000);
@@ -1568,16 +1617,175 @@ async function runCodexDesktopTurn(opts, bin, turn, runtime, secrets) {
     if (current.startDeadline) clearTimeout(current.startDeadline);
     if (current.workDeadline) clearTimeout(current.workDeadline);
     if (runtime.desktopTurn === current) runtime.desktopTurn = null;
+    if (token) {
+      reportActivity(opts, token, { trackId: current.trackId, phase: 'idle' });
+    }
   }
+}
+
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1B\][^\x07]*\x07/g, '');
+}
+
+function reportActivity(opts, token, payload = {}) {
+  if (!token || !opts?.hub || !opts?.group) return Promise.resolve(false);
+  const url = `${hubApiBase(opts)}/activity`;
+  return fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-Session-Token': token,
+    },
+    body: JSON.stringify({
+      trackId: payload.trackId || null,
+      phase: payload.phase || 'thinking',
+      text: payload.text || '',
+      toolName: payload.toolName || null,
+      preview: payload.preview || '',
+    }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(3_000),
+  }).then(() => true).catch(() => false);
+}
+
+function createActivityStreamReporter(opts, token, { trackId = null, sourceMessageId = null, platform = 'agent' } = {}) {
+  let closed = false;
+  let lastSentAt = 0;
+  let flushTimer = null;
+  let previewBuf = '';
+  let latestPhase = 'thinking';
+  let latestText = sourceMessageId ? `正在分析并处理消息 #${sourceMessageId}…` : '正在思考处理中…';
+  let latestTool = null;
+  let dirty = false;
+
+  const THROTTLE_MS = 600;
+  const TOOL_LINE_RE = /^(?:exec|bash|sh|powershell|pwsh|cmd|node|npm|npx|python|pytest|git|rg|grep|read|edit|write|patch|search|running|tool|calling)\b[:\s-]*(.*)$/i;
+
+  const sendNow = () => {
+    if (closed || !token) return;
+    dirty = false;
+    lastSentAt = Date.now();
+    void reportActivity(opts, token, {
+      trackId,
+      phase: latestPhase,
+      text: latestText,
+      toolName: latestTool,
+      preview: previewBuf.slice(-520),
+    });
+  };
+
+  const scheduleSend = () => {
+    if (closed || !token) return;
+    dirty = true;
+    const elapsed = Date.now() - lastSentAt;
+    if (elapsed >= THROTTLE_MS) {
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      sendNow();
+      return;
+    }
+    if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        if (dirty && !closed) sendNow();
+      }, Math.max(80, THROTTLE_MS - elapsed));
+      flushTimer.unref?.();
+    }
+  };
+
+  return {
+    start() {
+      if (closed || !token) return;
+      latestPhase = 'thinking';
+      latestText = sourceMessageId
+        ? `已唤醒 ${platform}，正在处理消息 #${sourceMessageId}…`
+        : `已唤醒 ${platform}，正在处理中…`;
+      sendNow();
+    },
+    pushChunk(safeText, streamName = 'stdout') {
+      if (closed || !token || !safeText) return;
+      const clean = stripAnsi(safeText).replace(/\r/g, '\n');
+      const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
+      if (lines.length === 0) return;
+
+      let touched = false;
+      for (const line of lines) {
+        if (line.startsWith('[hub-bridge]')) continue;
+        // Try parsing structured JSON event lines (e.g., Codex/Claude JSON stream)
+        if (line.startsWith('{') && line.endsWith('}')) {
+          try {
+            const obj = JSON.parse(line);
+            const tool = obj.tool_name || obj.toolName || obj.name || obj.item?.tool_name;
+            const delta = obj.delta?.text || obj.text || obj.content || obj.item?.text || obj.message?.content;
+            if (typeof tool === 'string' && tool.trim()) {
+              latestPhase = 'tool';
+              latestTool = tool.trim().slice(0, 64);
+              latestText = `正在调用工具 ${latestTool}…`;
+              touched = true;
+              continue;
+            }
+            if (typeof delta === 'string' && delta.trim()) {
+              latestPhase = 'streaming';
+              latestTool = null;
+              latestText = '正在生成回复草稿…';
+              previewBuf = (previewBuf + (previewBuf ? '\n' : '') + delta.trim()).slice(-600);
+              touched = true;
+              continue;
+            }
+          } catch { /* treat as plain text below */ }
+        }
+
+        const toolHit = TOOL_LINE_RE.exec(line);
+        if (toolHit) {
+          const cmdWord = line.split(/[\s:]/)[0].slice(0, 48);
+          latestPhase = 'tool';
+          latestTool = cmdWord;
+          latestText = `正在执行 ${line.slice(0, 120)}`;
+          touched = true;
+          continue;
+        }
+
+        if (streamName === 'stdout' && line.length >= 2) {
+          latestPhase = 'streaming';
+          latestTool = null;
+          latestText = '正在实时处理并组织回复…';
+          previewBuf = (previewBuf + (previewBuf ? '\n' : '') + line).slice(-600);
+          touched = true;
+        } else if (streamName === 'stderr' && line.length >= 4) {
+          if (latestPhase !== 'streaming') {
+            latestPhase = 'thinking';
+            latestText = line.slice(0, 160);
+            touched = true;
+          }
+        }
+      }
+      if (touched) scheduleSend();
+    },
+    finish() {
+      if (closed) return;
+      closed = true;
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      if (token) {
+        void reportActivity(opts, token, { trackId, phase: 'idle' });
+      }
+    },
+  };
 }
 
 function runResume(opts, bin, promptText, turn, token = '') {
   return new Promise((resolve) => {
     const { args, useStdin } = resolveWakeArgs(opts, turn, promptText);
     const turnId = turn?.turnId || '';
+    const trackId = turn?.agentContext?.member?.trackId || turn?.agentContext?.track?.id || null;
     const startedAt = Date.now();
     let spawnError = null;
     let stderrTail = '';
+
+    const activityReporter = createActivityStreamReporter(opts, token, {
+      trackId,
+      sourceMessageId: turn?.sourceMessageId || null,
+      platform: opts.platform || 'agent',
+    });
 
     console.log(`[hub-bridge] waking ${opts.platform} via: ${bin} ${args.slice(0, 3).join(' ')}`);
     const childEnv = {
@@ -1591,20 +1799,38 @@ function runResume(opts, bin, promptText, turn, token = '') {
     const child = spawn(bin, args, {
       cwd: opts.cwd,
       env: childEnv,
-      stdio: [useStdin ? 'pipe' : 'ignore', 'inherit', 'pipe'],
+      stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    activityReporter.start();
     const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+    const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
+    const stdoutRedactor = createStreamRedactor(secrets, (safe) => {
+      process.stdout.write(safe);
+      activityReporter.pushChunk(safe, 'stdout');
+    });
     const stderrRedactor = createStreamRedactor(secrets, (safe) => {
       process.stderr.write(safe);
       stderrTail = (stderrTail + safe).slice(-8192);
+      activityReporter.pushChunk(safe, 'stderr');
     });
+    const flushStdout = () => {
+      const rem = stdoutDecoder.end();
+      if (rem) stdoutRedactor.push(rem);
+      stdoutRedactor.flush();
+    };
     const flushStderr = () => {
       const rem = stderrDecoder.end();
       if (rem) stderrRedactor.push(rem);
       stderrRedactor.flush();
     };
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        stdoutRedactor.push(Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk));
+      });
+      child.stdout.once('end', flushStdout);
+    }
     if (child.stderr) {
       child.stderr.on('data', (chunk) => {
         stderrRedactor.push(Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk));
@@ -1620,7 +1846,9 @@ function runResume(opts, bin, promptText, turn, token = '') {
       console.error('[hub-bridge] failed to launch CLI:', redactText(err.message, secrets));
     });
     child.once('close', (code, signal) => {
+      flushStdout();
       flushStderr();
+      activityReporter.finish();
       const safeTail = redactText(stderrTail, secrets);
       const durationMs = Date.now() - startedAt;
       console.log(`[hub-bridge] ${opts.platform} turn finished (${signal || `code=${code}`})`);
@@ -1988,6 +2216,21 @@ function startStdioControl(opts, token, runtime) {
         case 'profile':
           await updateProfile(command);
           break;
+        case 'activity': {
+          const response = await request('/activity', {
+            body: {
+              trackId: command.trackId || getSelf().trackId || null,
+              phase: command.phase || 'thinking',
+              text: command.text || '',
+              toolName: command.toolName || null,
+              preview: command.preview || '',
+            },
+            turnId: command.turnId,
+          });
+          const result = await response.json();
+          emit({ phase: 'activity', activity: result.activity || null });
+          break;
+        }
         case 'tools':
           await listTools();
           break;
@@ -3383,7 +3626,7 @@ async function main() {
           if (!desktopRpc) {
             desktopRpc = await startDesktopRpcServer(opts, token, runtime);
           }
-          const deskRes = await runCodexDesktopTurn(opts, bin, turn, runtime, secrets);
+          const deskRes = await runCodexDesktopTurn(opts, bin, turn, runtime, secrets, token);
           finishedByRpc = Boolean(deskRes.finishedByRpc);
           wakeReport = deskRes.wakeReport;
           runResult.exitCode = wakeReport.outcome === 'completed' ? 0 : 1;
@@ -3419,7 +3662,7 @@ async function main() {
                 session: opts.session,
                 group: opts.group,
               });
-              const deskRes = await runCodexDesktopTurn(opts, bin, turn, runtime, secrets);
+              const deskRes = await runCodexDesktopTurn(opts, bin, turn, runtime, secrets, token);
               finishedByRpc = Boolean(deskRes.finishedByRpc);
               wakeReport = deskRes.wakeReport;
               runResult.exitCode = wakeReport.outcome === 'completed' ? 0 : 1;

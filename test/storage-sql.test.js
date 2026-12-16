@@ -131,3 +131,119 @@ test('SqlFiles RAM cache (createFileCache): zero-SQLite hot hits, write-through 
   assert.equal(cache.getFile('data/groups/g2/attachments/huge.bin'), undefined);
   assert.equal(files.readFileSync('/data/groups/g2/attachments/huge.bin').length, huge.length);
 });
+
+test('SqlFiles native group_messages table: legacy chunk auto-migration, O(1) upsert on 1000 msgs, indexed paging & backup JSON parity', { skip: !DatabaseSync }, async (t) => {
+  const { createSchema, createFileCache, SqlFiles, first } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'storage.js')).href);
+  const { posix } = require('node:path');
+  const core = require('../hub-core.js');
+
+  const baseSql = createDoSqlAdapter();
+  t.after(() => baseSql.close());
+
+  let groupMsgInsertCount = 0;
+  let groupMsgDeleteCount = 0;
+  let chunkInsertCount = 0;
+  const sql = {
+    exec(query, ...params) {
+      if (/INSERT INTO group_messages\b/i.test(query)) groupMsgInsertCount += 1;
+      if (/DELETE FROM group_messages\b/i.test(query)) groupMsgDeleteCount += 1;
+      if (/INSERT INTO chunks\b/i.test(query)) chunkInsertCount += 1;
+      return baseSql.exec(query, ...params);
+    },
+    close: () => baseSql.close(),
+  };
+
+  createSchema(sql);
+
+  // 1. Seed a legacy group directly into files + chunks (pre-migration DO state)
+  const legacyMsgs = [
+    { id: 1, memberId: 'system', senderName: '系统', type: 'system', content: '建群欢迎', createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 2, memberId: 'owner', senderName: '群主', type: 'chat', content: '历史消息 2', createdAt: '2026-01-01T00:01:00.000Z' },
+    { id: 3, memberId: 'm1', senderName: '小青', type: 'blocker', blockerStatus: 'open', trackId: 'track-1', content: '历史待拍板', createdAt: '2026-01-01T00:02:00.000Z' },
+  ];
+  const legacyBytes = Buffer.from(JSON.stringify(legacyMsgs) + '\n', 'utf8');
+  baseSql.exec("INSERT INTO files(scope, path, size, digest) VALUES ('live', 'data/groups/legacy1/messages.json', ?, 'legacy_sha')", legacyBytes.length);
+  baseSql.exec("INSERT INTO chunks(scope, path, part, bytes) VALUES ('live', 'data/groups/legacy1/messages.json', 0, ?)", legacyBytes);
+
+  const cache = createFileCache();
+  const files = new SqlFiles(sql, 'live', true, cache);
+
+  // Reading paged messages triggers transparent zero-loss migration & reclaims legacy chunks
+  const legacyPage = files.queryGroupMessagesPage('legacy1', { limit: 2 });
+  assert.equal(legacyPage.totalMessageCount, 3);
+  assert.equal(legacyPage.hasMoreMessages, true);
+  assert.deepEqual(legacyPage.messages.map((m) => m.id), [2, 3]);
+  const legacyBlockers = files.queryGroupOpenBlockers('legacy1');
+  assert.equal(legacyBlockers.length, 1);
+  assert.equal(legacyBlockers[0].id, 3);
+  const leftoverChunks = first(baseSql, "SELECT COUNT(*) AS count FROM chunks WHERE scope = 'live' AND path = 'data/groups/legacy1/messages.json'").count;
+  assert.equal(leftoverChunks, 0, 'legacy chunks must be reclaimed after auto-migration');
+
+  // 2. Build a 1,000-message group via hub-core on SqlFiles and verify O(1) sendMessage write
+  const hub = core.createHub({ fs: files, path: posix, dataDir: '/data' });
+  const created = hub.createGroup({ id: 'bench1k', name: '千条压测群' });
+  const gid = created.meta.id;
+  const seed = [];
+  for (let i = 2; i <= 1000; i++) {
+    seed.push({
+      id: i,
+      memberId: 'owner',
+      senderName: '群主',
+      type: i === 500 ? 'blocker' : 'chat',
+      ...(i === 500 ? { blockerStatus: 'open', blockerKind: 'member_blocker' } : {}),
+      trackId: 'track-1',
+      content: `历史压测消息 #${i}：用于验证 DO 原生 SQLite 拆表写入与索引分页性能。`,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+  }
+  files.upsertGroupMessages(gid, seed);
+
+  // Measure single sendMessage on 1,000-message group
+  groupMsgInsertCount = 0;
+  groupMsgDeleteCount = 0;
+  chunkInsertCount = 0;
+  const t0 = performance.now();
+  const sent = hub.sendMessage(gid, { memberId: 'owner', content: '第 1001 条单行增量消息' });
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(sent.message.id, 1001);
+  assert.equal(groupMsgInsertCount, 1, 'sendMessage on 1,000-msg group must do exactly 1 SQLite row upsert');
+  assert.equal(groupMsgDeleteCount, 0, 'sendMessage must never DELETE & rewrite group_messages');
+  assert.ok(elapsedMs < 100, `1,000-msg O(1) sendMessage should be fast, got ${elapsedMs.toFixed(2)}ms`);
+
+  // Cold-cache indexed paging and open-blocker query
+  cache.clear();
+  const pageLatest = hub.getGroupMessagesPage(gid, { limit: 40 });
+  assert.equal(pageLatest.totalMessageCount, 1001);
+  assert.equal(pageLatest.latestMessageId, 1001);
+  assert.equal(pageLatest.hasMoreMessages, true);
+  assert.equal(pageLatest.messages.length, 40);
+  assert.equal(pageLatest.messages[0].id, 962);
+  assert.equal(pageLatest.messages[39].id, 1001);
+
+  const pageOlder = hub.getGroupMessagesPage(gid, { beforeId: 962, limit: 20 });
+  assert.equal(pageOlder.hasMoreMessages, true);
+  assert.equal(pageOlder.messages.length, 20);
+  assert.equal(pageOlder.messages[0].id, 942);
+  assert.equal(pageOlder.messages[19].id, 961);
+
+  const pageDelta = hub.getGroupMessagesPage(gid, { afterId: 999 });
+  assert.deepEqual(pageDelta.messages.map((m) => m.id), [1000, 1001]);
+
+  const blockers = hub.getGroupOpenBlockers(gid);
+  assert.equal(blockers.length, 1);
+  assert.equal(blockers[0].id, 500);
+
+  // GitHub backup parity: readFileSync materializes complete valid JSON array
+  cache.clear();
+  const backupJson = files.readFileSync(`/data/groups/${gid}/messages.json`, 'utf8');
+  const parsedBackup = JSON.parse(backupJson);
+  assert.equal(parsedBackup.length, 1001);
+  assert.equal(parsedBackup[0].id, 1);
+  assert.equal(parsedBackup[1000].id, 1001);
+  assert.equal(parsedBackup[1000].content, '第 1001 条单行增量消息');
+
+  // Pending backup queue still marks messages.json dirty for async GitHub push
+  const pendingRow = first(baseSql, 'SELECT path, deleted FROM pending WHERE path = ?', `data/groups/${gid}/messages.json`);
+  assert.ok(pendingRow && pendingRow.deleted === 0);
+});

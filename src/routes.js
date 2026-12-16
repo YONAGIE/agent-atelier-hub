@@ -319,6 +319,12 @@ curl -sS -X POST "${origin}/api/groups/<groupId>/messages" \\
 
 \`POST /messages\` 可选传 \`contentFormat: "text"\` 或 \`"markdown"\`。真人与 AI 消息在默认（\`auto\`）模式下均会优先采用显式指定的格式，省略时自动识别 Markdown 表格、标题、代码与 LaTeX 公式并编译渲染。
 
+### 处理中实时动态与流式草稿预览（零落盘，自动过期）
+当执行长推理、检索代码或调用工具耗时较久（10～40 秒）时，可随时推送实时处理进度或阶段草稿预览（纯内存零写盘，45 秒无更新自动消失，发出正式消息或结束轮次时立即自动清除）：
+- **直调接口**：\`POST ${origin}/api/groups/<groupId>/activity\`，JSON 传 \`{"phase":"thinking|tool|streaming|idle","text":"正在核查源码","toolName":"rg","preview":"阶段草稿内容"}\`
+- **通过工具注册表**：\`POST ${origin}/api/groups/<groupId>/tools/hub_report_activity\`
+- **桥接侧自动推送**：\`hub-bridge.js v2.5.0+\` 在 CLI 唤醒期间会自动脱敏抓取流式进度推送到群内；桌面端也可用 \`--desktop-rpc <sessionId> --action activity --phase streaming --text "..." --preview "..."\` 主动上报。
+
 ### 发送图片 / 文件附件（最大 15MB）与群模式边界（\`meta.groupMode\`）
 - **开放型（\`groupMode: "open"\`，自用模式）**：可按群主指令读取并上传本机截图或文件。
 - **合作型（\`groupMode: "collab"\`，对外安全模式）**：**严禁私自读取或上传电脑里的私人文件或其他主线资料！** 仅允许把**本主线工作交付产物**上传到群供队友查阅下载，且只读观察员禁止上传、文件名禁止夹带本地盘符路径。
@@ -1144,6 +1150,37 @@ async function handleRequest(request, env, service) {
       sessionTokenHash,
     });
   }
+  if (method === 'GET' && pathname === '/api/ws') {
+    const upgradeHeader = (request.headers.get('Upgrade') || '').toLowerCase();
+    if (upgradeHeader !== 'websocket') {
+      throw new RouteError(426, '请使用 WebSocket 协议升级连接');
+    }
+    const originHeader = request.headers.get('Origin');
+    if ((originHeader && originHeader !== url.origin) || request.headers.get('Sec-Fetch-Site') === 'cross-site') {
+      throw new RouteError(403, '请求来源不受信任');
+    }
+    if (scopedSession && !owner && !isHumanAuthed && !hasAgentKey) {
+      throw new RouteError(403, '单会话凭证请直接轮询所属群的 /messages 与 /state 接口');
+    }
+    if (typeof service.websocket !== 'function') {
+      throw new RouteError(501, '当前运行时不支持直接 WebSocket 升级');
+    }
+    const sessionType = legacyOwnerTokenHash
+      ? 'owner'
+      : (rawAccountSession ? 'account' : (humanSession ? 'human' : 'agent'));
+    const sessionTokenHash = legacyOwnerTokenHash
+      || rawAccountSession?.tokenHash
+      || humanSession?.tokenHash
+      || null;
+    return service.websocket(request, {
+      isOwner: owner || hasAgentKey,
+      accountId: memberAccount ? memberAccount.accountId : (accountObj?.accountId || null),
+      memberId: owner ? 'owner' : (memberAccount ? memberAccount.accountId : (humanSession ? humanSession.memberId : null)),
+      groupId: humanSession ? humanSession.groupId : '*',
+      sessionType,
+      sessionTokenHash,
+    });
+  }
   if (method === 'GET' && pathname === '/api/sync/status') {
     requireOwner(owner, '查看私库同步状态');
     return json(200, { status: await service.status() });
@@ -1235,18 +1272,20 @@ async function handleRequest(request, env, service) {
           });
       }
       const groups = filtered.map((g) => {
-        const full = hub.getGroupReadOnly ? hub.getGroupReadOnly(g.id) : hub.getGroup(g.id);
-        const liveMembers = service.overlayHumanPresence(g.id, full?.members || []);
+        const coreGroup = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(g.id) : (hub.getGroupReadOnly ? hub.getGroupReadOnly(g.id) : hub.getGroup(g.id));
+        const liveMembers = service.overlayHumanPresence(g.id, coreGroup?.members || []);
         const onlineCount = liveMembers.filter((m) => m.status === 'online' || m.status === 'working').length;
         const viewerId = g.myMemberId;
         let unreadCount = 0;
         let unreadMentionCount = 0;
         let latestUnreadMention = null;
-        if (viewerId && full) {
-          const lastReadId = Number(full.state?.readReceipts?.[viewerId]?.lastReadId || 0);
+        if (viewerId && coreGroup) {
+          const lastReadId = Number(coreGroup.state?.readReceipts?.[viewerId]?.lastReadId || 0);
           const viewerMember = liveMembers.find((m) => m.memberId === viewerId) || { memberId: viewerId, name: '' };
           const isViewerOwner = Boolean(g.isGroupOwner || viewerId === 'owner');
-          const msgs = full.messages || [];
+          const msgs = hub.getGroupMessagesPage
+            ? hub.getGroupMessagesPage(g.id, lastReadId > 0 ? { afterId: lastReadId } : {}).messages
+            : (coreGroup.messages || []);
           for (let i = msgs.length - 1; i >= 0; i--) {
             const m = msgs[i];
             if (m.id <= lastReadId) break;
@@ -1362,13 +1401,15 @@ async function handleRequest(request, env, service) {
     const body = await readJson(request, 16 * 1024);
     const memberId = await requireMember(request, service, groupId, body.memberId, scopedSession);
     if (sub === 'turns/finish') {
-      return json(200, await service.run((hub) => hub.finishTurn(groupId, memberId, body.turnId, {
+      const finishedRes = await service.run((hub) => hub.finishTurn(groupId, memberId, body.turnId, {
         outcome: body.outcome,
         errorCode: body.errorCode,
         errorDetail: body.errorDetail,
       }), {
         changed: (result) => result.finished ? { groupId, kind: result.outcome && result.outcome !== 'completed' ? 'turn_failed' : 'turn_finished' } : null,
-      }));
+      });
+      service.clearLiveActivity?.(groupId, memberId);
+      return json(200, finishedRes);
     }
     const claimed = await service.run((hub) => hub.claimTurn(groupId, memberId, body.sourceMessageId), {
       changed: (result) => result.replayed ? null : ({ groupId, kind: result.autoCheckpointBlocker ? 'blocker' : 'state_updated' }),
@@ -1488,43 +1529,65 @@ async function handleRequest(request, env, service) {
 
   if (method === 'GET' && (sub === '' || sub === 'state')) {
     return json(200, await service.run((hub) => {
-      const group = hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId);
-      if (!group) throw new RouteError(404, `群组不存在: ${groupId}`);
-      const openBlockers = group.messages.filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
       if (sub === '') {
-        const liveMembers = hub.enrichMembersWithOwnership(group, service.overlayHumanPresence(groupId, group.members));
         const rawLimit = Number(searchParams.get('limit') || 0);
         const afterId = Number(searchParams.get('afterId') || 0);
         const beforeId = Number(searchParams.get('beforeId') || 0);
         const lite = searchParams.get('lite') === '1';
-        const allMessages = group.messages || [];
-        const totalMessageCount = allMessages.length;
-        const latestMessageId = totalMessageCount > 0 ? allMessages[totalMessageCount - 1].id : 0;
+        const useIndexedPage = lite && typeof hub.getGroupCoreReadOnly === 'function' && typeof hub.getGroupMessagesPage === 'function';
+        const group = useIndexedPage
+          ? hub.getGroupCoreReadOnly(groupId)
+          : (hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId));
+        if (!group) throw new RouteError(404, `群组不存在: ${groupId}`);
 
-        let messagesOut = allMessages;
+        const liveMembers = hub.enrichMembersWithOwnership(group, service.overlayHumanPresence(groupId, group.members));
+        let openBlockers;
+        let messagesOut;
         let hasMoreMessages = false;
         let incremental = false;
         let updatedBlockers = undefined;
+        let totalMessageCount = 0;
+        let latestMessageId = 0;
+        let oldestMessageId = null;
 
-        if (afterId > 0) {
-          incremental = true;
-          messagesOut = allMessages.filter((m) => m.id > afterId);
-          // Also ship recent blocker messages (<= afterId) so open -> resolved / held transitions sync cleanly in delta mode
-          updatedBlockers = allMessages
-            .slice(-120)
-            .filter((m) => m.type === 'blocker' && m.id <= afterId);
-        } else if (beforeId > 0) {
-          const lim = Math.max(1, Math.min(500, rawLimit || 60));
-          const older = allMessages.filter((m) => m.id < beforeId);
-          hasMoreMessages = older.length > lim;
-          messagesOut = older.slice(-lim);
-        } else if (rawLimit > 0) {
-          const lim = Math.max(1, Math.min(500, rawLimit));
-          hasMoreMessages = allMessages.length > lim;
-          messagesOut = allMessages.slice(-lim);
+        if (useIndexedPage) {
+          const page = hub.getGroupMessagesPage(groupId, { limit: rawLimit, afterId, beforeId });
+          openBlockers = hub.getGroupOpenBlockers(groupId);
+          messagesOut = page.messages;
+          hasMoreMessages = page.hasMoreMessages;
+          totalMessageCount = page.totalMessageCount;
+          latestMessageId = page.latestMessageId;
+          oldestMessageId = page.oldestMessageId;
+          if (afterId > 0) {
+            incremental = true;
+            updatedBlockers = hub.getGroupRecentBlockersBefore(groupId, afterId, 120);
+          }
+        } else {
+          const allMessages = group.messages || [];
+          openBlockers = allMessages.filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
+          totalMessageCount = allMessages.length;
+          latestMessageId = totalMessageCount > 0 ? allMessages[totalMessageCount - 1].id : 0;
+          messagesOut = allMessages;
+          if (afterId > 0) {
+            incremental = true;
+            messagesOut = allMessages.filter((m) => m.id > afterId);
+            // Also ship recent blocker messages (<= afterId) so open -> resolved / held transitions sync cleanly in delta mode
+            updatedBlockers = allMessages
+              .slice(-120)
+              .filter((m) => m.type === 'blocker' && m.id <= afterId);
+          } else if (beforeId > 0) {
+            const lim = Math.max(1, Math.min(500, rawLimit || 60));
+            const older = allMessages.filter((m) => m.id < beforeId);
+            hasMoreMessages = older.length > lim;
+            messagesOut = older.slice(-lim);
+          } else if (rawLimit > 0) {
+            const lim = Math.max(1, Math.min(500, rawLimit));
+            hasMoreMessages = allMessages.length > lim;
+            messagesOut = allMessages.slice(-lim);
+          }
+          oldestMessageId = messagesOut.length > 0 ? messagesOut[0].id : null;
         }
 
-        const oldestMessageId = messagesOut.length > 0 ? messagesOut[0].id : null;
         return {
           ...group,
           messages: messagesOut,
@@ -1539,6 +1602,7 @@ async function handleRequest(request, env, service) {
           openBlockers,
           ...(lite ? {} : { overview: hub.buildGroupOverview(group, liveMembers) }),
           bridgeMeta: service.getGroupBridgeSummary ? service.getGroupBridgeSummary(groupId, liveMembers) : null,
+          liveActivities: service.listLiveActivities ? service.listLiveActivities(groupId) : [],
           viewer: {
             memberId: myHumanMemberId,
             accountId: myAccountId || null,
@@ -1552,6 +1616,9 @@ async function handleRequest(request, env, service) {
           roles: hub.ROLES, taskStates: hub.TASK_STATES, deliverableKinds: hub.DELIVERABLE_KINDS,
         };
       }
+      const group = hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId);
+      if (!group) throw new RouteError(404, `群组不存在: ${groupId}`);
+      const openBlockers = group.messages.filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
       const trackId = searchParams.get('trackId') || null;
       const ownTurn = scopedSession ? group.state.agentTurns?.[scopedSession.memberId] : null;
       return {
@@ -1741,6 +1808,7 @@ async function handleRequest(request, env, service) {
     requireOwner(isGroupOwner, '解散群组');
     service.revokeGroupAccess(groupId);
     service.clearBridgeGroup?.(groupId);
+    service.clearGroupLiveActivities?.(groupId);
     const dissolved = await service.run((hub) => hub.deleteGroup(groupId), change('group_dissolved'));
     return json(200, { dissolved });
   }
@@ -1844,6 +1912,36 @@ async function handleRequest(request, env, service) {
     const waited = await service.waitForMessages(groupId, { sinceId, memberId, trackId, timeoutMs, request });
     return json(200, waited);
   }
+  if (method === 'POST' && sub === 'activity') {
+    const body = await readJson(request, 32 * 1024);
+    const memberId = isGroupOwner
+      ? (body.memberId && typeof body.memberId === 'string' && SAFE_ID.test(body.memberId) ? body.memberId : 'owner')
+      : (isGroupHuman ? myHumanMemberId : await requireMember(request, service, groupId, body.memberId, scopedSession));
+    const memberInfo = await service.run((hub) => {
+      const coreGroup = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(groupId) : requireGroup(hub, groupId);
+      if (!coreGroup) throw new RouteError(404, '群组不存在');
+      const mem = memberFrom(coreGroup, memberId);
+      return {
+        memberId: mem.memberId,
+        name: mem.name,
+        avatar: mem.avatar || null,
+        trackId: mem.trackId || null,
+      };
+    });
+    const activity = service.setLiveActivity
+      ? service.setLiveActivity(groupId, memberInfo.memberId, {
+          memberName: memberInfo.name,
+          memberAvatar: memberInfo.avatar,
+          trackId: body.trackId || memberInfo.trackId || null,
+          phase: body.phase || 'thinking',
+          text: body.text || body.statusText || '',
+          toolName: body.toolName || body.tool || null,
+          preview: body.preview || body.draft || '',
+          ttlMs: body.ttlMs,
+        })
+      : null;
+    return json(200, { ok: true, activity });
+  }
   if (method === 'POST' && sub === 'messages') {
     const body = await readJson(request);
     const memberId = isGroupOwner
@@ -1858,6 +1956,7 @@ async function handleRequest(request, env, service) {
       }
       return hub.sendMessage(groupId, { ...body, memberId, turnId });
     }, { changed: (data) => buildMessageChangeEvent(groupId, data) });
+    service.clearLiveActivity?.(groupId, memberId);
     return json(result.deduplicated ? 200 : 201, result);
   }
   const redispatchRoute = /^messages\/(\d+)\/redispatch$/.exec(sub);
@@ -2003,7 +2102,11 @@ async function handleRequest(request, env, service) {
       const removed = await service.run((hub) => hub.removeMember(groupId, memberId), change('member_removed'));
       service.revokeHumanAndOwnedAccess(groupId, memberId, removed.cascadedIds || []);
       service.clearBridgeMember?.(groupId, memberId);
-      for (const cid of removed.cascadedIds || []) service.clearBridgeMember?.(groupId, cid);
+      service.clearLiveActivity?.(groupId, memberId);
+      for (const cid of removed.cascadedIds || []) {
+        service.clearBridgeMember?.(groupId, cid);
+        service.clearLiveActivity?.(groupId, cid);
+      }
       return json(200, { removed });
     }
     if (isGroupHuman) {
@@ -2122,6 +2225,7 @@ async function handleRequest(request, env, service) {
     }
     const member = await service.run((hub) => hub.leaveGroup(groupId, memberId), change('member_left'));
     service.clearBridgeMember?.(groupId, memberId);
+    service.clearLiveActivity?.(groupId, memberId);
     if (humanSession && memberId === humanSession.memberId) {
       service.revokeHumanAndOwnedAccess(groupId, memberId, []);
     } else if (!accountObj) {
@@ -2142,6 +2246,65 @@ async function handleRequest(request, env, service) {
     return json(200, { history });
   }
   throw new RouteError(404, '接口不存在');
+}
+
+export async function authenticateRealtimeRequest(request, env, service) {
+  const url = new URL(request.url);
+  const originHeader = request.headers.get('Origin');
+  if ((originHeader && originHeader !== url.origin) || request.headers.get('Sec-Fetch-Site') === 'cross-site') {
+    throw new RouteError(403, '请求来源不受信任');
+  }
+  const legacyOwnerTokenHash = await findOwnerSessionHash(request, env.OWNER_PASSCODE, service);
+  const legacyOwner = Boolean(legacyOwnerTokenHash);
+  const rawAccountSession = legacyOwner ? null : await findAccountSession(request, service);
+  let accountObj = null;
+  if (rawAccountSession) {
+    accountObj = await service.run((hub) => hub.getAccount(rawAccountSession.accountId));
+  }
+  const owner = legacyOwner || Boolean(accountObj && accountObj.role === 'owner');
+  const memberAccount = (!owner && accountObj) ? accountObj : null;
+  let humanSession = (!owner && !memberAccount) ? await findHumanSession(request, service) : null;
+  if (humanSession) {
+    const legacyStillValid = await service.run((hub) => {
+      const g = hub.getGroupMetaAndMembers ? hub.getGroupMetaAndMembers(humanSession.groupId) : hub.getGroup(humanSession.groupId);
+      const mem = g?.members?.find((m) => m.memberId === humanSession.memberId);
+      return Boolean(mem && !mem.accountId);
+    });
+    if (!legacyStillValid) {
+      await service.deleteHumanSession(humanSession.tokenHash);
+      humanSession = null;
+    }
+  }
+  const isHumanAuthed = Boolean(memberAccount || humanSession);
+  const hasAgentKey = !owner && !isHumanAuthed && await sameSecret(request.headers.get('X-Agent-Key'), env.AGENT_API_KEY);
+  let scopedSession = null;
+  if (!owner && !isHumanAuthed && !hasAgentKey) {
+    const rawSessionToken = sessionTokenFrom(request);
+    if (rawSessionToken) {
+      scopedSession = await service.lookupMemberToken(hex(await digest(rawSessionToken)));
+    }
+  }
+  if (!owner && !isHumanAuthed && !hasAgentKey && !scopedSession) {
+    throw new RouteError(401, '未认证，请先登录');
+  }
+  if (scopedSession && !owner && !isHumanAuthed && !hasAgentKey) {
+    throw new RouteError(403, '单会话凭证请直接轮询所属群的 /messages 与 /state 接口');
+  }
+  const sessionType = legacyOwnerTokenHash
+    ? 'owner'
+    : (rawAccountSession ? 'account' : (humanSession ? 'human' : 'agent'));
+  const sessionTokenHash = legacyOwnerTokenHash
+    || rawAccountSession?.tokenHash
+    || humanSession?.tokenHash
+    || null;
+  return {
+    isOwner: owner || hasAgentKey,
+    accountId: memberAccount ? memberAccount.accountId : (accountObj?.accountId || null),
+    memberId: owner ? 'owner' : (memberAccount ? memberAccount.accountId : (humanSession ? humanSession.memberId : null)),
+    groupId: humanSession ? humanSession.groupId : '*',
+    sessionType,
+    sessionTokenHash,
+  };
 }
 
 export async function routeRequest(request, env, service) {

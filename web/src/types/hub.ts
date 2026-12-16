@@ -323,6 +323,21 @@ export interface GroupOverview {
   timeline: TimelineItem[];
 }
 
+export interface LiveActivityItem {
+  groupId: string;
+  memberId: string;
+  memberName?: string;
+  memberAvatar?: AvatarValue | null;
+  trackId?: string | null;
+  phase: 'thinking' | 'tool' | 'streaming' | 'idle';
+  active: boolean;
+  text?: string;
+  toolName?: string | null;
+  preview?: string;
+  updatedAt: string;
+  expiresAt?: number;
+}
+
 export interface GroupDetail {
   meta: {
     id: string;
@@ -353,6 +368,7 @@ export interface GroupDetail {
   openBlockers: HubMessage[];
   overview?: GroupOverview;
   bridgeMeta?: BridgeSummary | null;
+  liveActivities?: LiveActivityItem[];
   viewer: GroupViewer;
   stateSummary?: string;
   roles?: Record<string, RoleMeta>;

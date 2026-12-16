@@ -4,10 +4,12 @@ import { createHash } from 'node:crypto';
 const CHUNK_BYTES = 256 * 1024;
 const MAX_CACHE_FILE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const GROUP_MESSAGES_PATH_RE = /^data\/groups\/([^/]+)\/messages\.json$/;
 
 export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
   const files = new Map();
   const dirs = new Map();
+  const migratedGroups = new Set();
   let totalBytes = 0;
 
   function removeFileKey(key) {
@@ -28,6 +30,7 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
   return {
     files,
     dirs,
+    migratedGroups,
     getTotalBytes: () => totalBytes,
     getFile(key) {
       const entry = files.get(key);
@@ -51,6 +54,12 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
       for (const k of [...files.keys()]) {
         if (k === key || k.startsWith(prefix)) removeFileKey(k);
       }
+      if (key === 'data' || key === 'data/groups') {
+        migratedGroups.clear();
+      } else if (key.startsWith('data/groups/')) {
+        const gid = key.slice('data/groups/'.length).split('/')[0];
+        if (gid) migratedGroups.delete(gid);
+      }
       dirs.clear();
     },
     clearDirs() {
@@ -59,6 +68,7 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
     clear() {
       files.clear();
       dirs.clear();
+      migratedGroups.clear();
       totalBytes = 0;
     },
   };
@@ -144,6 +154,19 @@ export function createSchema(sql) {
       created_at TEXT NOT NULL,
       created_by TEXT NOT NULL DEFAULT 'owner'
     );
+    CREATE TABLE IF NOT EXISTS group_messages (
+      scope TEXT NOT NULL,
+      group_id TEXT NOT NULL,
+      msg_id INTEGER NOT NULL,
+      type TEXT NOT NULL DEFAULT 'chat',
+      blocker_status TEXT,
+      track_id TEXT,
+      member_id TEXT,
+      payload TEXT NOT NULL,
+      PRIMARY KEY (scope, group_id, msg_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_group_messages_blockers
+      ON group_messages(scope, group_id, type, blocker_status);
   `);
   try {
     sql.exec("ALTER TABLE invites ADD COLUMN created_by TEXT NOT NULL DEFAULT 'owner'");
@@ -208,7 +231,289 @@ export class SqlFiles {
     return [...list];
   }
 
+  #extractMessagesGroupId(key) {
+    const m = GROUP_MESSAGES_PATH_RE.exec(key);
+    return m ? m[1] : null;
+  }
+
+  #ensureMessagesMigrated(groupId) {
+    if (this.cache?.migratedGroups?.has(groupId)) return;
+    const hasNative = Boolean(
+      first(this.sql, 'SELECT 1 AS ok FROM group_messages WHERE scope = ? AND group_id = ? LIMIT 1', this.scope, groupId),
+    );
+    if (hasNative) {
+      this.cache?.migratedGroups?.add(groupId);
+      return;
+    }
+    const key = `data/groups/${groupId}/messages.json`;
+    const record = first(this.sql, 'SELECT size, digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
+    if (record && record.size > 0) {
+      const rows = this.sql.exec('SELECT bytes FROM chunks WHERE scope = ? AND path = ? ORDER BY part', this.scope, key).toArray();
+      if (rows.length > 0) {
+        const data = Buffer.alloc(record.size);
+        let offset = 0;
+        for (const { bytes } of rows) {
+          const chunk = new Uint8Array(bytes);
+          data.set(chunk, offset);
+          offset += chunk.length;
+        }
+        try {
+          const parsed = JSON.parse(data.toString('utf8'));
+          if (Array.isArray(parsed)) {
+            for (const msg of parsed) {
+              if (!msg || typeof msg !== 'object') continue;
+              const msgId = Number(msg.id);
+              if (!Number.isFinite(msgId)) continue;
+              this.sql.exec(
+                `INSERT INTO group_messages (scope, group_id, msg_id, type, blocker_status, track_id, member_id, payload)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(scope, group_id, msg_id) DO UPDATE SET
+                   type = excluded.type,
+                   blocker_status = excluded.blocker_status,
+                   track_id = excluded.track_id,
+                   member_id = excluded.member_id,
+                   payload = excluded.payload`,
+                this.scope,
+                groupId,
+                msgId,
+                String(msg.type || 'chat'),
+                msg.blockerStatus ? String(msg.blockerStatus) : null,
+                msg.trackId ? String(msg.trackId) : null,
+                msg.memberId ? String(msg.memberId) : null,
+                JSON.stringify(msg),
+              );
+            }
+            // Reclaim redundant legacy chunks once imported into native group_messages table
+            this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ?', this.scope, key);
+          }
+        } catch {
+          // Leave legacy chunks untouched if malformed
+        }
+      }
+    }
+    this.cache?.migratedGroups?.add(groupId);
+  }
+
+  #readNativeMessages(groupId) {
+    this.#ensureMessagesMigrated(groupId);
+    const key = `data/groups/${groupId}/messages.json`;
+    const cached = this.cache?.getFile(key);
+    if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
+      return cached;
+    }
+    const rows = this.sql.exec(
+      'SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? ORDER BY msg_id ASC',
+      this.scope,
+      groupId,
+    ).toArray();
+    if (rows.length === 0) {
+      const existsRow = first(this.sql, 'SELECT digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
+      if (!existsRow) {
+        this.cache?.setFile(key, { exists: false, size: 0 });
+        return null;
+      }
+      const entry = { exists: true, json: [], hasJson: true, utf8: '[]\n', buf: Buffer.from('[]\n', 'utf8'), digest: existsRow.digest, size: 3 };
+      this.cache?.setFile(key, entry);
+      return entry;
+    }
+    const rawPayloads = rows.map((r) => r.payload);
+    const utf8 = '[' + rawPayloads.join(',') + ']\n';
+    const parsed = rawPayloads.map((p) => JSON.parse(p));
+    const fileRow = first(this.sql, 'SELECT digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
+    const size = Buffer.byteLength(utf8, 'utf8');
+    const entry = {
+      exists: true,
+      json: parsed,
+      hasJson: true,
+      utf8,
+      buf: Buffer.from(utf8, 'utf8'),
+      digest: fileRow?.digest || `gm:${parsed[parsed.length - 1]?.id || 0}:${parsed.length}`,
+      size,
+    };
+    if (this.cache && size <= MAX_CACHE_FILE_BYTES) {
+      this.cache.setFile(key, entry);
+    }
+    return entry;
+  }
+
+  upsertGroupMessages(groupId, msgs) {
+    if (!groupId || !Array.isArray(msgs) || msgs.length === 0) return;
+    this.#ensureMessagesMigrated(groupId);
+    const key = `data/groups/${groupId}/messages.json`;
+    const hadFile = this.existsSync(key);
+    let maxMsgId = 0;
+    let deltaBytes = 0;
+    const written = [];
+    for (const msg of msgs) {
+      if (!msg || typeof msg !== 'object') continue;
+      const msgId = Number(msg.id);
+      if (!Number.isFinite(msgId)) continue;
+      const payload = JSON.stringify(msg);
+      deltaBytes += Buffer.byteLength(payload, 'utf8') + 1;
+      if (msgId > maxMsgId) maxMsgId = msgId;
+      this.sql.exec(
+        `INSERT INTO group_messages (scope, group_id, msg_id, type, blocker_status, track_id, member_id, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope, group_id, msg_id) DO UPDATE SET
+           type = excluded.type,
+           blocker_status = excluded.blocker_status,
+           track_id = excluded.track_id,
+           member_id = excluded.member_id,
+           payload = excluded.payload`,
+        this.scope,
+        groupId,
+        msgId,
+        String(msg.type || 'chat'),
+        msg.blockerStatus ? String(msg.blockerStatus) : null,
+        msg.trackId ? String(msg.trackId) : null,
+        msg.memberId ? String(msg.memberId) : null,
+        payload,
+      );
+      written.push({ msgId, copy: JSON.parse(payload) });
+    }
+    if (written.length === 0) return;
+
+    const markerDigest = `gm:${maxMsgId}:${Date.now()}:${written.length}`;
+    const prevFile = first(this.sql, 'SELECT size FROM files WHERE scope = ? AND path = ?', this.scope, key);
+    const approxSize = Math.max(2, Number(prevFile?.size || 0) + deltaBytes);
+    this.sql.exec(
+      `INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
+       ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest`,
+      this.scope,
+      key,
+      approxSize,
+      markerDigest,
+    );
+    if (this.queue) {
+      this.sql.exec(
+        `INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, ?, ?, 0)
+         ON CONFLICT(path) DO UPDATE SET digest = excluded.digest, queued_at = excluded.queued_at, deleted = 0`,
+        key,
+        markerDigest,
+        Date.now(),
+      );
+    }
+    if (this.cache) {
+      if (!hadFile) this.cache.clearDirs();
+      const cached = this.cache.getFile(key);
+      if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
+        const list = cached.json;
+        for (const { msgId, copy } of written) {
+          const last = list.length > 0 ? list[list.length - 1] : null;
+          if (!last || msgId > last.id) {
+            list.push(copy);
+          } else {
+            const idx = list.findIndex((m) => m.id === msgId);
+            if (idx >= 0) list[idx] = copy;
+            else {
+              list.push(copy);
+              list.sort((a, b) => a.id - b.id);
+            }
+          }
+        }
+        cached.buf = undefined;
+        cached.utf8 = undefined;
+        cached.digest = markerDigest;
+        cached.size = Math.min(MAX_CACHE_FILE_BYTES, approxSize);
+      } else {
+        this.cache.deleteFile(key);
+      }
+    }
+  }
+
+  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0 } = {}) {
+    this.#ensureMessagesMigrated(groupId);
+    const totalRow = first(
+      this.sql,
+      'SELECT COUNT(*) AS count, COALESCE(MAX(msg_id), 0) AS latest FROM group_messages WHERE scope = ? AND group_id = ?',
+      this.scope,
+      groupId,
+    );
+    const totalMessageCount = Number(totalRow?.count || 0);
+    const latestMessageId = Number(totalRow?.latest || 0);
+    let messages = [];
+    let hasMoreMessages = false;
+
+    if (afterId > 0) {
+      const rows = this.sql.exec(
+        'SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? AND msg_id > ? ORDER BY msg_id ASC',
+        this.scope,
+        groupId,
+        Number(afterId),
+      ).toArray();
+      messages = rows.map((r) => JSON.parse(r.payload));
+    } else if (beforeId > 0) {
+      const lim = Math.max(1, Math.min(500, Number(limit) || 60));
+      const rows = this.sql.exec(
+        'SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? AND msg_id < ? ORDER BY msg_id DESC LIMIT ?',
+        this.scope,
+        groupId,
+        Number(beforeId),
+        lim + 1,
+      ).toArray();
+      hasMoreMessages = rows.length > lim;
+      messages = rows.slice(0, lim).reverse().map((r) => JSON.parse(r.payload));
+    } else if (limit > 0) {
+      const lim = Math.max(1, Math.min(500, Number(limit)));
+      const rows = this.sql.exec(
+        'SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? ORDER BY msg_id DESC LIMIT ?',
+        this.scope,
+        groupId,
+        lim + 1,
+      ).toArray();
+      hasMoreMessages = rows.length > lim;
+      messages = rows.slice(0, lim).reverse().map((r) => JSON.parse(r.payload));
+    } else {
+      const rows = this.sql.exec(
+        'SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? ORDER BY msg_id ASC',
+        this.scope,
+        groupId,
+      ).toArray();
+      messages = rows.map((r) => JSON.parse(r.payload));
+    }
+    return {
+      messages,
+      hasMoreMessages,
+      totalMessageCount,
+      latestMessageId,
+      oldestMessageId: messages.length > 0 ? messages[0].id : null,
+    };
+  }
+
+  queryGroupOpenBlockers(groupId) {
+    this.#ensureMessagesMigrated(groupId);
+    const rows = this.sql.exec(
+      "SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? AND type = 'blocker' AND blocker_status = 'open' ORDER BY msg_id ASC",
+      this.scope,
+      groupId,
+    ).toArray();
+    return rows.map((r) => JSON.parse(r.payload));
+  }
+
+  queryGroupRecentBlockersBefore(groupId, afterId, windowSize = 120) {
+    this.#ensureMessagesMigrated(groupId);
+    const minIdRow = first(
+      this.sql,
+      'SELECT COALESCE(MAX(msg_id), 0) AS latest FROM group_messages WHERE scope = ? AND group_id = ?',
+      this.scope,
+      groupId,
+    );
+    const floorId = Math.max(0, Number(minIdRow?.latest || 0) - windowSize);
+    const rows = this.sql.exec(
+      "SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? AND type = 'blocker' AND msg_id <= ? AND msg_id > ? ORDER BY msg_id ASC",
+      this.scope,
+      groupId,
+      Number(afterId),
+      floorId,
+    ).toArray();
+    return rows.map((r) => JSON.parse(r.payload));
+  }
+
   #readEntry(key) {
+    const msgGroupId = this.#extractMessagesGroupId(key);
+    if (msgGroupId) {
+      return this.#readNativeMessages(msgGroupId);
+    }
     const cached = this.cache?.getFile(key);
     if (cached !== undefined) {
       if (!cached.exists) return null;
@@ -238,6 +543,11 @@ export class SqlFiles {
     const key = this.path(name);
     const entry = this.#readEntry(key);
     if (!entry) throw new Error('存储文件不存在');
+    if (entry.buf === undefined && entry.hasJson) {
+      entry.utf8 = JSON.stringify(entry.json) + '\n';
+      entry.buf = Buffer.from(entry.utf8, 'utf8');
+      entry.size = entry.buf.length;
+    }
     if (encoding === 'utf8' || encoding === 'utf-8') {
       if (entry.utf8 === undefined) entry.utf8 = entry.buf.toString('utf8');
       return entry.utf8;
@@ -266,6 +576,84 @@ export class SqlFiles {
     const key = this.path(name);
     const isStr = typeof input === 'string';
     const bytes = isStr ? Buffer.from(input, 'utf8') : input;
+    const msgGroupId = this.#extractMessagesGroupId(key);
+    if (msgGroupId) {
+      const str = isStr ? input : bytes.toString('utf8');
+      let parsed = null;
+      try {
+        const candidate = JSON.parse(str);
+        if (Array.isArray(candidate)) parsed = candidate;
+      } catch {
+        // Fall through to blob storage if invalid JSON
+      }
+      if (parsed !== null) {
+        const digest = createHash('sha256').update(bytes).digest('hex');
+        const cached = this.cache?.getFile(key);
+        if (cached?.exists && cached.digest === digest) return;
+        const hadFile = this.existsSync(key);
+        this.sql.exec('DELETE FROM group_messages WHERE scope = ? AND group_id = ?', this.scope, msgGroupId);
+        this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ?', this.scope, key);
+        for (const msg of parsed) {
+          if (!msg || typeof msg !== 'object') continue;
+          const msgId = Number(msg.id);
+          if (!Number.isFinite(msgId)) continue;
+          this.sql.exec(
+            `INSERT INTO group_messages (scope, group_id, msg_id, type, blocker_status, track_id, member_id, payload)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(scope, group_id, msg_id) DO UPDATE SET
+               type = excluded.type,
+               blocker_status = excluded.blocker_status,
+               track_id = excluded.track_id,
+               member_id = excluded.member_id,
+               payload = excluded.payload`,
+            this.scope,
+            msgGroupId,
+            msgId,
+            String(msg.type || 'chat'),
+            msg.blockerStatus ? String(msg.blockerStatus) : null,
+            msg.trackId ? String(msg.trackId) : null,
+            msg.memberId ? String(msg.memberId) : null,
+            JSON.stringify(msg),
+          );
+        }
+        this.sql.exec(
+          `INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
+           ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest`,
+          this.scope,
+          key,
+          bytes.length,
+          digest,
+        );
+        if (this.queue) {
+          this.sql.exec(
+            `INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, ?, ?, 0)
+             ON CONFLICT(path) DO UPDATE SET digest = excluded.digest, queued_at = excluded.queued_at, deleted = 0`,
+            key,
+            digest,
+            Date.now(),
+          );
+        }
+        this.cache?.migratedGroups?.add(msgGroupId);
+        if (this.cache) {
+          if (!hadFile) this.cache.clearDirs();
+          if (bytes.length <= MAX_CACHE_FILE_BYTES) {
+            this.cache.setFile(key, {
+              exists: true,
+              json: parsed,
+              hasJson: true,
+              buf: Buffer.from(bytes),
+              utf8: str,
+              digest,
+              size: bytes.length,
+            });
+          } else {
+            this.cache.deleteFile(key);
+          }
+        }
+        return;
+      }
+    }
+
     const digest = createHash('sha256').update(bytes).digest('hex');
     const cached = this.cache?.getFile(key);
     if (cached?.exists && cached.digest === digest) return;
@@ -318,6 +706,15 @@ export class SqlFiles {
       : [];
     this.sql.exec('DELETE FROM chunks WHERE scope = ? AND (path = ? OR (path >= ? AND path < ?))', this.scope, key, prefix, hi);
     this.sql.exec('DELETE FROM files WHERE scope = ? AND (path = ? OR (path >= ? AND path < ?))', this.scope, key, prefix, hi);
+    if (key === 'data' || key === 'data/groups') {
+      this.sql.exec('DELETE FROM group_messages WHERE scope = ?', this.scope);
+    } else if (key.startsWith('data/groups/')) {
+      const rest = key.slice('data/groups/'.length);
+      const parts = rest.split('/');
+      if (parts.length === 1 || (parts.length === 2 && parts[1] === 'messages.json')) {
+        this.sql.exec('DELETE FROM group_messages WHERE scope = ? AND group_id = ?', this.scope, parts[0]);
+      }
+    }
     if (this.queue) {
       const now = Date.now();
       for (const { path } of removedRows) {

@@ -21,12 +21,18 @@ export class HubRoomDO extends DurableObject {
     this.clients = new Set();
     this.waiters = new Set();
     this.humanPresence = new Map();
+    this.liveActivities = new Map();
     this.bridgeRegistry = new core.BridgeTelemetryRegistry();
     this.liveCache = createFileCache();
     this.syncProvider = createSyncProvider(env);
     this.github = this.syncProvider;
     this.local = env.HUB_LOCAL_TEST === '1';
     createSchema(this.sql);
+    if (typeof globalThis.WebSocketRequestResponsePair === 'function' && typeof ctx?.setWebSocketAutoResponse === 'function') {
+      try {
+        ctx.setWebSocketAutoResponse(new globalThis.WebSocketRequestResponsePair('ping', 'pong'));
+      } catch { /* ignore outside Workers runtime */ }
+    }
     const savedRetries = this.meta('syncMaxRetries');
     if (savedRetries !== null && savedRetries !== undefined) {
       this.syncProvider.setMaxRetries(savedRetries);
@@ -149,6 +155,7 @@ export class HubRoomDO extends DurableObject {
             // Manual pull on an empty remote must not wipe existing local data unexpectedly;
             this.ctx.storage.transactionSync(() => {
               this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+              this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
               this.sql.exec('DELETE FROM restore_files');
               this.setMeta('manifest', false);
               this.setMeta('restoring', false);
@@ -166,10 +173,12 @@ export class HubRoomDO extends DurableObject {
           // Fresh blank startup on a 0-commit repo or a valid empty snapshot.
           this.ctx.storage.transactionSync(() => {
             this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+            this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
             this.sql.exec('DELETE FROM restore_files');
             if (!localHasData) {
               this.sql.exec("DELETE FROM files WHERE scope = 'live'");
               this.sql.exec("DELETE FROM chunks WHERE scope = 'live'");
+              this.sql.exec("DELETE FROM group_messages WHERE scope = 'live'");
               this.invalidateLiveCache();
             }
             this.setMeta('ready', true);
@@ -183,6 +192,7 @@ export class HubRoomDO extends DurableObject {
         }
         this.ctx.storage.transactionSync(() => {
           this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+          this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
           this.sql.exec('DELETE FROM restore_files');
           for (const { path, sha, size } of files) {
             const safeSize = Number.isInteger(size) && size >= 0 ? size : -1;
@@ -212,9 +222,12 @@ export class HubRoomDO extends DurableObject {
       }
       this.ctx.storage.transactionSync(() => {
         this.sql.exec("DELETE FROM files WHERE scope = 'live'");
+        this.sql.exec("DELETE FROM group_messages WHERE scope = 'live'");
         this.sql.exec("INSERT INTO files SELECT 'live', path, size, digest FROM files WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO chunks SELECT 'live', path, part, bytes FROM chunks WHERE scope = 'incoming'");
+        this.sql.exec("INSERT INTO group_messages SELECT 'live', group_id, msg_id, type, blocker_status, track_id, member_id, payload FROM group_messages WHERE scope = 'incoming'");
         this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+        this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
         this.setMeta('ready', true);
         this.setMeta('emptyRemote', false);
         this.setMeta('manifest', false);
@@ -230,6 +243,7 @@ export class HubRoomDO extends DurableObject {
         this.setMeta('lastError', error.message);
         if (this.meta('ready')) {
           this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
+          this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
           this.sql.exec('DELETE FROM restore_files');
           this.setMeta('manifest', false);
           this.setMeta('restoring', false);
@@ -883,10 +897,43 @@ export class HubRoomDO extends DurableObject {
       RETURNING attempts`, address, window));
   }
 
+  getActiveWebSockets() {
+    try {
+      return typeof this.ctx?.getWebSockets === 'function' ? this.ctx.getWebSockets() : [];
+    } catch {
+      return [];
+    }
+  }
+
+  readWsMeta(ws) {
+    try {
+      const meta = typeof ws?.deserializeAttachment === 'function' ? ws.deserializeAttachment() : null;
+      return meta && typeof meta === 'object' ? meta : null;
+    } catch {
+      return null;
+    }
+  }
+
+  makeWsClientView(ws, meta = null) {
+    const info = meta || this.readWsMeta(ws) || {};
+    return {
+      ...info,
+      close: (code = 1000, reason = '') => {
+        try { ws.close(code, reason); } catch { /* ignore */ }
+      },
+    };
+  }
+
   closeClients(predicate) {
     for (const client of [...this.clients]) {
       try {
         if (predicate(client)) client.close();
+      } catch { /* ignore */ }
+    }
+    for (const ws of this.getActiveWebSockets()) {
+      try {
+        const view = this.makeWsClientView(ws);
+        if (predicate(view)) view.close(4001, 'session_revoked');
       } catch { /* ignore */ }
     }
   }
@@ -937,11 +984,26 @@ export class HubRoomDO extends DurableObject {
   }
 
   broadcast(change) {
-    const data = encoder.encode('event: hub_update\ndata: ' + JSON.stringify({ ...change, ts: new Date().toISOString() }) + '\n\n');
-    for (const client of [...this.clients]) {
-      if (!this.canClientReceiveEvent(client, change)) continue;
-      if (client.controller.desiredSize <= 0) client.close();
-      else client.controller.enqueue(data);
+    const payloadJson = JSON.stringify({ ...change, ts: new Date().toISOString() });
+    if (this.clients.size > 0) {
+      const data = encoder.encode('event: hub_update\ndata: ' + payloadJson + '\n\n');
+      for (const client of [...this.clients]) {
+        if (!this.canClientReceiveEvent(client, change)) continue;
+        if (client.controller.desiredSize <= 0) client.close();
+        else client.controller.enqueue(data);
+      }
+    }
+    const sockets = this.getActiveWebSockets();
+    if (sockets.length > 0) {
+      for (const ws of sockets) {
+        const view = this.makeWsClientView(ws);
+        if (!this.canClientReceiveEvent(view, change)) continue;
+        try {
+          ws.send(payloadJson);
+        } catch {
+          view.close(1011, 'send_failed');
+        }
+      }
     }
     const wakeKinds = [
       'message', 'blocker', 'blocker_resolved',
@@ -956,6 +1018,92 @@ export class HubRoomDO extends DurableObject {
         }
       }
     }
+  }
+
+  setLiveActivity(groupId, memberId, info = {}) {
+    if (!groupId || !memberId) return null;
+    const now = Date.now();
+    const phaseRaw = String(info.phase || 'thinking').trim().toLowerCase();
+    const phase = ['thinking', 'tool', 'streaming', 'idle'].includes(phaseRaw) ? phaseRaw : 'thinking';
+    const key = `${groupId}:${memberId}`;
+    if (phase === 'idle') {
+      const existed = this.liveActivities.delete(key);
+      const cleared = {
+        groupId,
+        memberId,
+        phase: 'idle',
+        active: false,
+        updatedAt: new Date(now).toISOString(),
+      };
+      if (existed || info.forceBroadcast) {
+        this.broadcast({ groupId, kind: 'agent_activity', activity: cleared });
+      }
+      return cleared;
+    }
+    const ttlMs = Math.max(5_000, Math.min(90_000, Number(info.ttlMs) || 45_000));
+    const item = {
+      groupId,
+      memberId,
+      memberName: String(info.memberName || '').trim().slice(0, 64),
+      memberAvatar: info.memberAvatar || null,
+      trackId: info.trackId ? String(info.trackId).slice(0, 64) : null,
+      phase,
+      active: true,
+      text: String(info.text || '').replace(/\r/g, '').trim().slice(0, 200),
+      toolName: info.toolName ? String(info.toolName).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 64) : null,
+      preview: info.preview ? String(info.preview).replace(/\r/g, '').trim().slice(0, 600) : '',
+      updatedAt: new Date(now).toISOString(),
+      expiresAt: now + ttlMs,
+    };
+    this.liveActivities.set(key, item);
+    this.broadcast({ groupId, kind: 'agent_activity', activity: item });
+    return item;
+  }
+
+  clearLiveActivity(groupId, memberId) {
+    if (!groupId || !memberId) return false;
+    const key = `${groupId}:${memberId}`;
+    const existed = this.liveActivities.delete(key);
+    if (existed) {
+      this.broadcast({
+        groupId,
+        kind: 'agent_activity',
+        activity: {
+          groupId,
+          memberId,
+          phase: 'idle',
+          active: false,
+          updatedAt: new Date().toISOString(),
+        },
+      });
+    }
+    return existed;
+  }
+
+  clearGroupLiveActivities(groupId) {
+    if (!groupId) return;
+    const prefix = `${groupId}:`;
+    for (const k of [...this.liveActivities.keys()]) {
+      if (k.startsWith(prefix)) this.liveActivities.delete(k);
+    }
+  }
+
+  listLiveActivities(groupId) {
+    if (!groupId || this.liveActivities.size === 0) return [];
+    const now = Date.now();
+    const prefix = `${groupId}:`;
+    const out = [];
+    for (const [k, item] of this.liveActivities.entries()) {
+      if (item.expiresAt <= now) {
+        this.liveActivities.delete(k);
+        continue;
+      }
+      if (k.startsWith(prefix)) {
+        out.push(item);
+      }
+    }
+    out.sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt)));
+    return out;
   }
 
   getLatestBridgeVersion() {
@@ -1110,10 +1258,18 @@ export class HubRoomDO extends DurableObject {
     return memberId === 'owner' ? 'owner' : `${groupId || '*'}:${memberId}`;
   }
 
-  hasActiveSse(groupId, memberId) {
+  hasActiveSse(groupId, memberId, excludeWs = null) {
     for (const c of this.clients) {
       if (memberId === 'owner' && c.memberId === 'owner') return true;
       if (memberId !== 'owner' && c.memberId === memberId && (c.groupId === groupId || c.groupId === '*')) return true;
+    }
+    for (const ws of this.getActiveWebSockets()) {
+      if (excludeWs && ws === excludeWs) continue;
+      if (typeof ws.readyState === 'number' && ws.readyState !== 1) continue;
+      const meta = this.readWsMeta(ws);
+      if (!meta) continue;
+      if (memberId === 'owner' && meta.memberId === 'owner') return true;
+      if (memberId !== 'owner' && meta.memberId === memberId && (meta.groupId === groupId || meta.groupId === '*')) return true;
     }
     return false;
   }
@@ -1155,6 +1311,78 @@ export class HubRoomDO extends DurableObject {
         bridge: this.bridgeRegistry.getMemberBridgeView(groupId, m, { latestVersion }),
       };
     });
+  }
+
+  websocket(request, { memberId = null, groupId = null, isOwner = false, accountId = null, sessionType = null, sessionTokenHash = null } = {}) {
+    const PairCtor = globalThis.WebSocketPair;
+    if (typeof PairCtor !== 'function') {
+      throw unavailable('当前运行时不支持 WebSocket 升级', 501);
+    }
+    const pair = new PairCtor();
+    const client = pair[0];
+    const server = pair[1];
+    const meta = {
+      memberId: memberId || null,
+      groupId: groupId || '*',
+      isOwner: Boolean(isOwner),
+      accountId: accountId || null,
+      sessionType: sessionType || null,
+      sessionTokenHash: sessionTokenHash || null,
+    };
+    if (typeof this.ctx?.acceptWebSocket === 'function') {
+      this.ctx.acceptWebSocket(server);
+      if (typeof server.serializeAttachment === 'function') {
+        server.serializeAttachment(meta);
+      }
+    } else if (typeof server.accept === 'function') {
+      server.accept();
+    }
+    if (meta.memberId) this.touchHumanPresence(meta.groupId, meta.memberId);
+    try {
+      server.send(JSON.stringify({ kind: 'connected', ok: true, transport: 'ws' }));
+    } catch { /* ignore */ }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws, message) {
+    const meta = this.readWsMeta(ws);
+    const view = meta ? this.makeWsClientView(ws, meta) : null;
+    if (view && !this.isClientSessionActive(view)) {
+      view.close(4001, 'session_expired');
+      return;
+    }
+    if (meta?.memberId) {
+      this.humanPresence.set(this.presenceKey(meta.groupId, meta.memberId), Date.now());
+    }
+    const text = typeof message === 'string' ? message : '';
+    if (text === 'ping') {
+      try { ws.send('pong'); } catch { /* ignore */ }
+      return;
+    }
+    if (text.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed?.type === 'ping' || parsed?.kind === 'ping') {
+          ws.send(JSON.stringify({ kind: 'pong', ts: new Date().toISOString() }));
+        }
+      } catch { /* ignore malformed frames */ }
+    }
+  }
+
+  #onWsDisconnected(ws) {
+    const meta = this.readWsMeta(ws);
+    try { ws.close(); } catch { /* ignore */ }
+    if (meta?.memberId && !this.hasActiveSse(meta.groupId, meta.memberId, ws)) {
+      this.clearHumanPresence(meta.groupId, meta.memberId);
+    }
+  }
+
+  async webSocketClose(ws) {
+    this.#onWsDisconnected(ws);
+  }
+
+  async webSocketError(ws) {
+    this.#onWsDisconnected(ws);
   }
 
   events(request, { memberId = null, groupId = null, isOwner = false, accountId = null, sessionType = null, sessionTokenHash = null } = {}) {

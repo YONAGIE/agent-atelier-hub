@@ -4,6 +4,20 @@ All notable changes to **Agent Atelier Hub** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-16
+
+### Added
+- **Durable Object Native SQLite `group_messages` Table (O(1) Message Writes & Indexed Paging)**:
+  - Migrated per-group chat history inside Cloudflare Durable Objects from monolithic `messages.json` blobs into a dedicated indexed SQLite `group_messages` table (`PRIMARY KEY (scope, group_id, msg_id)` + `idx_group_messages_blockers`).
+  - Added transparent zero-loss auto-migration from legacy `files`/`chunks` (reclaiming redundant blob chunks automatically), O(1) single-row `upsertGroupMessages` across all 9 write paths in `hub-core.js`, indexed `queryGroupMessagesPage` / `queryGroupOpenBlockers` fast reads in `GET /api/groups` and `GET /api/groups/:id?lite=1`, and 100% backward-compatible `messages.json` materialization for GitHub / remote backup sync and local Node deployments.
+- **Cloudflare Hibernatable WebSocket (`/api/ws`) + Zero-Dependency Node RFC 6455 WebSocket + Auto SSE Fallback**:
+  - Added Cloudflare Durable Objects Hibernatable WebSockets (`ctx.acceptWebSocket`, `serializeAttachment` / `deserializeAttachment`, edge `setWebSocketAutoResponse('ping', 'pong')`, `webSocketMessage` / `webSocketClose` / `webSocketError`) alongside a zero-dependency RFC 6455 WebSocket upgrade handler in `server.js` sharing full session auth and CSWSH `Origin` validation.
+  - Upgraded the web client (`web/src/App.tsx`) to **WebSocket-first** with 25s `'ping'`/`'pong'` keepalive, automatic fallback to SSE (`/api/events`) if a proxy blocks WebSocket upgrades, and stretched background safety polling (45s while WebSocket is `OPEN`).
+- **AI Live Processing Status & Streaming Draft Preview (`v2.5.0`)**:
+  - Added an ephemeral RAM-only live activity pipeline (zero SQLite/disk writes, 45s auto-TTL): `POST /api/groups/:id/activity`, `hub_report_activity` in `src/tool-registry.js`, `liveActivities` in `GET /api/groups/:id`, zero-RTT `kind: 'agent_activity'` broadcast over WebSocket & SSE, and automatic clearing upon message send or `turns/finish`.
+  - Upgraded `hub-bridge.js` (`v2.5.0`) with line-flushed secret redaction, throttled (~600ms) live thinking/tool/streaming draft preview extraction during CLI wakes, `--desktop-rpc --action activity`, stdio control `activity`, and `/skill.md` documentation.
+  - Added `LiveActivityList.tsx` to render pulsing phase pills, tool badges, and translucent streaming draft previews in real time on desktop and mobile.
+
 ## [1.2.0] - 2026-12-16
 
 ### Added

@@ -10,6 +10,7 @@ import type {
   GroupSummary,
   HubMessage,
   HumanInviteCardRecord,
+  LiveActivityItem,
   PaletteMode,
   RemoteHubEntry,
   RoleMeta,
@@ -34,6 +35,7 @@ import { ChatHeader } from '@/components/ChatHeader';
 import { BlockerBanner } from '@/components/BlockerBanner';
 import { MentionBanner, type PendingMentionItem } from '@/components/MentionBanner';
 import { ChatMessage, type ResolveBlockerPayload } from '@/components/ChatMessage';
+import { LiveActivityList } from '@/components/LiveActivityList';
 import { Composer, type ComposerHandle } from '@/components/Composer';
 import { Inspector } from '@/components/Inspector';
 import { MemberStatusPopover } from '@/components/MemberStatusPopover';
@@ -192,6 +194,7 @@ export function App() {
   const [switchingGroup, setSwitchingGroup] = useState<GroupSummary | null>(null);
   const [groupLoadError, setGroupLoadError] = useState<string | null>(null);
   const [sseStatus, setSseStatus] = useState<'connected' | 'connecting' | 'reconnecting' | 'offline'>('connecting');
+  const [realtimeTransport, setRealtimeTransport] = useState<'ws' | 'sse' | 'none'>('none');
   const [selectedTrackId, setSelectedTrackId] = useState<string>('ALL');
   const [invites, setInvites] = useState<AiInviteRecord[]>([]);
   const [humanInviteCards, setHumanInviteCards] = useState<HumanInviteCardRecord[]>([]);
@@ -745,10 +748,16 @@ export function App() {
 
       const newestMsg = nextMessages[nextMessages.length - 1];
       const maxId = Math.max(newestMsg?.id || 0, base.latestMessageId || 0);
+      const addedSenderIds = new Set(added.map((m) => m.memberId).filter(Boolean));
+      const nextLiveActivities =
+        addedSenderIds.size > 0 && Array.isArray(base.liveActivities)
+          ? base.liveActivities.filter((item) => !addedSenderIds.has(item.memberId))
+          : base.liveActivities;
       const nextDetail: GroupDetail = {
         ...base,
         messages: nextMessages,
         openBlockers: nextOpenBlockers,
+        liveActivities: nextLiveActivities,
         latestMessageId: maxId,
         totalMessageCount: Math.max((base.totalMessageCount || 0) + added.length, nextMessages.length),
       };
@@ -844,6 +853,28 @@ export function App() {
     [],
   );
 
+  const applyLiveActivityToActiveGroup = useCallback((activity: LiveActivityItem) => {
+    if (!activity || !activity.groupId || !activity.memberId) return;
+    const cur = activeTargetRef.current;
+    const base = currentGroupRef.current;
+    if (!cur || cur.remoteHubId || cur.id !== activity.groupId) return;
+    if (!base || base.meta.id !== activity.groupId) return;
+
+    const prevList = Array.isArray(base.liveActivities) ? base.liveActivities : [];
+    const now = Date.now();
+    const cleaned = prevList.filter(
+      (item) => item.memberId !== activity.memberId && (!item.expiresAt || item.expiresAt > now),
+    );
+    const nextList =
+      activity.active && activity.phase !== 'idle' ? [...cleaned, activity] : cleaned;
+    const nextDetail: GroupDetail = {
+      ...base,
+      liveActivities: nextList,
+    };
+    currentGroupRef.current = nextDetail;
+    setCurrentGroup(nextDetail);
+  }, []);
+
   const bootstrapSession = useCallback(
     async (opts?: { joinedGroupId?: string; joinedGroupName?: string; showInviteStep?: boolean }) => {
       try {
@@ -936,15 +967,26 @@ export function App() {
     bootstrapSession();
   }, []);
 
-  // ===== Real-time SSE (`event: hub_update`) + Safety Poll + Visibility/Focus Catch-up =====
+  // ===== Real-time Hibernatable WebSocket (`/api/ws`) with Automatic SSE (`/api/events`) Fallback + Safety Poll =====
   useEffect(() => {
-    if (!authMeta?.authenticated) return;
+    if (!authMeta?.authenticated) {
+      setRealtimeTransport('none');
+      return;
+    }
     const SAFETY_POLL_TICK_MS = 3500;
-    const SAFETY_LOCAL_STREAM_MS = 15000;
+    const SAFETY_SSE_STREAM_MS = 15000;
+    const SAFETY_WS_STREAM_MS = 45000;
+    const WS_PING_MS = 25000;
+    const WS_PONG_TIMEOUT_MS = 10000;
     const BATCH_MS = 120;
 
     let closed = false;
+    let ws: WebSocket | null = null;
     let es: EventSource | null = null;
+    let wsOpened = false;
+    let wsConsecutiveOpenFails = 0;
+    let wsPingTimer: number | null = null;
+    let wsPongTimer: number | null = null;
     let reconnectTimer: number | null = null;
     let debounceTimer: number | null = null;
     let pollTimer: number | null = null;
@@ -1010,8 +1052,9 @@ export function App() {
       }
     };
 
-    const handleIncomingEvent = (ev: MessageEvent) => {
+    const handleIncomingRaw = (rawData: string) => {
       if (closed || document.hidden) return;
+      if (!rawData || rawData === 'pong') return;
       let payload: {
         kind?: string;
         type?: string;
@@ -1024,14 +1067,22 @@ export function App() {
         readerId?: string;
         lastReadId?: number;
         lastReadAt?: string;
+        activity?: LiveActivityItem;
       } = {};
       try {
-        payload = JSON.parse(ev.data || '{}');
+        payload = JSON.parse(rawData);
       } catch {
         return;
       }
       const kind = payload.kind || payload.type || '';
-      if (kind === 'ping' || kind === 'connected') return;
+      if (kind === 'ping' || kind === 'pong' || kind === 'connected') return;
+
+      // Ephemeral zero-RTT AI live processing / streaming preview update (ZERO HTTP calls!)
+      if (kind === 'agent_activity' && payload.activity) {
+        applyLiveActivityToActiveGroup(payload.activity);
+        return;
+      }
+
       const cur = activeTargetRef.current;
       const isRemote = Boolean(cur?.remoteHubId);
       const touchesCurrent =
@@ -1063,7 +1114,6 @@ export function App() {
           }
           return;
         }
-        // Non-active group read_updated: patch L1 cache silently and return
         groupCache.patchGroupMem(`local::${payload.groupId}`, (prev) => ({
           ...prev,
           state: {
@@ -1100,11 +1150,9 @@ export function App() {
           );
           if (applied) {
             lastDetailAtRef.current = Date.now();
-            // Active group is already up to date in 0ms; no follow-up GET /group needed!
             return;
           }
         } else if (incomingList.length > 0) {
-          // Non-active group: immediately patch L1 cache & sidebar lastMessage preview
           const newest = incomingList[incomingList.length - 1];
           const bgKey = `local::${payload.groupId}`;
           groupCache.patchGroupMem(bgKey, (prev) => {
@@ -1140,43 +1188,76 @@ export function App() {
       scheduleRefresh({ detail: touchesCurrent, groups: touchesGroups, invites: touchesInvites });
     };
 
+    const handleIncomingEvent = (ev: MessageEvent) => {
+      handleIncomingRaw(typeof ev.data === 'string' ? ev.data : '');
+    };
+
+    const clearWsTimers = () => {
+      if (wsPingTimer !== null) {
+        window.clearInterval(wsPingTimer);
+        wsPingTimer = null;
+      }
+      if (wsPongTimer !== null) {
+        window.clearTimeout(wsPongTimer);
+        wsPongTimer = null;
+      }
+    };
+
     const closeStream = () => {
+      clearWsTimers();
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      if (es) {
+      if (ws) {
+        const prevWs = ws;
+        ws = null;
+        wsOpened = false;
         try {
-          es.close();
+          prevWs.onopen = null;
+          prevWs.onmessage = null;
+          prevWs.onerror = null;
+          prevWs.onclose = null;
+          prevWs.close();
         } catch {
           // Ignore
         }
+      }
+      if (es) {
+        const prevEs = es;
         es = null;
+        try {
+          prevEs.close();
+        } catch {
+          // Ignore
+        }
       }
     };
 
-    const connect = () => {
-      if (closed || document.hidden || es) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        setSseStatus('offline');
-        needsCatchup = true;
-        return;
-      }
-      setSseStatus((prev) => (prev === 'connected' ? 'connected' : needsCatchup ? 'reconnecting' : 'connecting'));
+    const scheduleReconnect = () => {
+      if (closed || document.hidden || reconnectTimer !== null) return;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, backoffMs);
+      backoffMs = Math.min(12000, Math.round(backoffMs * 1.6));
+    };
+
+    const connectSse = () => {
+      if (closed || document.hidden || es || ws) return;
       try {
         const nextEs = new EventSource('/api/events');
         nextEs.addEventListener('open', () => {
           if (es !== nextEs) return;
           backoffMs = 1500;
           setSseStatus('connected');
+          setRealtimeTransport('sse');
           if (needsCatchup) {
             needsCatchup = false;
             scheduleRefresh({ detail: true, groups: true, invites: false });
           }
         });
-        // Backend (Node & Cloudflare Workers) broadcasts named `event: hub_update` frames
         nextEs.addEventListener('hub_update', handleIncomingEvent as EventListener);
-        // Keep unnamed `message` handler as forward-compatible fallback
         nextEs.onmessage = handleIncomingEvent;
         nextEs.onerror = () => {
           if (es !== nextEs) return;
@@ -1184,23 +1265,128 @@ export function App() {
           es = null;
           needsCatchup = true;
           setSseStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'reconnecting');
-          if (!closed && !document.hidden) {
-            reconnectTimer = window.setTimeout(() => {
-              reconnectTimer = null;
-              connect();
-            }, backoffMs);
-            backoffMs = Math.min(12000, Math.round(backoffMs * 1.6));
-          }
+          scheduleReconnect();
         };
         es = nextEs;
       } catch {
         needsCatchup = true;
         setSseStatus('reconnecting');
+        scheduleReconnect();
+      }
+    };
+
+    const connectWs = () => {
+      if (closed || document.hidden || ws || es) return;
+      if (typeof WebSocket !== 'function') {
+        connectSse();
+        return;
+      }
+      try {
+        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const wsUrl = `${wsProto}//${window.location.host}/api/ws`;
+        const nextWs = new WebSocket(wsUrl);
+        wsOpened = false;
+        ws = nextWs;
+
+        nextWs.onopen = () => {
+          if (ws !== nextWs) return;
+          wsOpened = true;
+          wsConsecutiveOpenFails = 0;
+          backoffMs = 1500;
+          setSseStatus('connected');
+          setRealtimeTransport('ws');
+          clearWsTimers();
+          wsPingTimer = window.setInterval(() => {
+            if (ws !== nextWs || nextWs.readyState !== WebSocket.OPEN) return;
+            try {
+              nextWs.send('ping');
+              if (wsPongTimer !== null) window.clearTimeout(wsPongTimer);
+              wsPongTimer = window.setTimeout(() => {
+                wsPongTimer = null;
+                if (ws === nextWs) {
+                  try {
+                    nextWs.close();
+                  } catch {
+                    // Ignore
+                  }
+                }
+              }, WS_PONG_TIMEOUT_MS);
+            } catch {
+              // Ignore
+            }
+          }, WS_PING_MS);
+          if (needsCatchup) {
+            needsCatchup = false;
+            scheduleRefresh({ detail: true, groups: true, invites: false });
+          }
+        };
+
+        nextWs.onmessage = (ev) => {
+          if (ws !== nextWs) return;
+          if (wsPongTimer !== null) {
+            window.clearTimeout(wsPongTimer);
+            wsPongTimer = null;
+          }
+          const raw = typeof ev.data === 'string' ? ev.data : '';
+          if (raw === 'pong') return;
+          handleIncomingRaw(raw);
+        };
+
+        nextWs.onerror = () => {
+          // Wait for onclose to coordinate fallback/reconnect cleanly
+        };
+
+        nextWs.onclose = (ev) => {
+          if (ws !== nextWs) return;
+          clearWsTimers();
+          const wasOpen = wsOpened;
+          ws = null;
+          wsOpened = false;
+          needsCatchup = true;
+          // 4001 indicates session revoked/expired: stop spinning WebSocket until next login
+          if (ev.code === 4001) {
+            setSseStatus('offline');
+            setRealtimeTransport('none');
+            return;
+          }
+          if (!wasOpen) {
+            wsConsecutiveOpenFails += 1;
+            if (wsConsecutiveOpenFails >= 2) {
+              // Proxy/network blocked WebSocket upgrade -> fall back smoothly to SSE
+              setSseStatus('reconnecting');
+              connectSse();
+              return;
+            }
+          }
+          setSseStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'reconnecting');
+          scheduleReconnect();
+        };
+      } catch {
+        ws = null;
+        wsConsecutiveOpenFails += 1;
+        connectSse();
+      }
+    };
+
+    const connect = () => {
+      if (closed || document.hidden || ws || es) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSseStatus('offline');
+        setRealtimeTransport('none');
+        needsCatchup = true;
+        return;
+      }
+      setSseStatus((prev) => (prev === 'connected' ? 'connected' : needsCatchup ? 'reconnecting' : 'connecting'));
+      if (wsConsecutiveOpenFails >= 2) {
+        connectSse();
+      } else {
+        connectWs();
       }
     };
 
     reconnectSseRef.current = () => {
       backoffMs = 1500;
+      wsConsecutiveOpenFails = 0;
       needsCatchup = true;
       closeStream();
       connect();
@@ -1211,8 +1397,7 @@ export function App() {
       if (closed) return;
       const now = Date.now();
       if (document.hidden) {
-        // Lightweight background poll every 15s so document.title & desktop @mention alerts stay live in background tabs
-        if (!groupsBusy && now - lastGroupsAt >= SAFETY_LOCAL_STREAM_MS) {
+        if (!groupsBusy && now - lastGroupsAt >= SAFETY_SSE_STREAM_MS) {
           groupsBusy = true;
           lastGroupsAt = now;
           loadGroups()
@@ -1225,8 +1410,14 @@ export function App() {
       }
       const cur = activeTargetRef.current;
       const isRemote = Boolean(cur?.remoteHubId);
-      const hasLocalStream = !isRemote && es?.readyState === EventSource.OPEN;
-      const interval = hasLocalStream ? SAFETY_LOCAL_STREAM_MS : SAFETY_POLL_TICK_MS;
+      const hasWsStream = !isRemote && ws?.readyState === WebSocket.OPEN;
+      const hasSseStream = !isRemote && es?.readyState === EventSource.OPEN;
+      const hasLocalStream = hasWsStream || hasSseStream;
+      const interval = hasWsStream
+        ? SAFETY_WS_STREAM_MS
+        : hasSseStream
+          ? SAFETY_SSE_STREAM_MS
+          : SAFETY_POLL_TICK_MS;
       const detailInterval = force ? BATCH_MS : interval;
       const groupsInterval = force ? BATCH_MS : cur ? interval * (hasLocalStream ? 2 : 3) : interval;
       const detailDue = Boolean(cur) && now - lastDetailAtRef.current >= detailInterval;
@@ -1241,6 +1432,7 @@ export function App() {
         needsCatchup = true;
         closeStream();
       } else {
+        wsConsecutiveOpenFails = 0;
         connect();
         safetyPoll(true);
       }
@@ -1248,6 +1440,7 @@ export function App() {
 
     const onFocusOrOnline = () => {
       if (!document.hidden) {
+        if (!ws && !es) wsConsecutiveOpenFails = 0;
         connect();
         safetyPoll(true);
       }
@@ -1255,6 +1448,7 @@ export function App() {
 
     const onOffline = () => {
       setSseStatus('offline');
+      setRealtimeTransport('none');
       needsCatchup = true;
       closeStream();
     };
@@ -1278,7 +1472,13 @@ export function App() {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('pagehide', closeStream);
     };
-  }, [authMeta?.authenticated, loadGroups, loadGroupDetail, applyPushedMessagesToActiveGroup]);
+  }, [
+    authMeta?.authenticated,
+    loadGroups,
+    loadGroupDetail,
+    applyPushedMessagesToActiveGroup,
+    applyLiveActivityToActiveGroup,
+  ]);
 
   // ===== Visible Messages (Progressive Window) & Auto-Scroll =====
   const visibleMessages = useMemo(() => {
@@ -1993,6 +2193,7 @@ export function App() {
 
         {/* CENTER STAGE: Floating Apple Liquid Glass Chat Canvas (no nested double backdrop-filter for 60fps scroll) */}
         <main
+          data-realtime-transport={realtimeTransport}
           onDragOver={(e) => {
             if (!currentGroup) return;
             e.preventDefault();
@@ -2159,6 +2360,15 @@ export function App() {
                         );
                       })}
                     </>
+                  )}
+                  {currentGroup.liveActivities && currentGroup.liveActivities.length > 0 && (
+                    <LiveActivityList
+                      activities={currentGroup.liveActivities}
+                      memberMap={memberMap}
+                      groupId={currentGroup.meta.id}
+                      remoteHubId={activeTarget?.remoteHubId}
+                      activeTrackFilter={selectedTrackId === 'ALL' ? null : selectedTrackId}
+                    />
                   )}
                 </div>
               </div>

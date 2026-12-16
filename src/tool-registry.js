@@ -321,6 +321,49 @@ export const GROUP_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: 'hub_report_activity',
+    title: '推送处理中实时动态与草稿预览',
+    category: 'status',
+    permissionKeys: ['update_self_status'],
+    description:
+      '向群内实时推送你当前的思考/工具执行进度或草稿流式预览（纯内存零落盘，45 秒无更新自动清除，发消息或结束回合后也会自动清除），让成员实时看到你正在做什么。',
+    canUse: () => true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        phase: {
+          type: 'string',
+          enum: ['thinking', 'tool', 'streaming', 'idle'],
+          description: '当前阶段：thinking（思考中）、tool（执行工具中）、streaming（草稿流式预览）或 idle（主动清除）',
+        },
+        text: { type: 'string', maxLength: 200, description: '简短的当前步骤说明（例如「正在查阅源码并核对测试」）' },
+        toolName: { type: 'string', maxLength: 64, description: '可选：当前正在调用的工具名（如 grep / node test / read_file）' },
+        preview: { type: 'string', maxLength: 600, description: '可选：当前已生成的部分回答草稿预览' },
+      },
+    },
+    execute: ({ group, actor, service, args }) => {
+      const phase = readOptionalString(args, ['phase'], { maxLen: 24 }) || 'thinking';
+      const text = readOptionalString(args, ['text', 'statusText', 'status_text'], { maxLen: 200 }) || '';
+      const toolName = readOptionalString(args, ['toolName', 'tool_name', 'tool'], { maxLen: 64 }) || null;
+      const preview = readOptionalString(args, ['preview', 'draft'], { maxLen: 600, trim: false }) || '';
+      const activity = service?.setLiveActivity
+        ? service.setLiveActivity(group.meta.id, actor.memberId, {
+            memberName: actor.member.name,
+            memberAvatar: actor.member.avatar || null,
+            trackId: actor.member.trackId || null,
+            phase,
+            text,
+            toolName,
+            preview,
+          })
+        : null;
+      return {
+        result: { ok: true, activity },
+        changed: null,
+      };
+    },
+  },
+  {
     name: 'hub_send_message',
     title: '发送群聊消息',
     category: 'messages',
@@ -341,7 +384,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       },
       required: ['content'],
     },
-    execute: ({ hub, group, actor, args }) => {
+    execute: ({ hub, group, actor, service, args }) => {
       const content = readOptionalString(args, ['content'], { maxLen: 20000, trim: false }) || '';
       const attachmentIds = readStringArray(args, ['attachmentIds', 'attachment_ids']) || [];
       if (!content.trim() && attachmentIds.length === 0) {
@@ -369,6 +412,7 @@ export const GROUP_TOOL_DEFINITIONS = [
         turnId: actor.turnId,
         clientMessageId,
       });
+      service?.clearLiveActivity?.(group.meta.id, actor.memberId);
       return {
         status: sent.deduplicated ? 200 : 201,
         result: sent,
@@ -400,7 +444,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       },
       required: ['content'],
     },
-    execute: ({ hub, group, actor, args }) => {
+    execute: ({ hub, group, actor, service, args }) => {
       const content = readRequiredString(args, ['content'], '拍板卡问题说明', { maxLen: 10000, trim: false });
       const options = readStringArray(args, ['options', 'blockerOptions', 'blocker_options'], { maxItems: 8, maxItemLen: 160 }) || [];
       const trackId = readOptionalString(args, ['trackId', 'track_id'], { maxLen: 128 }) || null;
@@ -416,6 +460,7 @@ export const GROUP_TOOL_DEFINITIONS = [
         nextStep,
         turnId: actor.turnId,
       });
+      service?.clearLiveActivity?.(group.meta.id, actor.memberId);
       return {
         status: 201,
         result: sent,
@@ -504,7 +549,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       },
       required: ['deliverableKind', 'purpose', 'content'],
     },
-    execute: ({ hub, group, actor, args }) => {
+    execute: ({ hub, group, actor, service, args }) => {
       const deliverableKind = readRequiredString(args, ['deliverableKind', 'deliverable_kind'], '过程或结果交付件类型', { maxLen: 32 }).toLowerCase();
       if (!['process', 'final'].includes(deliverableKind)) {
         throw toolError(400, 'deliverableKind 必须是 process（过程交付件）或 final（结果交付件）');
@@ -532,6 +577,7 @@ export const GROUP_TOOL_DEFINITIONS = [
         nextStep,
         turnId: actor.turnId,
       });
+      service?.clearLiveActivity?.(group.meta.id, actor.memberId);
       return {
         status: 201,
         result: sent,
@@ -559,7 +605,7 @@ export const GROUP_TOOL_DEFINITIONS = [
       },
       required: ['verdict', 'content'],
     },
-    execute: ({ hub, group, actor, args }) => {
+    execute: ({ hub, group, actor, service, args }) => {
       const verdict = readRequiredString(args, ['verdict'], '验收结论 pass/reject', { maxLen: 16 }).toLowerCase();
       if (!['pass', 'reject'].includes(verdict)) {
         throw toolError(400, 'verdict 仅支持 pass（通过）或 reject（打回）');
@@ -584,6 +630,7 @@ export const GROUP_TOOL_DEFINITIONS = [
         nextStep,
         turnId: actor.turnId,
       });
+      service?.clearLiveActivity?.(group.meta.id, actor.memberId);
       return {
         status: 201,
         result: sent,

@@ -4,7 +4,7 @@ const nodeFs = require('node:fs');
 const nodePath = require('node:path');
 const crypto = require('node:crypto');
 
-const BRIDGE_VERSION = '2.4.3';
+const BRIDGE_VERSION = '2.5.0';
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const BRIDGE_STALE_MS = 90_000;
 const BRIDGE_UPDATING_TTL_MS = 90_000;
@@ -683,6 +683,15 @@ function createHub({
   }
 
   function readJson(filePath, fallback) {
+    if (typeof fs.readJsonReadOnly === 'function') {
+      const ro = fs.readJsonReadOnly(filePath, undefined);
+      if (ro === undefined) return fallback;
+      try {
+        return structuredClone(ro);
+      } catch {
+        return JSON.parse(JSON.stringify(ro));
+      }
+    }
     try {
       if (!fs.existsSync(filePath)) return fallback;
       const raw = fs.readFileSync(filePath, 'utf8');
@@ -707,6 +716,63 @@ function createHub({
     const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, (compact ? JSON.stringify(data) : JSON.stringify(data, null, 2)) + '\n', 'utf8');
     fs.renameSync(tmp, filePath);
+  }
+
+  function persistChangedMessages(groupId, allMessages, changedMsgs) {
+    if (typeof fs.upsertGroupMessages === 'function' && Array.isArray(changedMsgs) && changedMsgs.length > 0) {
+      fs.upsertGroupMessages(groupId, changedMsgs);
+      return;
+    }
+    writeJsonAtomic(messagesPath(groupId), allMessages);
+  }
+
+  function getGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0 } = {}) {
+    if (typeof fs.queryGroupMessagesPage === 'function') {
+      return fs.queryGroupMessagesPage(groupId, { limit, afterId, beforeId });
+    }
+    const raw = readJsonRO(messagesPath(groupId), []);
+    const all = Array.isArray(raw) ? raw : [];
+    const totalMessageCount = all.length;
+    const latestMessageId = totalMessageCount > 0 ? all[totalMessageCount - 1].id : 0;
+    let messages = all;
+    let hasMoreMessages = false;
+    if (afterId > 0) {
+      messages = all.filter((m) => m.id > Number(afterId));
+    } else if (beforeId > 0) {
+      const lim = Math.max(1, Math.min(500, Number(limit) || 60));
+      const older = all.filter((m) => m.id < Number(beforeId));
+      hasMoreMessages = older.length > lim;
+      messages = older.slice(-lim);
+    } else if (limit > 0) {
+      const lim = Math.max(1, Math.min(500, Number(limit)));
+      hasMoreMessages = all.length > lim;
+      messages = all.slice(-lim);
+    }
+    return {
+      messages,
+      hasMoreMessages,
+      totalMessageCount,
+      latestMessageId,
+      oldestMessageId: messages.length > 0 ? messages[0].id : null,
+    };
+  }
+
+  function getGroupOpenBlockers(groupId) {
+    if (typeof fs.queryGroupOpenBlockers === 'function') {
+      return fs.queryGroupOpenBlockers(groupId);
+    }
+    const raw = readJsonRO(messagesPath(groupId), []);
+    const all = Array.isArray(raw) ? raw : [];
+    return all.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+  }
+
+  function getGroupRecentBlockersBefore(groupId, afterId, windowSize = 120) {
+    if (typeof fs.queryGroupRecentBlockersBefore === 'function') {
+      return fs.queryGroupRecentBlockersBefore(groupId, afterId, windowSize);
+    }
+    const raw = readJsonRO(messagesPath(groupId), []);
+    const all = Array.isArray(raw) ? raw : [];
+    return all.slice(-windowSize).filter((m) => m.type === 'blocker' && m.id <= Number(afterId));
   }
 
   function nowIso() {
@@ -1004,8 +1070,15 @@ function createHub({
   function buildGroupSummaryFromFull(full) {
     const { meta, state, members, messages } = full;
     const defaultTrack = state.tracks[0];
-    const openBlockers = messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
-    const lastMsgRaw = messages.length > 0 ? messages[messages.length - 1] : null;
+    const openBlockers = Array.isArray(full.openBlockers)
+      ? full.openBlockers
+      : (messages || []).filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+    const totalMessageCount = full.totalMessageCount !== undefined
+      ? full.totalMessageCount
+      : (messages || []).length;
+    const lastMsgRaw = full.lastMessageRaw !== undefined
+      ? full.lastMessageRaw
+      : (messages && messages.length > 0 ? messages[messages.length - 1] : null);
     const lastMsg = lastMsgRaw
       ? {
           id: lastMsgRaw.id,
@@ -1044,7 +1117,7 @@ function createHub({
       goal: defaultTrack?.goal || meta.description,
       memberCount: members.length,
       onlineCount: members.filter((m) => m.status === 'online').length,
-      messageCount: messages.length,
+      messageCount: totalMessageCount,
       attachmentCount: (state.attachments || []).filter((a) => !a.isAvatar).length,
       openBlockerCount: openBlockers.length,
       latestBlocker: openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null,
@@ -1052,12 +1125,45 @@ function createHub({
     };
   }
 
+  function getGroupCoreReadOnly(groupId) {
+    const rawMeta = readJsonRO(metaPath(groupId), null);
+    if (!rawMeta) return null;
+    const meta = migrateMeta({ ...rawMeta });
+    const rawState = readJsonRO(statePath(groupId), null);
+    if (!rawState || !Array.isArray(rawState.tracks) || rawState.tracks.length === 0) {
+      const full = getGroup(groupId);
+      if (!full) return null;
+      return { meta: full.meta, state: full.state, members: full.members };
+    }
+    const defaultTrackId = rawState.tracks[0]?.id || null;
+    const rawMembers = readJsonRO(membersPath(groupId), []);
+    const members = Array.isArray(rawMembers) ? rawMembers.map((m) => migrateMember({ ...m }, defaultTrackId)) : [];
+    return { meta, state: rawState, members };
+  }
+
+  function getGroupSummaryReadOnly(groupId) {
+    if (typeof fs.queryGroupMessagesPage === 'function' && typeof fs.queryGroupOpenBlockers === 'function') {
+      const core = getGroupCoreReadOnly(groupId);
+      if (!core) return null;
+      const page = fs.queryGroupMessagesPage(groupId, { limit: 1 });
+      const openBlockers = fs.queryGroupOpenBlockers(groupId);
+      return {
+        ...core,
+        messages: page.messages,
+        openBlockers,
+        totalMessageCount: page.totalMessageCount,
+        lastMessageRaw: page.messages.length > 0 ? page.messages[page.messages.length - 1] : null,
+      };
+    }
+    return getGroupReadOnly(groupId);
+  }
+
   function listGroups() {
     ensureDir(GROUPS_DIR);
     const dirs = fs.readdirSync(GROUPS_DIR);
     const groups = [];
     for (const d of dirs) {
-      const full = getGroupReadOnly(d);
+      const full = getGroupSummaryReadOnly(d);
       if (!full) continue;
       groups.push(buildGroupSummaryFromFull(full));
     }
@@ -1080,19 +1186,23 @@ function createHub({
   }
 
   function getGroupReadOnly(groupId) {
-    const rawMeta = readJsonRO(metaPath(groupId), null);
-    if (!rawMeta) return null;
-    const meta = migrateMeta({ ...rawMeta });
-    const rawState = readJsonRO(statePath(groupId), null);
-    if (!rawState || !Array.isArray(rawState.tracks) || rawState.tracks.length === 0) {
-      return getGroup(groupId);
-    }
-    const defaultTrackId = rawState.tracks[0]?.id || null;
-    const rawMembers = readJsonRO(membersPath(groupId), []);
-    const members = Array.isArray(rawMembers) ? rawMembers.map((m) => migrateMember({ ...m }, defaultTrackId)) : [];
+    const core = getGroupCoreReadOnly(groupId);
+    if (!core) return null;
     const rawMessages = readJsonRO(messagesPath(groupId), []);
     const messages = Array.isArray(rawMessages) ? rawMessages : [];
-    return { meta, state: rawState, members, messages };
+    return { ...core, messages };
+  }
+
+  function getGroupForAppend(groupId) {
+    const rawMeta = readJson(metaPath(groupId), null);
+    if (!rawMeta) return null;
+    const meta = migrateMeta(rawMeta);
+    const state = ensureState(groupId, meta);
+    const defaultTrackId = state.tracks[0]?.id || null;
+    const members = readJson(membersPath(groupId), []).map((m) => migrateMember(m, defaultTrackId));
+    const rawMessages = readJsonRO(messagesPath(groupId), []);
+    const messages = Array.isArray(rawMessages) ? [...rawMessages] : [];
+    return { meta, state, members, messages };
   }
 
   function getGroup(groupId) {
@@ -1265,7 +1375,7 @@ function createHub({
     writeJsonAtomic(metaPath(finalId), meta);
     writeJsonAtomic(statePath(finalId), state);
     writeJsonAtomic(membersPath(finalId), [ownerMember]);
-    writeJsonAtomic(messagesPath(finalId), [welcome]);
+    persistChangedMessages(finalId, [welcome], [welcome]);
     ensureDir(attachmentsDir(finalId));
     return { meta, state };
   }
@@ -1515,7 +1625,7 @@ function createHub({
       }
     }
 
-    let messagesChangedForUnlimited = false;
+    const releasedBlockersForUnlimited = [];
     if (patch.unlimitedMode !== undefined) {
       const nextUnlimited = Boolean(patch.unlimitedMode);
       if (nextUnlimited !== Boolean(meta.unlimitedMode)) {
@@ -1531,7 +1641,7 @@ function createHub({
               m.resolvedBy = '系统（无限制模式）';
               m.resolutionNote = '群主已开启无限制模式，自动放行该卡点';
               releasedCount += 1;
-              messagesChangedForUnlimited = true;
+              releasedBlockersForUnlimited.push(m);
             }
           }
           for (const t of state.tracks || []) {
@@ -1561,8 +1671,8 @@ function createHub({
       }
     }
 
-    if (messagesChangedForUnlimited) {
-      writeJsonAtomic(messagesPath(groupId), g.messages);
+    if (releasedBlockersForUnlimited.length > 0) {
+      persistChangedMessages(groupId, g.messages, releasedBlockersForUnlimited);
     }
 
     if (patch.paused !== undefined) {
@@ -2100,7 +2210,7 @@ function createHub({
     };
     group.state.updatedAt = track.updatedAt = group.meta.updatedAt = ts;
     writeJsonAtomic(statePath(groupId), group.state);
-    if (checkpoint) writeJsonAtomic(messagesPath(groupId), group.messages);
+    if (checkpoint) persistChangedMessages(groupId, group.messages, [checkpoint]);
     writeJsonAtomic(metaPath(groupId), group.meta);
     return { turnId, replayed: false, autoCheckpointBlocker: checkpoint, agentContext: getAgentContext(group, memberId) };
   }
@@ -2135,7 +2245,7 @@ function createHub({
 
       const track = group.state.tracks.find((t) => t.id === current.trackId);
       const sourceMsg = group.messages.find((m) => m.id === current.sourceMessageId);
-      let messagesChanged = false;
+      const changedMessages = [];
       let metaChanged = false;
 
       if (outcome !== 'completed') {
@@ -2159,7 +2269,7 @@ function createHub({
             for (const cp of openCheckpoints) {
               cp.blockerStatus = 'resolved';
               cp.cancelledByLaunchFailure = true;
-              messagesChanged = true;
+              changedMessages.push(cp);
             }
             if (openCheckpoints.length > 0 && trackBlockers(group, track.id).length === 0 && track.status === 'blocked') {
               const fallbackStatus = (track.prevStatusBeforeCheckpoint && track.prevStatusBeforeCheckpoint !== 'blocked')
@@ -2187,17 +2297,17 @@ function createHub({
         if (sourceMsg) {
           sourceMsg.wakeReports = (sourceMsg.wakeReports || []).filter((r) => r.memberId !== memberId);
           sourceMsg.wakeReports.push(wakeReport);
-          messagesChanged = true;
+          changedMessages.push(sourceMsg);
         }
       } else if (sourceMsg && Array.isArray(sourceMsg.wakeReports) && sourceMsg.wakeReports.some((r) => r.memberId === memberId)) {
         sourceMsg.wakeReports = sourceMsg.wakeReports.filter((r) => r.memberId !== memberId);
-        messagesChanged = true;
+        changedMessages.push(sourceMsg);
       }
 
       group.state.updatedAt = ts;
       writeJsonAtomic(statePath(groupId), group.state);
       writeJsonAtomic(membersPath(groupId), group.members);
-      if (messagesChanged) writeJsonAtomic(messagesPath(groupId), group.messages);
+      if (changedMessages.length > 0) persistChangedMessages(groupId, group.messages, changedMessages);
       if (metaChanged) {
         group.meta.updatedAt = ts;
         writeJsonAtomic(metaPath(groupId), group.meta);
@@ -2283,7 +2393,8 @@ function createHub({
     const persistedSource = latestGroup.messages.find((m) => m.id === source.id);
     if (persistedNew) persistedNew.redispatchOf = source.id;
     if (persistedSource) persistedSource.redispatchedTo = sent.message.id;
-    writeJsonAtomic(messagesPath(groupId), latestGroup.messages);
+    const changed = [persistedNew, persistedSource].filter(Boolean);
+    persistChangedMessages(groupId, latestGroup.messages, changed);
     return {
       ...sent,
       message: persistedNew || sent.message,
@@ -2660,7 +2771,7 @@ function createHub({
   }
 
   function appendSystemMessage(groupId, content, metaExtra = null, trackId = null, mentions = []) {
-    const g = getGroup(groupId);
+    const g = getGroupForAppend(groupId);
     if (!g) return null;
     const { meta, state, messages } = g;
     const trk = state.tracks.find((t) => t.id === trackId) || state.tracks[0];
@@ -2685,7 +2796,7 @@ function createHub({
     };
     messages.push(msg);
     meta.updatedAt = ts;
-    writeJsonAtomic(messagesPath(groupId), messages);
+    persistChangedMessages(groupId, messages, [msg]);
     writeJsonAtomic(metaPath(groupId), meta);
     return msg;
   }
@@ -3001,7 +3112,7 @@ function createHub({
       clientMessageId = null,
     }
   ) {
-    const g = getGroup(groupId);
+    const g = getGroupForAppend(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members, messages } = g;
 
@@ -3269,7 +3380,7 @@ function createHub({
     targetTrack.updatedAt = ts;
     state.updatedAt = ts;
     meta.updatedAt = ts;
-    writeJsonAtomic(messagesPath(groupId), messages);
+    persistChangedMessages(groupId, messages, autoCheckpointBlocker ? [msg, autoCheckpointBlocker] : [msg]);
     writeJsonAtomic(statePath(groupId), state);
     writeJsonAtomic(metaPath(groupId), meta);
 
@@ -3315,7 +3426,7 @@ function createHub({
       if (String(decisionText || '').trim()) target.resolutionNote = String(decisionText).trim();
       target.heldAt = ts;
       target.heldBy = resolvedBy;
-      writeJsonAtomic(messagesPath(groupId), messages);
+      persistChangedMessages(groupId, messages, [target]);
       return { blocker: target, decisionMessage: null, meta, state: publicState(state), track: trk };
     }
     target.blockerStatus = 'resolved';
@@ -3357,7 +3468,7 @@ function createHub({
 
     state.updatedAt = ts;
     meta.updatedAt = ts;
-    writeJsonAtomic(messagesPath(groupId), messages);
+    persistChangedMessages(groupId, messages, [target]);
     writeJsonAtomic(statePath(groupId), state);
     writeJsonAtomic(metaPath(groupId), meta);
 
@@ -3674,7 +3785,7 @@ function createHub({
           || null)
         : (lite.members.find((m) => m.accountId === accountId && (m.isHuman || m.clientType === 'human')) || null);
       if (!mem) continue;
-      const full = getGroupReadOnly(lite.meta.id);
+      const full = getGroupSummaryReadOnly(lite.meta.id);
       if (!full) continue;
       visible.push({
         ...buildGroupSummaryFromFull(full),
@@ -3737,7 +3848,11 @@ function createHub({
     listGroups,
     getGroup,
     getGroupMetaAndMembers,
+    getGroupCoreReadOnly,
     getGroupReadOnly,
+    getGroupMessagesPage,
+    getGroupOpenBlockers,
+    getGroupRecentBlockersBefore,
     getGroupOwnerAccountId,
     isGroupOwnerAccount,
     resolveMemberOwnerInfo,
