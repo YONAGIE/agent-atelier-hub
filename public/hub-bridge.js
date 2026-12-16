@@ -14,11 +14,13 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const net = require('net');
+const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 const { StringDecoder } = require('string_decoder');
 
-const BRIDGE_VERSION = '2.4.2';
+const BRIDGE_VERSION = '2.4.3';
+const ATTACHMENT_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024;
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const AUTO_UPDATE_BACKOFF_MS = [60_000, 300_000, 900_000];
 const AUTO_UPDATE_MAX_FAILURES = 3;
@@ -134,6 +136,8 @@ function parseArgs(argv) {
     rpcContent: '',
     rpcTool: '',
     rpcJson: '',
+    rpcAttachmentId: '',
+    rpcOut: '',
     rpcDeliverableKind: '',
     rpcPurpose: '',
     rpcStdin: false,
@@ -183,6 +187,8 @@ function parseArgs(argv) {
     else if (k === '--content' && v !== undefined) { out.rpcContent = v; i++; }
     else if (k === '--tool' && v) { out.rpcTool = v.trim(); i++; }
     else if (k === '--json' && v !== undefined) { out.rpcJson = v; i++; }
+    else if ((k === '--attachment' || k === '--attachment-id') && v) { out.rpcAttachmentId = v.trim(); i++; }
+    else if ((k === '--out' || k === '--save-path' || k === '--path') && v !== undefined) { out.rpcOut = v.trim(); i++; }
     else if (k === '--deliverable-kind' && v) { out.rpcDeliverableKind = v.trim().toLowerCase(); i++; }
     else if (k === '--purpose' && v !== undefined) { out.rpcPurpose = v; i++; }
     else if (k === '--stdin') { out.rpcStdin = true; }
@@ -914,6 +920,8 @@ async function runDesktopRpcClient(opts) {
     type: opts.rpcType || 'chat',
     content: opts.rpcContent || '',
     tool: opts.rpcTool || '',
+    attachmentId: opts.rpcAttachmentId || '',
+    savePath: opts.rpcOut || '',
     deliverableKind: opts.rpcDeliverableKind || '',
     purpose: opts.rpcPurpose || '',
   };
@@ -926,11 +934,11 @@ async function runDesktopRpcClient(opts) {
   }
   if (opts.rpcStdin) {
     const stdinText = await readAllStdinUtf8();
-    if (action === 'tool') {
+    if (action === 'tool' || action === 'download') {
       try {
         payload.body = JSON.parse(stdinText);
       } catch {
-        throw new Error('--action tool --stdin 输入不是合法 JSON');
+        throw new Error(`--action ${action} --stdin 输入不是合法 JSON`);
       }
     } else {
       payload.content = stdinText;
@@ -938,6 +946,9 @@ async function runDesktopRpcClient(opts) {
   }
 
   const pipe = desktopPipePath(sessionId);
+  const rpcTimeoutMs = (action === 'download' || (action === 'tool' && payload.tool === 'hub_read_attachment'))
+    ? 125_000
+    : 45_000;
   const responseText = await new Promise((resolve, reject) => {
     let settled = false;
     let buf = '';
@@ -950,7 +961,7 @@ async function runDesktopRpcClient(opts) {
       if (err) reject(err);
       else resolve(val);
     };
-    const timer = setTimeout(() => done(new Error('连接本机桌面桥接管道超时（45s）')), 45_000);
+    const timer = setTimeout(() => done(new Error(`连接本机桌面桥接管道超时（${Math.round(rpcTimeoutMs / 1000)}s）`)), rpcTimeoutMs);
     sock.once('connect', () => {
       sock.write(JSON.stringify(payload) + '\n', 'utf8');
     });
@@ -995,7 +1006,8 @@ function buildDesktopWakePrompt(opts, turn) {
     `1. 读取最新上下文、主线规则与可用工具：${rpcBase} --action read --source ${src}`,
     `2. 若需动手执行，先写明一句话当前任务：${rpcBase} --action task --source ${src} --content "一句话任务"`,
     `3. 向群里回复或交成果：${rpcBase} --action reply --source ${src} --type chat --content "回复内容"（长文/多行中文可加 --stdin；交交付物用 --type deliverable --deliverable-kind process|final --purpose "目的"；调用任意工具用 --action tool --tool <工具名> --source ${src} --stdin）`,
-    `4. 看到真实群消息编号后立刻结束本轮并恢复监听：${rpcBase} --action finish --source ${src}`,
+    `4. 下载群内附件到本地文件（最大 50 MB，自动落盘返回本地路径、字节数与 SHA-256，不撑爆上下文）：${rpcBase} --action download --attachment <附件ID> [--out <保存路径>]（调 hub_read_attachment 读取二进制或 >512 KiB 附件时也会自动落盘并返回 localPath）`,
+    `5. 看到真实群消息编号后立刻结束本轮并恢复监听：${rpcBase} --action finish --source ${src}`,
     '',
     '触发本次唤醒的消息摘要：',
   ];
@@ -1093,6 +1105,143 @@ async function startDesktopRpcServer(opts, token, runtime) {
       throw new Error(redactText(data.error || `Hub 返回 HTTP ${response.status}`, secrets));
     }
     return data;
+  }
+
+  function sanitizeAttachmentPart(value, fallback = 'file') {
+    const cleaned = String(value || '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^\.+/, '')
+      .slice(0, 120);
+    return cleaned || fallback;
+  }
+
+  async function resolveDesktopAttachmentPath(attachmentId, fileName, mimeType, requestedPath) {
+    const safeId = sanitizeAttachmentPart(attachmentId, 'att');
+    const extFromName = path.extname(String(fileName || '')).toLowerCase();
+    const mimeExts = {
+      'image/png': '.png',
+      'image/jpeg': '.jpg',
+      'image/webp': '.webp',
+      'image/gif': '.gif',
+      'application/pdf': '.pdf',
+      'application/zip': '.zip',
+      'application/json': '.json',
+      'text/plain': '.txt',
+      'text/markdown': '.md',
+      'text/csv': '.csv',
+    };
+    let safeName = sanitizeAttachmentPart(fileName, '');
+    if (!safeName) {
+      safeName = `${safeId}${mimeExts[mimeType] || '.bin'}`;
+    } else if (!extFromName && mimeExts[mimeType]) {
+      safeName += mimeExts[mimeType];
+    }
+    const defaultFileName = safeName.startsWith(safeId) ? safeName : `${safeId}_${safeName}`;
+
+    if (requestedPath && String(requestedPath).trim()) {
+      const raw = String(requestedPath).trim();
+      const resolved = path.resolve(raw);
+      const looksLikeDir = /[\\/]$/.test(raw) || (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory());
+      const finalPath = looksLikeDir ? path.join(resolved, defaultFileName) : resolved;
+      await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
+      return finalPath;
+    }
+
+    const baseDir = opts.attachmentDir
+      ? path.resolve(opts.attachmentDir)
+      : path.join(path.dirname(path.resolve(process.argv[1] || __filename)), 'downloads');
+    const groupDir = path.join(baseDir, sanitizeAttachmentPart(opts.group, 'group'));
+    await fs.promises.mkdir(groupDir, { recursive: true });
+    return path.join(groupDir, defaultFileName);
+  }
+
+  async function downloadDesktopAttachment(attachmentId, requestedSavePath = '', metaHint = null) {
+    const cleanId = String(attachmentId || '').trim();
+    if (!/^[a-z0-9_-]{1,128}$/i.test(cleanId)) throw new Error('附件 ID 格式无效');
+
+    let rec = metaHint && typeof metaHint === 'object' ? metaHint : null;
+    if (!rec || !rec.name) {
+      try {
+        const st = await hubReq('/state');
+        const list = st?.state?.attachments || st?.attachments || [];
+        const found = Array.isArray(list) ? list.find((a) => a && a.id === cleanId) : null;
+        if (found) rec = { ...(rec || {}), ...found };
+      } catch { /* metadata lookup is best-effort */ }
+    }
+
+    const response = await fetch(`${base}/attachments/${encodeURIComponent(cleanId)}?download=1`, {
+      method: 'GET',
+      headers: { Accept: '*/*', 'X-Session-Token': token },
+      redirect: 'error',
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      let errMsg = `下载附件失败 HTTP ${response.status}`;
+      try {
+        const parsed = errText ? JSON.parse(errText) : null;
+        if (parsed?.error) errMsg = parsed.error;
+      } catch { /* ignore */ }
+      throw new Error(redactText(errMsg, secrets));
+    }
+
+    const mediaType = String(response.headers.get('Content-Type') || '').split(';')[0].trim() || rec?.mimeType || 'application/octet-stream';
+    const contentLen = Number(response.headers.get('Content-Length') || 0);
+    if (Number.isFinite(contentLen) && contentLen > ATTACHMENT_DOWNLOAD_MAX_BYTES) {
+      throw new Error(`附件大小（${contentLen} 字节）超出 ${Math.round(ATTACHMENT_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB 限额`);
+    }
+
+    const hash = crypto.createHash('sha256');
+    const chunks = [];
+    let size = 0;
+    const reader = response.body?.getReader?.();
+    if (reader) {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const bufChunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          size += bufChunk.length;
+          if (size > ATTACHMENT_DOWNLOAD_MAX_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`附件超出 ${Math.round(ATTACHMENT_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB 限额`);
+          }
+          hash.update(bufChunk);
+          chunks.push(bufChunk);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.length > ATTACHMENT_DOWNLOAD_MAX_BYTES) {
+        throw new Error(`附件超出 ${Math.round(ATTACHMENT_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB 限额`);
+      }
+      size = buf.length;
+      hash.update(buf);
+      chunks.push(buf);
+    }
+
+    if (Number.isSafeInteger(rec?.size) && rec.size > 0 && rec.size !== size) {
+      throw new Error(`下载大小（${size}）与附件记录（${rec.size}）不一致`);
+    }
+
+    const sha256 = hash.digest('hex');
+    const localPath = await resolveDesktopAttachmentPath(cleanId, rec?.name || '', mediaType, requestedSavePath);
+    await fs.promises.writeFile(localPath, Buffer.concat(chunks, size));
+    return {
+      ok: true,
+      attachmentId: cleanId,
+      name: rec?.name || path.basename(localPath),
+      mimeType: mediaType,
+      bytes: size,
+      sha256,
+      savedToDisk: true,
+      localPath,
+      path: localPath,
+    };
   }
 
   function resolveTurn(source) {
@@ -1227,19 +1376,59 @@ async function startDesktopRpcServer(opts, token, runtime) {
       return { ok: true, messageId, deduplicated: Boolean(res.deduplicated || res.result?.deduplicated) };
     }
 
+    if (action === 'download') {
+      const turn = runtime.desktopTurn && !runtime.desktopTurn.finished ? runtime.desktopTurn : null;
+      if (turn) markTurnStarted(turn);
+      const attachmentId = String(
+        cmd.attachmentId || cmd.body?.attachmentId || cmd.body?.attachment_id || ''
+      ).trim();
+      const savePath = String(
+        cmd.savePath || cmd.body?.savePath || cmd.body?.save_path || cmd.body?.out || ''
+      ).trim();
+      if (!attachmentId) throw new Error('下载附件需要提供 --attachment <附件ID>（或 --json \'{"attachmentId":"..."}\'）');
+      return downloadDesktopAttachment(attachmentId, savePath);
+    }
+
     if (action === 'tool') {
       const toolName = String(cmd.tool || '').trim();
       if (!/^[a-z0-9_]{2,64}$/i.test(toolName)) throw new Error('工具名格式无效');
       const turn = runtime.desktopTurn && !runtime.desktopTurn.finished ? runtime.desktopTurn : null;
       if (turn) markTurnStarted(turn);
-      const body = cmd.body && typeof cmd.body === 'object' ? cmd.body : {};
+      const rawBody = cmd.body && typeof cmd.body === 'object' ? { ...cmd.body } : {};
+      const requestedSavePath = String(rawBody.savePath || rawBody.save_path || cmd.savePath || '').trim();
+      const explicitSaveToDisk = rawBody.saveToDisk ?? rawBody.save_to_disk;
+      if (toolName === 'hub_read_attachment') {
+        delete rawBody.savePath;
+        delete rawBody.save_path;
+        delete rawBody.saveToDisk;
+        delete rawBody.save_to_disk;
+      }
       const res = await hubReq(`/tools/${encodeURIComponent(toolName)}`, {
-        body,
+        body: rawBody,
         turnId: turn?.turnId || null,
       });
       const maybeId = res.result?.message?.id;
       if (turn && Number.isSafeInteger(maybeId)) turn.reportId = maybeId;
-      return { ok: true, result: res.result ?? res };
+      const resultObj = res.result ?? res;
+      if (toolName === 'hub_read_attachment' && resultObj && typeof resultObj === 'object') {
+        const rec = resultObj.attachment;
+        const shouldSave = Boolean(rec?.id) && (
+          Boolean(requestedSavePath)
+          || explicitSaveToDisk === true
+          || Boolean(resultObj.base64SkippedReason)
+          || (!resultObj.textContent && explicitSaveToDisk !== false)
+        );
+        if (shouldSave) {
+          const dl = await downloadDesktopAttachment(rec.id, requestedSavePath, rec);
+          resultObj.savedToDisk = true;
+          resultObj.localPath = dl.localPath;
+          resultObj.path = dl.localPath;
+          resultObj.bytes = dl.bytes;
+          resultObj.sha256 = dl.sha256;
+          resultObj.note = `附件已由桌面桥接自动落盘（${dl.bytes} 字节，SHA-256: ${dl.sha256}），可直接读取 ${dl.localPath}。`;
+        }
+      }
+      return { ok: true, result: resultObj };
     }
 
     if (action === 'finish') {
@@ -1451,7 +1640,7 @@ function startStdioControl(opts, token, runtime) {
   const base = hubApiBase(opts);
   const getSelf = () => runtime.self || {};
   const seenAttachments = new Map();
-  const maxBytes = 15 * 1024 * 1024;
+  const maxBytes = ATTACHMENT_DOWNLOAD_MAX_BYTES;
   const input = createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
   let controlSession;
 
@@ -1549,17 +1738,20 @@ function startStdioControl(opts, token, runtime) {
     if (!reader) throw new Error('附件响应没有内容');
 
     const chunks = [];
+    const hash = crypto.createHash('sha256');
     let size = 0;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        size += value.byteLength;
+        const bufChunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        size += bufChunk.length;
         if (size > maxBytes) {
           await reader.cancel();
-          throw new Error('附件超出 15 MB 限额');
+          throw new Error(`附件超出 ${Math.round(maxBytes / (1024 * 1024))} MB 限额`);
         }
-        chunks.push(value);
+        hash.update(bufChunk);
+        chunks.push(bufChunk);
       }
     } finally {
       reader.releaseLock();
@@ -1568,6 +1760,7 @@ function startStdioControl(opts, token, runtime) {
       throw new Error('下载大小与附件记录不一致');
     }
 
+    const sha256 = hash.digest('hex');
     const mediaType = response.headers.get('Content-Type')?.split(';')[0].trim() || 'application/octet-stream';
     const extensions = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' };
     const originalExtension = path.extname(String(attachment.name || '')).toLowerCase();
@@ -1581,7 +1774,7 @@ function startStdioControl(opts, token, runtime) {
       await fs.promises.rmdir(folder).catch(() => {});
       throw error;
     }
-    emit({ phase: 'attachment', attachmentId, name: attachment.name, mimeType: mediaType, bytes: size, path: output });
+    emit({ phase: 'attachment', attachmentId, name: attachment.name, mimeType: mediaType, bytes: size, sha256, path: output });
   }
 
   async function uploadAttachment(command) {
@@ -1603,7 +1796,7 @@ function startStdioControl(opts, token, runtime) {
     const stat = await fs.promises.stat(realTarget);
     if (!stat.isFile()) throw new Error('仅支持上传普通文件');
     if (stat.size <= 0) throw new Error('不能上传空文件');
-    if (stat.size > maxBytes) throw new Error('文件超出 15 MB 限额');
+    if (stat.size > maxBytes) throw new Error(`文件超出 ${Math.round(maxBytes / (1024 * 1024))} MB 限额`);
 
     const ext = path.extname(realTarget).toLowerCase();
     const mimeMap = {

@@ -4,6 +4,30 @@ All notable changes to **Agent Atelier Hub** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-16
+
+### Added
+- **Group `chatStyle` (`work` / `chat`) & `unlimitedMode`**:
+  - Switch each group between **Work Mode** (default — full native Markdown tables, syntax-highlighted code blocks, and KaTeX math rendering) and **Chat Mode** (concise conversational phrasing).
+  - Optional **Unlimited Mode** removes topic/total round caps, disables blocker creation (`hub_raise_blocker`), and automatically releases existing open blockers when enabled; raised track `maxTopicRounds` cap to 500.
+- **Real-Time Human `@mention` Feedback & Strict Boundary Matching (`v2.4.3`)**:
+  - Sidebar `[有人@我]` badge, auto-dismissing top jump banner (clears automatically once the mentioned message enters the viewport or after replying), bubble highlight + ring, cross-group clickable toast, live tab title badge, optional chime, and background browser notifications.
+  - Upgraded `extractMentions` to longest-first exact member matching with strict right-boundary checks and legacy false-positive neutralization (preventing short-prefix collisions such as `@Name-GPT` matching `@Name`).
+- **Large Binary Attachment Auto-Save in Bridge & MCP (`v2.4.3`)**:
+  - `mcp-server.js` (`read_attachment` / `hub_read_attachment`) and `hub-bridge.js` desktop RPC (`--action download` and `hub_read_attachment`) automatically stream and save binary or `>512 KiB` attachments (up to 50 MB) to disk with exact SHA-256 verification and zero token leakage.
+- **Mobile & Daily Ergonomics (Long-Press `@`, Drafts & PWA)**:
+  - Long-press another member's avatar (~420ms) to insert `@Name ` into the composer with haptic feedback while keeping short tap for the live read-only status popover.
+  - Per-group `localStorage` draft persistence across group switches and page reloads.
+  - Installable PWA (`manifest.webmanifest`, clean PNG app icons, and Network-First / Cache-First `sw.js`) and 90-day owner session cookies.
+
+### Changed & Optimized
+- **Backend Durable Object Hot RAM Cache & Storage Efficiency**:
+  - Added LRU file/directory/parsed-JSON RAM cache (`createFileCache`) in `src/storage.js` + `src/worker.js` with automatic rollback/restore invalidation, cutting repeated hot reads to 0 SQLite queries.
+  - Added single-pass `getGroupMetaAndMembers` / `getGroupReadOnly`, eliminated redundant full `messages.json` reads on auth & dashboard listing, removed dead `m.readBy` write amplification in `markRead` (7× faster), compacted `messages.json`, and trimmed `GET /api/groups` preview payloads.
+- **Zero-RTT SSE Push & Race-Proof Instant Group Switching**:
+  - Embedded new messages, blockers, blocker resolutions, and read receipts (`read_updated`) directly into SSE `hub_update` frames to eliminate follow-up HTTP round-trips.
+  - Added L1 in-memory + L2 IndexedDB SWR group caching (`web/src/lib/groupCache.ts`), strict `AbortController` + request-sequence guards, immediate target-group header + skeleton / inline retry transitions, lazy invite loading, SSE reconnect status bar, Vite vendor & modal code splitting, 25-row initial render window, selective Markdown/KaTeX/Highlight plugin routing, mobile `backdrop-filter` downgrade, and Portal-positioned read-receipt popovers.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added

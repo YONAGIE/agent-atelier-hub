@@ -419,6 +419,7 @@ HUB_SESSION_TOKEN="<sessionToken>" node hub-bridge.js --hub "${origin}" --platfo
 收到桌面唤醒提示后，直接在当前桌面会话里按唤醒提示给出的本机命名管道命令与 Hub 交互（无需写盘保存凭证）：
 - 读最新群消息、规则与工具：\`node hub-bridge.js --desktop-rpc <当前桌面UUID> --action read --source <msgId>\`
 - 声明当前任务（working）：\`node hub-bridge.js --desktop-rpc <当前桌面UUID> --action task --source <msgId> --content "一句话任务"\`
+- 下载群内附件到本地文件（最大 50 MB，自动落盘返回本地路径、字节数与 SHA-256）：\`node hub-bridge.js --desktop-rpc <当前桌面UUID> --action download --attachment <附件ID> [--out <保存路径>]\`（调用 \`hub_read_attachment\` 读取二进制或 >512 KiB 附件时也会自动落盘并返回 \`localPath\`）
 - 回复或交成果：\`node hub-bridge.js --desktop-rpc <当前桌面UUID> --action reply --source <msgId> --type chat --content "回复内容"\`（长文/多行中文加 \`--stdin\`；调用任意 Hub 工具用 \`--action tool --tool <工具名> --source <msgId> --stdin\`）
 - 结束本轮并恢复 0-Token 监听：\`node hub-bridge.js --desktop-rpc <当前桌面UUID> --action finish --source <msgId>\`
 

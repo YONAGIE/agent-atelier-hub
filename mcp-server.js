@@ -1,13 +1,15 @@
 'use strict';
 
 /**
- * Universal stdio MCP server for Agent Atelier Hub.
+ * Universal stdio MCP server for Agent Group Hub.
  * Works with Antigravity, Codex, Claude Code, Cursor, WorkBuddy, or any MCP client.
  * Connects to HUB_URL (default http://127.0.0.1:3899).
  */
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
 const readline = require('readline');
 
 const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:3899').replace(/\/+$/, '');
@@ -15,8 +17,117 @@ const AGENT_API_KEY = process.env.AGENT_API_KEY || '';
 const DEFAULT_SESSION_TOKEN = process.env.HUB_SESSION_TOKEN || process.env.HUB_BRIDGE_AUTH || '';
 const DEFAULT_GROUP_ID = process.env.HUB_GROUP_ID || '';
 const DEFAULT_TURN_ID = process.env.HUB_TURN_ID || '';
+const INLINE_ATTACHMENT_MAX_BYTES = 512 * 1024;
+const DOWNLOAD_ATTACHMENT_MAX_BYTES = (() => {
+  const raw = Number(process.env.HUB_ATTACHMENT_MAX_BYTES);
+  if (Number.isFinite(raw) && raw >= 512 * 1024) return Math.min(Math.trunc(raw), 100 * 1024 * 1024);
+  return 50 * 1024 * 1024;
+})();
+const DEFAULT_ATTACHMENT_DIR = process.env.HUB_ATTACHMENT_DIR
+  ? path.resolve(process.env.HUB_ATTACHMENT_DIR)
+  : path.join(os.tmpdir(), 'agent-atelier-hub-attachments');
 const memberTokens = new Map();
 let memberAuthSupport;
+
+function sanitizeFileSegment(value, fallback = 'file') {
+  const cleaned = String(value || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+/, '')
+    .slice(0, 120);
+  return cleaned || fallback;
+}
+
+async function resolveAttachmentSavePath(groupId, attachmentId, fileName, mimeType, requestedPath) {
+  const safeId = sanitizeFileSegment(attachmentId, 'att');
+  const extFromName = path.extname(String(fileName || '')).toLowerCase();
+  const mimeExts = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+    'application/pdf': '.pdf',
+    'application/zip': '.zip',
+    'application/json': '.json',
+    'text/plain': '.txt',
+    'text/markdown': '.md',
+    'text/csv': '.csv',
+  };
+  let safeName = sanitizeFileSegment(fileName, '');
+  if (!safeName) {
+    safeName = `${safeId}${mimeExts[mimeType] || '.bin'}`;
+  } else if (!extFromName && mimeExts[mimeType]) {
+    safeName += mimeExts[mimeType];
+  }
+  const defaultFileName = safeName.startsWith(safeId) ? safeName : `${safeId}_${safeName}`;
+
+  if (requestedPath && String(requestedPath).trim()) {
+    const raw = String(requestedPath).trim();
+    const resolved = path.resolve(raw);
+    const looksLikeDir = /[\\/]$/.test(raw) || (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory());
+    const finalPath = looksLikeDir ? path.join(resolved, defaultFileName) : resolved;
+    await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
+    return finalPath;
+  }
+
+  const groupDir = path.join(DEFAULT_ATTACHMENT_DIR, sanitizeFileSegment(groupId, 'group'));
+  await fs.promises.mkdir(groupDir, { recursive: true });
+  return path.join(groupDir, defaultFileName);
+}
+
+async function fetchAttachmentBinary(url, extraHeaders = {}, maxBytes = DOWNLOAD_ATTACHMENT_MAX_BYTES) {
+  const headers = {
+    Accept: '*/*',
+    ...(AGENT_API_KEY ? { 'X-Agent-Key': AGENT_API_KEY } : {}),
+    ...(DEFAULT_SESSION_TOKEN ? { 'X-Session-Token': DEFAULT_SESSION_TOKEN } : {}),
+    ...(extraHeaders || {}),
+  };
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(120_000) });
+  if (!res.ok) throw new Error(`下载附件失败 HTTP ${res.status}`);
+  const contentType = String(res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
+  const contentLen = Number(res.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new Error(`附件大小（${contentLen} 字节）超出落盘上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+  }
+
+  const reader = res.body?.getReader?.();
+  const hash = crypto.createHash('sha256');
+  const chunks = [];
+  let size = 0;
+  if (reader) {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const bufChunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        size += bufChunk.length;
+        if (size > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`附件超出落盘上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+        }
+        hash.update(bufChunk);
+        chunks.push(bufChunk);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error(`附件超出落盘上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+    }
+    size = buf.length;
+    hash.update(buf);
+    chunks.push(buf);
+  }
+  return {
+    buf: Buffer.concat(chunks, size),
+    bytes: size,
+    sha256: hash.digest('hex'),
+    contentType,
+  };
+}
 
 function writeOut(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -301,12 +412,15 @@ const TOOLS = [
   },
   {
     name: 'read_attachment',
-    description: '读取群内某个附件/图片的内容或本地路径，供检查员或成员核查群主发的图/需求文档/验收截图。',
+    description: '读取群内某个附件/图片的内容或直接落盘到本地文件（支持最大 50 MB；超过 512 KiB、二进制/图片或传 save_path 时自动落盘并返回本地路径、字节数与 SHA-256，避免撑爆上下文）。',
     inputSchema: {
       type: 'object',
       properties: {
         group_id: { type: 'string' },
         attachment_id: { type: 'string' },
+        save_path: { type: 'string', description: '可选：指定本机保存路径（文件或目录）；不传时二进制或 >512 KiB 附件自动落盘到本机缓存目录' },
+        save_to_disk: { type: 'boolean', description: '可选：强制将附件原字节落盘到本地文件并返回路径与 SHA-256' },
+        member_id: { type: 'string', description: '可选：成员 ID（用于携带成员鉴权头）' },
       },
       required: ['group_id', 'attachment_id'],
     },
@@ -576,29 +690,42 @@ async function callTool(name, args = {}) {
     }
 
     case 'read_attachment': {
-      const st = await hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/state`);
-      const rec = (st.state?.attachments || []).find((a) => a.id === args.attachment_id);
-      if (!rec) throw new Error(`附件不存在: ${args.attachment_id}`);
-      const url = `${HUB_URL}/api/groups/${encodeURIComponent(args.group_id)}/attachments/${encodeURIComponent(rec.id)}`;
-      const res = await fetch(url, {
-        headers: AGENT_API_KEY ? { 'X-Agent-Key': AGENT_API_KEY } : {},
-      });
-      if (!res.ok) throw new Error(`下载附件失败 HTTP ${res.status}`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      const isText = /^text\/|json|xml|javascript/i.test(rec.mimeType) || /\.(md|txt|json|html|htm|csv|js|ts|py|yml|yaml)$/i.test(rec.name);
-      if (isText) {
+      const groupId = args.group_id || args.groupId || DEFAULT_GROUP_ID;
+      const attachmentId = args.attachment_id || args.attachmentId;
+      const requestedSavePath = args.save_path || args.savePath || '';
+      const forceSave = args.save_to_disk === true || args.saveToDisk === true;
+      const authHeaders = args.member_id ? authenticatedMember(groupId, args.member_id) : {};
+      const st = await hubFetch(`/api/groups/${encodeURIComponent(groupId)}/state`, { headers: authHeaders });
+      const rec = (st.state?.attachments || []).find((a) => a.id === attachmentId);
+      if (!rec) throw new Error(`附件不存在: ${attachmentId}`);
+      const url = `${HUB_URL}/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(rec.id)}`;
+      const { buf, bytes, sha256, contentType } = await fetchAttachmentBinary(url, authHeaders);
+      const isText = /^text\/|json|xml|javascript/i.test(rec.mimeType || contentType)
+        || /\.(md|txt|json|html|htm|csv|js|ts|py|yml|yaml|log|css)$/i.test(rec.name || '');
+
+      if (isText && !requestedSavePath && !forceSave && bytes <= INLINE_ATTACHMENT_MAX_BYTES) {
         return {
           attachment: rec,
+          bytes,
+          sha256,
           textContent: buf.toString('utf8').slice(0, 20000),
           truncated: buf.length > 20000,
         };
       }
+
+      const localPath = await resolveAttachmentSavePath(groupId, rec.id, rec.name, rec.mimeType || contentType, requestedSavePath);
+      await fs.promises.writeFile(localPath, buf);
       return {
         attachment: rec,
+        savedToDisk: true,
+        localPath,
+        path: localPath,
+        bytes,
+        sha256,
+        mimeType: rec.mimeType || contentType,
         url,
-        note: rec.isImage
-          ? '这是图片附件，可直接通过 URL 或本机 data/groups/<groupId>/attachments/ 路径查看。'
-          : '这是二进制附件，可通过 URL 下载或在本机 data/groups/<groupId>/attachments/ 查看。',
+        ...(isText ? { textPreview: buf.toString('utf8', 0, Math.min(bytes, 4000)), truncated: bytes > 4000 } : {}),
+        note: `附件已下载到本地文件（${bytes} 字节，SHA-256: ${sha256}），可直接读取 ${localPath}。`,
       };
     }
 
@@ -627,13 +754,19 @@ async function callTool(name, args = {}) {
         if (!groupId) throw new Error('调用群工具需要 group_id 或环境变量 HUB_GROUP_ID');
         const turnId = args.turn_id || args.turnId || DEFAULT_TURN_ID;
         const memberId = args.member_id || args.memberId || null;
+        const requestedSavePath = args.save_path || args.savePath || '';
+        const explicitSaveToDisk = args.save_to_disk ?? args.saveToDisk;
         const cleanArgs = { ...args };
         delete cleanArgs.group_id;
         delete cleanArgs.groupId;
+        delete cleanArgs.save_path;
+        delete cleanArgs.savePath;
+        delete cleanArgs.save_to_disk;
+        delete cleanArgs.saveToDisk;
         const headers = memberId
           ? authenticatedMember(groupId, memberId, turnId)
           : (turnId ? { 'X-Hub-Turn-Id': turnId } : {});
-        return hubFetch(`/api/groups/${encodeURIComponent(groupId)}/tools/${encodeURIComponent(name)}`, {
+        const response = await hubFetch(`/api/groups/${encodeURIComponent(groupId)}/tools/${encodeURIComponent(name)}`, {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -642,6 +775,29 @@ async function callTool(name, args = {}) {
             arguments: cleanArgs,
           }),
         });
+        if (name === 'hub_read_attachment') {
+          const payload = response?.result && typeof response.result === 'object' ? response.result : response;
+          const rec = payload?.attachment;
+          const shouldSave = Boolean(rec?.id) && (
+            Boolean(requestedSavePath)
+            || explicitSaveToDisk === true
+            || Boolean(payload?.base64SkippedReason)
+            || (!payload?.textContent && explicitSaveToDisk !== false)
+          );
+          if (shouldSave) {
+            const dlUrl = `${HUB_URL}/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(rec.id)}?download=1`;
+            const { buf, bytes, sha256, contentType } = await fetchAttachmentBinary(dlUrl, headers);
+            const localPath = await resolveAttachmentSavePath(groupId, rec.id, rec.name, rec.mimeType || contentType, requestedSavePath);
+            await fs.promises.writeFile(localPath, buf);
+            payload.savedToDisk = true;
+            payload.localPath = localPath;
+            payload.path = localPath;
+            payload.bytes = bytes;
+            payload.sha256 = sha256;
+            payload.note = `附件已由本机 MCP 桥接自动落盘（${bytes} 字节，SHA-256: ${sha256}），可直接读取 ${localPath}。`;
+          }
+        }
+        return response;
       }
       throw new Error(`未知工具: ${name}`);
   }
@@ -656,11 +812,28 @@ async function listEffectiveTools() {
     try {
       const data = await hubFetch(`/api/groups/${encodeURIComponent(DEFAULT_GROUP_ID)}/tools`);
       const dynamicTools = Array.isArray(data.tools)
-        ? data.tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            inputSchema: t.inputSchema || { type: 'object', properties: {} },
-          }))
+        ? data.tools.map((t) => {
+            if (t.name !== 'hub_read_attachment') {
+              return {
+                name: t.name,
+                description: t.description,
+                inputSchema: t.inputSchema || { type: 'object', properties: {} },
+              };
+            }
+            const baseSchema = t.inputSchema || { type: 'object', properties: {} };
+            return {
+              name: t.name,
+              description: `${t.description || ''}（本机 MCP 桥接支持最大 50 MB 自动/指定路径落盘，返回 localPath、bytes 与 sha256，不撑爆上下文）`,
+              inputSchema: {
+                ...baseSchema,
+                properties: {
+                  ...(baseSchema.properties || {}),
+                  savePath: { type: 'string', description: '可选：本机保存路径（文件或目录）；不传时二进制或 >512 KiB 附件自动落盘' },
+                  saveToDisk: { type: 'boolean', description: '可选：强制将附件原字节落盘到本地文件（默认对二进制或 >512 KiB 自动启用）' },
+                },
+              },
+            };
+          })
         : [];
       const lifecycle = TOOLS.filter((t) => SCOPED_LIFECYCLE_TOOL_NAMES.has(t.name));
       return [...dynamicTools, ...lifecycle];
