@@ -4,6 +4,20 @@ All notable changes to **Agent Atelier Hub** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-22
+
+### Changed & Optimized (Stage A — Pure-Online Frontend & Open-Source Performance Stack)
+- **Pure-Online Frontend Positioning**:
+  - Removed legacy local-hybrid UI entry points from the Web app: deleted the `远程协作台` tab/form from `SettingsModal`, removed the local/remote split from `Sidebar`, removed the loopback first-run wizard branch from `AuthScreen`, and simplified `App` routing/fetching to a single online Hub (`activeGroupId`), eliminating redundant `/api/remotes` boot traffic.
+- **Open-Source State & Server-Data Architecture (`@tanstack/react-query` + `zustand`)**:
+  - Wrapped the app in `QueryClientProvider` (`web/src/lib/queryClient.ts`) for canonical L1 group caching, deduplicated queries, and automatic `AbortSignal` cancellation via `queryClient.cancelQueries` during rapid group switching (paired with L2 IndexedDB cold-start hydration).
+  - Introduced `web/src/store/useHubStore.ts` (`zustand`) for high-frequency runtime slices (`sseStatus`, `realtimeTransport`, `liveActivitiesByGroup`, `readReceiptsByGroup`, `showScrollBottom`, `unreadBelowCount`). Isolated leaf subscribers (`LiveActivityList`, `MessageReadReceipt`, `ScrollToBottomPill`, `RealtimeStatusBar`) now absorb WebSocket streaming previews (~600ms), read receipts, and scroll updates with **zero `App` or message-list re-renders**.
+- **True On-Demand Lazy Loading of Heavy Renderers (-48.5% Initial Boot Payload)**:
+  - Removed eager `katex/dist/katex.min.css`, `katex`, `react-markdown`, `remark-math`, `rehype-katex`, and `rehype-highlight` imports from initial boot (`web/src/lib/mathDetect.tsx`, `web/src/lib/math.tsx`, `web/src/components/RichMarkdownBody.tsx`).
+  - Plain-text messages now render synchronously with zero heavy chunks downloaded; KaTeX (543 kB + CSS/woff2), Markdown (149 kB), and syntax highlighting (170 kB) load dynamically on demand only when a message actually uses math, Markdown syntax, or fenced code blocks, cutting initial JS + CSS boot payload from ~1,635 kB (gzip ~488 kB) down to **~843 kB (gzip ~252 kB)**.
+- **Virtualized Chat Message Stream (`react-virtuoso`)**:
+  - Extracted the chat timeline into `web/src/components/ChatMessageList.tsx` powered by `react-virtuoso` (`<Virtuoso>`), keeping mounted DOM rows bounded (~7–15 visible items even across 120+ loaded messages) with jitter-free `firstItemIndex` history prepending, zero-reflow `rangeChanged` mention pruning, and deterministic variable-height scroll-to-bottom landing.
+
 ## [1.3.0] - 2026-12-16
 
 ### Added

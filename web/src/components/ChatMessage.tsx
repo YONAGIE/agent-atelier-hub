@@ -1,18 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import rehypeHighlight from 'rehype-highlight';
-import { preprocessLatexDelimiters, renderPlainTextWithMathAndLinks } from '@/lib/math';
+import {
+  PlainTextWithMath,
+  hasRichMarkdownSyntax,
+  renderLinksInPlainSegment,
+} from '@/lib/math';
 import {
   AlertTriangle,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Copy,
   Download,
   FileText,
   RotateCcw,
@@ -20,11 +17,14 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import type { GroupMember, HubMessage, ReadReceiptEntry } from '@/types/hub';
+import type { GroupMember, HubMessage } from '@/types/hub';
 import { attachmentUrl } from '@/api/client';
-import { cn, copyToClipboard, formatBytes, formatTime } from '@/lib/utils';
+import { cn, formatBytes, formatTime } from '@/lib/utils';
 import { mentionTagLabel, type MentionHitKind } from '@/lib/mentions';
 import { HubAvatar } from '@/components/ui/Avatar';
+import { EMPTY_RECEIPTS, useHubStore } from '@/store/useHubStore';
+
+const RichMarkdownBody = lazy(() => import('@/components/RichMarkdownBody'));
 
 const COLLAPSE_HEIGHT = 276;
 
@@ -38,13 +38,11 @@ export interface ResolveBlockerPayload {
 interface ChatMessageProps {
   message: HubMessage;
   groupId: string;
-  remoteHubId?: string | null;
   isMe: boolean;
   mentionKind?: MentionHitKind | null;
   canManageGroup: boolean;
   senderMember?: GroupMember | null;
   members: GroupMember[];
-  readReceipts?: Record<string, ReadReceiptEntry>;
   expanded: boolean;
   onToggleExpand: (msgId: number) => void;
   onJumpToMessage: (msgId: number) => void;
@@ -56,49 +54,6 @@ interface ChatMessageProps {
   onAvatarClick: (member: GroupMember, anchorEl: HTMLElement) => void;
   onAvatarLongPress?: (member: GroupMember) => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-}
-
-function CodeBlock({
-  className,
-  children,
-  onCopied,
-}: {
-  className?: string;
-  children?: React.ReactNode;
-  onCopied: () => void;
-}) {
-  const [copied, setCopied] = useState(false);
-  const preRef = useRef<HTMLPreElement>(null);
-  const langMatch = /language-([\w-]+)/.exec(className || '');
-  const lang = langMatch?.[1] || '';
-
-  const handleCopy = async () => {
-    const raw = preRef.current?.innerText || '';
-    if (await copyToClipboard(raw)) {
-      setCopied(true);
-      onCopied();
-      setTimeout(() => setCopied(false), 1600);
-    }
-  };
-
-  return (
-    <div className="group/code relative my-2">
-      <div className="flex items-center justify-between rounded-t-[13px] border border-b-0 border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1 text-[11px] text-[var(--text-tertiary)]">
-        <span className="font-mono uppercase">{lang || 'code'}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-        >
-          {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-          {copied ? '已复制' : '复制'}
-        </button>
-      </div>
-      <pre ref={preRef} className="!mt-0 !rounded-t-none">
-        <code className={className}>{children}</code>
-      </pre>
-    </div>
-  );
 }
 
 const TYPE_META: Record<string, { label: string; tone: string; icon?: React.ReactNode }> = {
@@ -122,14 +77,6 @@ const TYPE_META: Record<string, { label: string; tone: string; icon?: React.Reac
   decision: { label: '群主拍板', tone: 'bg-indigo-500/14 text-indigo-600 dark:text-indigo-300' },
 };
 
-const REMARK_BASE = [remarkGfm];
-const REMARK_WITH_MATH = [remarkGfm, remarkMath];
-const REHYPE_NONE: never[] = [];
-const REHYPE_MATH_ONLY = [[rehypeKatex, { throwOnError: false, strict: 'ignore' }]] as const;
-const REHYPE_CODE_ONLY = [rehypeHighlight] as const;
-const REHYPE_BOTH = [[rehypeKatex, { throwOnError: false, strict: 'ignore' }], rehypeHighlight] as const;
-const MATH_HINT_RE = /\$|\\[\[(]|\\begin\{/;
-
 const MarkdownContent = React.memo(function MarkdownContent({
   content,
   contentFormat,
@@ -139,166 +86,55 @@ const MarkdownContent = React.memo(function MarkdownContent({
   contentFormat?: 'markdown' | 'text';
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const hasMath = useMemo(() => contentFormat !== 'text' && MATH_HINT_RE.test(content), [content, contentFormat]);
-  const hasCode = useMemo(() => content.includes('```'), [content]);
-
-  const preparedMarkdown = useMemo(
-    () => (contentFormat === 'text' || !hasMath ? content : preprocessLatexDelimiters(content)),
-    [content, contentFormat, hasMath],
+  const needsRichMarkdown = useMemo(
+    () => contentFormat !== 'text' && hasRichMarkdownSyntax(content),
+    [content, contentFormat],
   );
 
-  const remarkPlugins = hasMath ? REMARK_WITH_MATH : REMARK_BASE;
-  const rehypePlugins = hasMath
-    ? (hasCode ? REHYPE_BOTH : REHYPE_MATH_ONLY)
-    : (hasCode ? REHYPE_CODE_ONLY : REHYPE_NONE);
-
-  const components = useMemo(
-    () => ({
-      a: ({
-        href,
-        children,
-        ...rest
-      }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { children?: React.ReactNode }) => {
-        const cleanHref = typeof href === 'string' ? href.trim() : '';
-        const isSafe = /^(https?:|mailto:)/i.test(cleanHref);
-        if (!isSafe) {
-          return <span className="underline decoration-dotted">{children}</span>;
-        }
-        const isHttp = /^https?:/i.test(cleanHref);
-        return (
-          <a
-            {...rest}
-            href={cleanHref}
-            target={isHttp ? '_blank' : undefined}
-            rel={isHttp ? 'noopener noreferrer' : undefined}
-          >
-            {children}
-          </a>
-        );
-      },
-      pre: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
-      code: ({
-        className,
-        children,
-        ...rest
-      }: React.HTMLAttributes<HTMLElement> & { children?: React.ReactNode }) => {
-        const isMath = Boolean(className && /\blanguage-math\b|\bmath-/.test(className));
-        const isBlock = !isMath && (Boolean(className) || String(children).includes('\n'));
-        if (isBlock) {
-          return (
-            <CodeBlock className={className} onCopied={() => onToast('代码已复制', 'success')}>
-              {children}
-            </CodeBlock>
-          );
-        }
-        return (
-          <code className={className} {...rest}>
-            {children}
-          </code>
-        );
-      },
-    }),
-    [onToast],
-  );
-
-  if (contentFormat === 'text') {
-    return <div className="whitespace-pre-wrap">{renderPlainTextWithMathAndLinks(content)}</div>;
+  if (!needsRichMarkdown) {
+    return (
+      <div className="whitespace-pre-wrap">
+        <PlainTextWithMath text={content} />
+      </div>
+    );
   }
 
   return (
-    <ReactMarkdown
-      remarkPlugins={remarkPlugins}
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      rehypePlugins={rehypePlugins as any}
-      components={components}
-    >
-      {preparedMarkdown}
-    </ReactMarkdown>
+    <Suspense fallback={<div className="whitespace-pre-wrap">{renderLinksInPlainSegment(content, 'fb')}</div>}>
+      <RichMarkdownBody content={content} onToast={onToast} />
+    </Suspense>
   );
 });
 
-export const ChatMessage = React.memo(function ChatMessage({
-  message,
+/**
+ * Isolated Zustand subscriber for read receipts.
+ * When `read_updated` arrives over WebSocket, ONLY this tiny footer counter updates —
+ * never re-rendering App, Virtuoso, or the Markdown/KaTeX message body.
+ */
+const MessageReadReceipt = React.memo(function MessageReadReceipt({
   groupId,
-  remoteHubId,
-  isMe,
-  mentionKind = null,
-  canManageGroup,
-  senderMember,
+  messageId,
+  senderMemberId,
   members,
-  readReceipts,
-  expanded,
-  onToggleExpand,
-  onJumpToMessage,
-  onOpenContextMenu,
-  onResolveBlocker,
-  onRetryPending,
-  onDismissPending,
-  onOpenLightbox,
-  onAvatarClick,
-  onAvatarLongPress,
-  onToast,
-}: ChatMessageProps) {
-  const avatarLongPressTimerRef = useRef<number | null>(null);
-  const avatarLongPressFiredRef = useRef(false);
-  const avatarPressOriginRef = useRef<{ x: number; y: number } | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (avatarLongPressTimerRef.current !== null) {
-        window.clearTimeout(avatarLongPressTimerRef.current);
-      }
-    };
-  }, []);
-
-  const clearAvatarLongPress = () => {
-    if (avatarLongPressTimerRef.current !== null) {
-      window.clearTimeout(avatarLongPressTimerRef.current);
-      avatarLongPressTimerRef.current = null;
-    }
-    avatarPressOriginRef.current = null;
-  };
-  const bubbleRef = useRef<HTMLDivElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
+  isMe,
+}: {
+  groupId: string;
+  messageId: number;
+  senderMemberId: string;
+  members: GroupMember[];
+  isMe: boolean;
+}) {
+  const readReceipts = useHubStore((s) => s.readReceiptsByGroup[groupId] ?? EMPTY_RECEIPTS);
   const receiptWrapRef = useRef<HTMLDivElement>(null);
   const receiptPopoverRef = useRef<HTMLDivElement>(null);
-  const [needsCollapse, setNeedsCollapse] = useState(false);
   const [showReceipts, setShowReceipts] = useState(false);
-  const [receiptPos, setReceiptPos] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null);
-  const [customDecision, setCustomDecision] = useState('');
-  const [resolving, setResolving] = useState(false);
-  const [touchPressing, setTouchPressing] = useState(false);
+  const [receiptPos, setReceiptPos] = useState<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    width: number;
+  } | null>(null);
 
-  const longPressRef = useRef<{
-    timer: number | null;
-    startX: number;
-    startY: number;
-    triggered: boolean;
-  }>({ timer: null, startX: 0, startY: 0, triggered: false });
-
-  const clearLongPress = () => {
-    if (longPressRef.current.timer !== null) {
-      window.clearTimeout(longPressRef.current.timer);
-      longPressRef.current.timer = null;
-    }
-    setTouchPressing(false);
-  };
-
-  useEffect(() => {
-    const el = bubbleRef.current;
-    if (!el) return;
-    const onSelectStart = (e: Event) => {
-      if (longPressRef.current.timer !== null || longPressRef.current.triggered) {
-        e.preventDefault();
-      }
-    };
-    el.addEventListener('selectstart', onSelectStart);
-    return () => el.removeEventListener('selectstart', onSelectStart);
-  }, []);
-
-  useEffect(() => clearLongPress, []);
-
-  // Dismiss read-receipt popover when clicking anywhere outside, scrolling, or pressing Escape
   useEffect(() => {
     if (!showReceipts) return;
     const updatePos = () => {
@@ -341,7 +177,144 @@ export const ChatMessage = React.memo(function ChatMessage({
     };
   }, [showReceipts, isMe]);
 
-  // Skip expensive DOM scrollHeight reflow on short messages; measure long candidates asynchronously after paint
+  const activeMembers = useMemo(
+    () => members.filter((m) => m.status !== 'left' && m.memberId !== senderMemberId),
+    [members, senderMemberId],
+  );
+
+  if (messageId <= 0 || activeMembers.length === 0) return null;
+
+  const readList: GroupMember[] = [];
+  const unreadList: GroupMember[] = [];
+  for (const m of activeMembers) {
+    const rr = readReceipts[m.memberId];
+    if (rr && Number(rr.lastReadId || 0) >= messageId) readList.push(m);
+    else unreadList.push(m);
+  }
+
+  return (
+    <div ref={receiptWrapRef} className="relative">
+      <button
+        type="button"
+        aria-expanded={showReceipts}
+        onClick={() => setShowReceipts((v) => !v)}
+        className="text-[11px] text-[var(--accent)]/85 hover:text-[var(--accent)] cursor-pointer tabular-nums"
+      >
+        {readList.length}人已读 · {unreadList.length}人未读
+      </button>
+      {showReceipts &&
+        receiptPos &&
+        createPortal(
+          <div
+            ref={receiptPopoverRef}
+            role="dialog"
+            aria-label="消息已读未读详情"
+            data-testid="read-receipts-popover"
+            style={{
+              position: 'fixed',
+              left: receiptPos.left,
+              ...(receiptPos.top !== undefined ? { top: receiptPos.top } : {}),
+              ...(receiptPos.bottom !== undefined ? { bottom: receiptPos.bottom } : {}),
+              width: receiptPos.width,
+              boxShadow: 'var(--shadow-popover)',
+            }}
+            className="z-[95] max-h-[42vh] overflow-y-auto rounded-[14px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]"
+          >
+            <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+              已读 ({readList.length})
+            </div>
+            <div className="mt-0.5 text-[var(--text-secondary)]">
+              {readList.length ? readList.map((m) => m.name).join('、') : '暂无'}
+            </div>
+            <div className="mt-2 font-semibold text-[var(--text-tertiary)]">
+              未读 ({unreadList.length})
+            </div>
+            <div className="mt-0.5 text-[var(--text-secondary)]">
+              {unreadList.length ? unreadList.map((m) => m.name).join('、') : '全员已读'}
+            </div>
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+});
+
+export const ChatMessage = React.memo(function ChatMessage({
+  message,
+  groupId,
+  isMe,
+  mentionKind = null,
+  canManageGroup,
+  senderMember,
+  members,
+  expanded,
+  onToggleExpand,
+  onJumpToMessage,
+  onOpenContextMenu,
+  onResolveBlocker,
+  onRetryPending,
+  onDismissPending,
+  onOpenLightbox,
+  onAvatarClick,
+  onAvatarLongPress,
+  onToast,
+}: ChatMessageProps) {
+  const avatarLongPressTimerRef = useRef<number | null>(null);
+  const avatarLongPressFiredRef = useRef(false);
+  const avatarPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (avatarLongPressTimerRef.current !== null) {
+        window.clearTimeout(avatarLongPressTimerRef.current);
+      }
+    };
+  }, []);
+
+  const clearAvatarLongPress = () => {
+    if (avatarLongPressTimerRef.current !== null) {
+      window.clearTimeout(avatarLongPressTimerRef.current);
+      avatarLongPressTimerRef.current = null;
+    }
+    avatarPressOriginRef.current = null;
+  };
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [needsCollapse, setNeedsCollapse] = useState(false);
+  const [customDecision, setCustomDecision] = useState('');
+  const [resolving, setResolving] = useState(false);
+  const [touchPressing, setTouchPressing] = useState(false);
+
+  const longPressRef = useRef<{
+    timer: number | null;
+    startX: number;
+    startY: number;
+    triggered: boolean;
+  }>({ timer: null, startX: 0, startY: 0, triggered: false });
+
+  const clearLongPress = () => {
+    if (longPressRef.current.timer !== null) {
+      window.clearTimeout(longPressRef.current.timer);
+      longPressRef.current.timer = null;
+    }
+    setTouchPressing(false);
+  };
+
+  useEffect(() => {
+    const el = bubbleRef.current;
+    if (!el) return;
+    const onSelectStart = (e: Event) => {
+      if (longPressRef.current.timer !== null || longPressRef.current.triggered) {
+        e.preventDefault();
+      }
+    };
+    el.addEventListener('selectstart', onSelectStart);
+    return () => el.removeEventListener('selectstart', onSelectStart);
+  }, []);
+
+  useEffect(() => clearLongPress, []);
+
+  // Skip expensive DOM scrollHeight reflow on short messages; measure long candidates asynchronously and observe lazy Markdown/KaTeX height updates
   useEffect(() => {
     const text = message.content || '';
     const lineBreaks = (text.match(/\n/g) || []).length;
@@ -355,13 +328,22 @@ export const ChatMessage = React.memo(function ChatMessage({
       setNeedsCollapse((prev) => (prev ? false : prev));
       return;
     }
-    const rafId = requestAnimationFrame(() => {
+    const measure = () => {
       const el = bodyRef.current;
       if (!el) return;
       const tall = el.scrollHeight > COLLAPSE_HEIGHT + 32;
       setNeedsCollapse((prev) => (prev === tall ? prev : tall));
-    });
-    return () => cancelAnimationFrame(rafId);
+    };
+    const rafId = requestAnimationFrame(measure);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && bodyRef.current) {
+      ro = new ResizeObserver(measure);
+      ro.observe(bodyRef.current);
+    }
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
   }, [message.content]);
 
   // System event pill
@@ -396,18 +378,6 @@ export const ChatMessage = React.memo(function ChatMessage({
             }
           : TYPE_META.blocker
       : TYPE_META[message.type];
-
-  // Read receipt computation (only for persisted messages)
-  const activeMembers = members.filter((m) => m.status !== 'left' && m.memberId !== message.memberId);
-  const readList: GroupMember[] = [];
-  const unreadList: GroupMember[] = [];
-  if (!message._pending && !message._failed && message.id > 0 && readReceipts) {
-    for (const m of activeMembers) {
-      const rr = readReceipts[m.memberId];
-      if (rr && Number(rr.lastReadId || 0) >= message.id) readList.push(m);
-      else unreadList.push(m);
-    }
-  }
 
   const isClipped = needsCollapse && !expanded;
   const canOpenMenu = !message._pending && !message._failed;
@@ -565,7 +535,6 @@ export const ChatMessage = React.memo(function ChatMessage({
           avatar={avatarVal}
           name={displayName}
           groupId={groupId}
-          remoteHubId={remoteHubId}
           status={senderMember?.status}
           size="md"
           onClick={
@@ -879,8 +848,8 @@ export const ChatMessage = React.memo(function ChatMessage({
                 )}
               >
                 {imageAttachments.map((att) => {
-                  const url = attachmentUrl(groupId, att.id, { remoteHubId });
-                  const dlUrl = attachmentUrl(groupId, att.id, { download: true, remoteHubId });
+                  const url = attachmentUrl(groupId, att.id);
+                  const dlUrl = attachmentUrl(groupId, att.id, { download: true });
                   return (
                     <div
                       key={att.id}
@@ -924,7 +893,7 @@ export const ChatMessage = React.memo(function ChatMessage({
                 )}
               >
                 {fileAttachments.map((att) => {
-                  const dlUrl = attachmentUrl(groupId, att.id, { download: true, remoteHubId });
+                  const dlUrl = attachmentUrl(groupId, att.id, { download: true });
                   return (
                     <a
                       key={att.id}
@@ -962,50 +931,14 @@ export const ChatMessage = React.memo(function ChatMessage({
         >
           <span className="tabular-nums">{formatTime(message.createdAt)}</span>
 
-          {!message._pending && !message._failed && activeMembers.length > 0 && (
-            <div ref={receiptWrapRef} className="relative">
-              <button
-                type="button"
-                aria-expanded={showReceipts}
-                onClick={() => setShowReceipts((v) => !v)}
-                className="text-[11px] text-[var(--accent)]/85 hover:text-[var(--accent)] cursor-pointer tabular-nums"
-              >
-                {readList.length}人已读 · {unreadList.length}人未读
-              </button>
-              {showReceipts &&
-                receiptPos &&
-                createPortal(
-                  <div
-                    ref={receiptPopoverRef}
-                    role="dialog"
-                    aria-label="消息已读未读详情"
-                    data-testid="read-receipts-popover"
-                    style={{
-                      position: 'fixed',
-                      left: receiptPos.left,
-                      ...(receiptPos.top !== undefined ? { top: receiptPos.top } : {}),
-                      ...(receiptPos.bottom !== undefined ? { bottom: receiptPos.bottom } : {}),
-                      width: receiptPos.width,
-                      boxShadow: 'var(--shadow-popover)',
-                    }}
-                    className="z-[95] max-h-[42vh] overflow-y-auto rounded-[14px] border border-[var(--border-subtle)] bg-white/[0.98] dark:bg-[#1c1e27]/[0.98] apple-glass p-2.5 text-[11.5px] text-[var(--text-primary)]"
-                  >
-                    <div className="font-semibold text-emerald-600 dark:text-emerald-400">
-                      已读 ({readList.length})
-                    </div>
-                    <div className="mt-0.5 text-[var(--text-secondary)]">
-                      {readList.length ? readList.map((m) => m.name).join('、') : '暂无'}
-                    </div>
-                    <div className="mt-2 font-semibold text-[var(--text-tertiary)]">
-                      未读 ({unreadList.length})
-                    </div>
-                    <div className="mt-0.5 text-[var(--text-secondary)]">
-                      {unreadList.length ? unreadList.map((m) => m.name).join('、') : '全员已读'}
-                    </div>
-                  </div>,
-                  document.body,
-                )}
-            </div>
+          {!message._pending && !message._failed && message.id > 0 && (
+            <MessageReadReceipt
+              groupId={groupId}
+              messageId={message.id}
+              senderMemberId={message.memberId}
+              members={members}
+              isMe={isMe}
+            />
           )}
         </div>
       </div>
@@ -1017,8 +950,7 @@ export const ChatMessage = React.memo(function ChatMessage({
     prev.mentionKind !== next.mentionKind ||
     prev.expanded !== next.expanded ||
     prev.canManageGroup !== next.canManageGroup ||
-    prev.groupId !== next.groupId ||
-    prev.remoteHubId !== next.remoteHubId
+    prev.groupId !== next.groupId
   ) {
     return false;
   }
@@ -1053,23 +985,5 @@ export const ChatMessage = React.memo(function ChatMessage({
     return false;
   }
   if (prev.members.length !== next.members.length) return false;
-  if (pm.id > 0 && (prev.readReceipts !== next.readReceipts || prev.members !== next.members)) {
-    const countRead = (
-      members: GroupMember[],
-      receipts: Record<string, ReadReceiptEntry> | undefined,
-      msg: HubMessage,
-    ) => {
-      if (!receipts) return 0;
-      let c = 0;
-      for (const m of members) {
-        if (m.status === 'left' || m.memberId === msg.memberId) continue;
-        if (Number(receipts[m.memberId]?.lastReadId || 0) >= msg.id) c++;
-      }
-      return c;
-    };
-    if (countRead(prev.members, prev.readReceipts, pm) !== countRead(next.members, next.readReceipts, nm)) {
-      return false;
-    }
-  }
   return true;
 });

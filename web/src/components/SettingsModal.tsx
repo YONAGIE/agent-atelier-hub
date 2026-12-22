@@ -4,18 +4,14 @@ import {
   Cloud,
   CloudDownload,
   CloudUpload,
-  Globe,
   Palette,
-  Plus,
   RefreshCw,
-  Trash2,
   User,
 } from 'lucide-react';
 import type {
   AuthMeResponse,
   AvatarValue,
   PaletteMode,
-  RemoteHubEntry,
   SyncConflictSummary,
   SyncStatusData,
 } from '@/types/hub';
@@ -39,15 +35,12 @@ interface SettingsModalProps {
   onPaletteChange: (p: PaletteMode) => void;
   uiPrefs: UiPrefs;
   onUiPrefsChange: (next: UiPrefs) => void;
-  remoteHubsEnabled: boolean;
-  remotes: RemoteHubEntry[];
-  onRefreshRemotes: () => Promise<void>;
   onRefreshAuth: () => Promise<void>;
   onRefreshGroups: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-type SettingsTab = 'profile' | 'sync' | 'remotes' | 'appearance';
+type SettingsTab = 'profile' | 'sync' | 'appearance';
 
 export function SettingsModal({
   open,
@@ -57,9 +50,6 @@ export function SettingsModal({
   onPaletteChange,
   uiPrefs,
   onUiPrefsChange,
-  remoteHubsEnabled,
-  remotes,
-  onRefreshRemotes,
   onRefreshAuth,
   onRefreshGroups,
   onToast,
@@ -80,12 +70,6 @@ export function SettingsModal({
   const [maxRetries, setMaxRetries] = useState(3);
   const [syncBusy, setSyncBusy] = useState(false);
 
-  // Remote Hub connect form
-  const [rOrigin, setROrigin] = useState('');
-  const [rLabel, setRLabel] = useState('');
-  const [rUser, setRUser] = useState('');
-  const [rPass, setRPass] = useState('');
-  const [remoteBusy, setRemoteBusy] = useState(false);
   const [notifPerm, setNotifPerm] = useState<'unsupported' | 'default' | 'granted' | 'denied'>(
     getBrowserNotificationStatus,
   );
@@ -208,49 +192,9 @@ export function SettingsModal({
     }
   };
 
-  const handleConnectRemote = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!rOrigin.trim() || !rUser.trim() || !rPass) return;
-    setRemoteBusy(true);
-    try {
-      await api.connectRemote({
-        origin: rOrigin.trim(),
-        username: rUser.trim(),
-        password: rPass,
-        label: rLabel.trim(),
-      });
-      setROrigin('');
-      setRLabel('');
-      setRUser('');
-      setRPass('');
-      onToast('远程协作台连接成功', 'success');
-      await onRefreshRemotes();
-      await onRefreshGroups();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '连接远程 Hub 失败', 'error');
-    } finally {
-      setRemoteBusy(false);
-    }
-  };
-
-  const handleDisconnectRemote = async (remoteId: string) => {
-    setRemoteBusy(true);
-    try {
-      await api.disconnectRemote(remoteId);
-      onToast('已断开远程协作台', 'success');
-      await onRefreshRemotes();
-      await onRefreshGroups();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '断开失败', 'error');
-    } finally {
-      setRemoteBusy(false);
-    }
-  };
-
   const navItems: Array<{ id: SettingsTab; label: string; icon: React.ReactNode; show: boolean }> = [
     { id: 'profile', label: '我的资料与头像', icon: <User className="h-4 w-4" />, show: true },
-    { id: 'sync', label: '存储与同步出口', icon: <Cloud className="h-4 w-4" />, show: authMeta.isInstanceOwner },
-    { id: 'remotes', label: '远程协作台', icon: <Globe className="h-4 w-4" />, show: authMeta.isInstanceOwner && remoteHubsEnabled },
+    { id: 'sync', label: '云端存储与备份', icon: <Cloud className="h-4 w-4" />, show: authMeta.isInstanceOwner },
     { id: 'appearance', label: '外观与交互', icon: <Palette className="h-4 w-4" />, show: true },
   ];
 
@@ -419,10 +363,10 @@ export function SettingsModal({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="text-[14px] font-semibold text-[var(--text-primary)]">
-                        {syncStatus.providerLabel || (syncStatus.enabled ? '远端存储同步' : '纯本地存档')}
+                        {syncStatus.providerLabel || (syncStatus.enabled ? '云端备份同步' : '实例内置存储')}
                       </div>
                       <div className="mt-0.5 font-mono text-[12px] text-[var(--text-secondary)]">
-                        {syncStatus.displayTarget || syncStatus.repo || '仅本机持久化存储'}
+                        {syncStatus.displayTarget || syncStatus.repo || '未配置外部备份仓库'}
                       </div>
                     </div>
                     <span
@@ -440,8 +384,8 @@ export function SettingsModal({
                         : syncStatus.syncing
                           ? '同步中…'
                           : syncStatus.enabled
-                            ? '同步已启用'
-                            : '仅本地运行'}
+                            ? '云端备份已启用'
+                            : '未配置外部备份'}
                     </span>
                   </div>
 
@@ -559,94 +503,6 @@ export function SettingsModal({
                   </div>
                 </div>
               )}
-            </div>
-          )}
-
-          {tab === 'remotes' && (
-            <div className="space-y-5">
-              <div>
-                <h3 className="text-[16px] font-semibold">远程协作台（混合模式）</h3>
-                <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-                  本机 Node 运行时可聚合远端 Hub 的群组，在一个界面内跨实例协同。
-                </p>
-              </div>
-
-              {remotes.length > 0 && (
-                <div className="space-y-2">
-                  {remotes.map((r) => (
-                    <div
-                      key={r.id}
-                      className="flex items-center justify-between gap-3 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/55 px-3.5 py-2.5"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-[13.5px] font-semibold">{r.label || r.origin}</div>
-                        <div className="truncate font-mono text-[11.5px] text-[var(--text-tertiary)]">
-                          {r.origin} {r.username ? `· @${r.username}` : ''}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={remoteBusy}
-                        onClick={() => handleDisconnectRemote(r.id)}
-                        className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-[12px] text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        断开
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <form onSubmit={handleConnectRemote} className="space-y-3 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/45 p-4">
-                <div className="flex items-center gap-1.5 text-[13px] font-semibold">
-                  <Plus className="h-4 w-4 text-[var(--accent)]" />
-                  连接新的远程 Hub
-                </div>
-                <div className="grid gap-2.5 sm:grid-cols-2">
-                  <input
-                    type="url"
-                    required
-                    value={rOrigin}
-                    onChange={(e) => setROrigin(e.target.value)}
-                    placeholder="远程地址 https://..."
-                    className="rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px]"
-                  />
-                  <input
-                    type="text"
-                    value={rLabel}
-                    onChange={(e) => setRLabel(e.target.value)}
-                    placeholder="显示备注（可选）"
-                    className="rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px]"
-                  />
-                  <input
-                    type="text"
-                    required
-                    value={rUser}
-                    onChange={(e) => setRUser(e.target.value)}
-                    placeholder="远程登录账号"
-                    className="rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px]"
-                  />
-                  <input
-                    type="password"
-                    required
-                    value={rPass}
-                    onChange={(e) => setRPass(e.target.value)}
-                    placeholder="远程登录密码"
-                    className="rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px]"
-                  />
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={remoteBusy}
-                    style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)' }}
-                    className="rounded-full px-4 py-1.5 text-[12.5px] font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    {remoteBusy ? '连接中…' : '验证并连接'}
-                  </button>
-                </div>
-              </form>
             </div>
           )}
 

@@ -1,13 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, Sparkles, Wrench } from 'lucide-react';
-import type { GroupMember, LiveActivityItem } from '@/types/hub';
+import type { GroupMember } from '@/types/hub';
 import { HubAvatar } from '@/components/ui/Avatar';
+import { EMPTY_ACTIVITIES, useHubStore } from '@/store/useHubStore';
 
 interface LiveActivityListProps {
-  activities: LiveActivityItem[];
   memberMap: Record<string, GroupMember>;
   groupId: string;
-  remoteHubId?: string | null;
   activeTrackFilter?: string | null;
 }
 
@@ -17,17 +16,24 @@ const PHASE_LABEL: Record<string, string> = {
   streaming: '正在实时起草',
 };
 
+/**
+ * Subscribes directly to the Zustand live-activity slice for `groupId`.
+ * Streaming updates arriving every ~600ms over WebSocket re-render ONLY this leaf component,
+ * never the parent App or virtualized message rows.
+ */
 export const LiveActivityList: React.FC<LiveActivityListProps> = React.memo(
-  ({ activities, memberMap, groupId, remoteHubId, activeTrackFilter }) => {
+  ({ memberMap, groupId, activeTrackFilter }) => {
+    const activities = useHubStore((s) => s.liveActivitiesByGroup[groupId] ?? EMPTY_ACTIVITIES);
     const [now, setNow] = useState(() => Date.now());
 
     useEffect(() => {
-      if (!activities || activities.length === 0) return;
+      if (activities.length === 0) return;
+      setNow(Date.now());
       const timer = window.setInterval(() => setNow(Date.now()), 2000);
       return () => window.clearInterval(timer);
     }, [activities.length]);
 
-    const visible = (activities || []).filter((item) => {
+    const visible = activities.filter((item) => {
       if (!item || !item.active || item.phase === 'idle') return false;
       if (typeof item.expiresAt === 'number' && item.expiresAt <= now) return false;
       if (activeTrackFilter && item.trackId && item.trackId !== activeTrackFilter) return false;
@@ -59,7 +65,6 @@ export const LiveActivityList: React.FC<LiveActivityListProps> = React.memo(
                   avatar={avatar}
                   name={displayName}
                   groupId={groupId}
-                  remoteHubId={remoteHubId}
                   status="working"
                   size="sm"
                 />

@@ -95,6 +95,9 @@ export default defineConfig({
           if (id.includes('react-markdown') || id.includes('remark-') || id.includes('rehype-') || id.includes('mdast-') || id.includes('hast-') || id.includes('micromark')) {
             return 'vendor-markdown';
           }
+          if (id.includes('@tanstack') || id.includes('zustand') || id.includes('react-virtuoso')) {
+            return 'vendor-data';
+          }
           if (id.includes('motion') || id.includes('framer-motion')) return 'vendor-motion';
           if (id.includes('lucide-react')) return 'vendor-icons';
           if (id.includes('react-dom') || id.includes('/react/') || id.includes('\\react\\')) return 'vendor-react';

@@ -1,7 +1,6 @@
 import React from 'react';
 import {
   AlertTriangle,
-  Globe,
   LogOut,
   PauseCircle,
   Plus,
@@ -32,8 +31,8 @@ interface SidebarProps {
   className?: string;
 }
 
-export function groupCompositeKey(g: Pick<GroupSummary, 'id' | 'remoteHubId'>): string {
-  return g.remoteHubId ? `${g.remoteHubId}::${g.id}` : g.id;
+export function groupCompositeKey(g: Pick<GroupSummary, 'id'>): string {
+  return g.id;
 }
 
 function formatGroupPreview(g: GroupSummary): string {
@@ -73,13 +72,9 @@ export const Sidebar = React.memo(function Sidebar({
     ? groups.filter(
         (g) =>
           g.name.toLowerCase().includes(q) ||
-          (g.description || '').toLowerCase().includes(q) ||
-          (g.remoteHubLabel || '').toLowerCase().includes(q),
+          (g.description || '').toLowerCase().includes(q),
       )
     : groups;
-
-  const localGroups = filtered.filter((g) => !g.remoteHubId);
-  const remoteGroups = filtered.filter((g) => Boolean(g.remoteHubId));
 
   const renderGroupRow = (g: GroupSummary) => {
     const key = groupCompositeKey(g);
@@ -250,24 +245,7 @@ export const Sidebar = React.memo(function Sidebar({
             )}
           </div>
         ) : (
-          <>
-            {localGroups.map(renderGroupRow)}
-            {remoteGroups.length > 0 && (
-              <div className="pt-3">
-                <div className="flex items-center gap-1.5 px-2.5 pb-1.5 text-[11px] font-medium text-[var(--text-tertiary)]">
-                  <Globe className="h-3 w-3" />
-                  <span>远程协作台</span>
-                </div>
-                <div className="space-y-1">
-                  {remoteGroups.map((rg) => (
-                    <div key={groupCompositeKey(rg)}>
-                      {renderGroupRow(rg)}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </>
+          <>{filtered.map(renderGroupRow)}</>
         )}
       </div>
 

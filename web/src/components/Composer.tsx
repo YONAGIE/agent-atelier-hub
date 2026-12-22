@@ -4,6 +4,41 @@ import { ArrowDown, ArrowUp, AtSign, FileText, Paperclip, X } from 'lucide-react
 import type { AttachmentRecord, GroupMember, HubMessage } from '@/types/hub';
 import { APPLE_EASE, cn } from '@/lib/utils';
 import { HubAvatar } from '@/components/ui/Avatar';
+import { useHubStore } from '@/store/useHubStore';
+
+const ScrollToBottomPill = React.memo(function ScrollToBottomPill({
+  onScrollToBottom,
+}: {
+  onScrollToBottom: () => void;
+}) {
+  const showScrollBottom = useHubStore((s) => s.showScrollBottom);
+  const unreadBelowCount = useHubStore((s) => s.unreadBelowCount);
+
+  return (
+    <AnimatePresence>
+      {showScrollBottom && (
+        <motion.div
+          initial={{ opacity: 0, y: 8, scale: 0.94 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: 6, scale: 0.94 }}
+          transition={{ duration: 0.18, ease: APPLE_EASE }}
+          className="pointer-events-auto absolute -top-12 right-1 z-30"
+        >
+          <button
+            id="scrollBottomBtn"
+            type="button"
+            onClick={onScrollToBottom}
+            style={{ boxShadow: 'var(--shadow-popover)' }}
+            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-rim)] bg-white/95 dark:bg-[#1c1e27]/95 apple-glass px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors cursor-pointer"
+          >
+            <ArrowDown className="h-3.5 w-3.5 text-[var(--accent)]" />
+            {unreadBelowCount > 0 ? `${unreadBelowCount} 条新消息` : '回到底部'}
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+});
 
 export interface ComposerHandle {
   focus: () => void;
@@ -26,8 +61,6 @@ interface ComposerProps {
   onRemoveAttachment: (attId: string) => void;
   uploading?: boolean;
   members: GroupMember[];
-  showScrollBottom: boolean;
-  unreadBelowCount: number;
   onScrollToBottom: () => void;
 }
 
@@ -104,8 +137,6 @@ export const Composer = React.memo(
       onRemoveAttachment,
       uploading = false,
       members,
-      showScrollBottom,
-      unreadBelowCount,
       onScrollToBottom,
     },
     ref,
@@ -414,29 +445,8 @@ export const Composer = React.memo(
     return (
       <div className="mobile-safe-bottom pointer-events-none relative shrink-0 md:absolute md:inset-x-0 md:bottom-0 z-20 px-2.5 sm:px-6 pb-2.5 sm:pb-4 pt-1.5 md:pt-6 bg-[var(--bg-canvas-solid)] md:bg-transparent md:bg-gradient-to-t md:from-[var(--bg-canvas)] md:via-[var(--bg-canvas)]/70 md:to-transparent">
         <div className="relative mx-auto max-w-[820px]">
-          {/* Floating Jump-to-Bottom Pill */}
-          <AnimatePresence>
-            {showScrollBottom && (
-              <motion.div
-                initial={{ opacity: 0, y: 8, scale: 0.94 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 6, scale: 0.94 }}
-                transition={{ duration: 0.18, ease: APPLE_EASE }}
-                className="pointer-events-auto absolute -top-12 right-1 z-30"
-              >
-                <button
-                  id="scrollBottomBtn"
-                  type="button"
-                  onClick={onScrollToBottom}
-                  style={{ boxShadow: 'var(--shadow-popover)' }}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-rim)] bg-white/95 dark:bg-[#1c1e27]/95 apple-glass px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors cursor-pointer"
-                >
-                  <ArrowDown className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  {unreadBelowCount > 0 ? `${unreadBelowCount} 条新消息` : '回到底部'}
-                </button>
-              </motion.div>
-            )}
-          </AnimatePresence>
+          {/* Floating Jump-to-Bottom Pill (isolated Zustand subscriber -> zero Composer re-renders on scroll) */}
+          <ScrollToBottomPill onScrollToBottom={onScrollToBottom} />
 
           {/* @Mention Autocomplete Popover */}
           <AnimatePresence>

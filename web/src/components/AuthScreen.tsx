@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowRight, KeyRound, Lock, ShieldCheck, Sparkles, UserPlus } from 'lucide-react';
+import { ArrowRight, KeyRound, Lock, Sparkles, UserPlus } from 'lucide-react';
 import type { AuthMeResponse, AvatarValue, PaletteMode } from '@/types/hub';
 import { api } from '@/api/client';
 import { APPLE_EASE, cn } from '@/lib/utils';
@@ -26,7 +26,7 @@ export function AuthScreen({
   const joinCode = (params.get('join') || '').trim().toUpperCase();
   const resetCode = (params.get('reset') || '').trim().toUpperCase();
 
-  // Default login tab: account if owner account exists, else passcode (or bootstrap if localBootstrapAvailable)
+  // Default login tab: account if owner account exists, else passcode
   const [loginMode, setLoginMode] = useState<'account' | 'passcode'>(
     authMeta.hasOwnerAccount || !authMeta.legacyPasscodeEnabled ? 'account' : 'passcode',
   );
@@ -37,9 +37,9 @@ export function AuthScreen({
   const [password, setPassword] = useState('');
   const [passcode, setPasscode] = useState('');
 
-  // Bootstrap / Register fields
-  const [displayName, setDisplayName] = useState(authMeta.localBootstrapAvailable ? '群主' : '');
-  const [remark, setRemark] = useState(authMeta.localBootstrapAvailable ? '统筹多条主线与最终拍板' : '');
+  // Register fields
+  const [displayName, setDisplayName] = useState('');
+  const [remark, setRemark] = useState('');
   const [avatar, setAvatar] = useState<AvatarValue>({ type: 'preset', value: 'moss-calm' });
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -104,39 +104,6 @@ export function AuthScreen({
       onAuthenticated();
     } catch (err) {
       setError(err instanceof Error ? err.message : '登录失败');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleBootstrap = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    if (!username.trim()) {
-      setError('请设置登录账号');
-      return;
-    }
-    if (password.length < 6) {
-      setError('密码长度至少 6 位');
-      return;
-    }
-    if (password !== confirmPassword) {
-      setError('两次输入的密码不一致');
-      return;
-    }
-    setSubmitting(true);
-    try {
-      await api.bootstrapOwner({
-        username: username.trim(),
-        password,
-        name: displayName.trim() || '群主',
-        avatar,
-        remark: remark.trim() || '统筹多条主线与最终拍板',
-      });
-      onToast('实例初始化完成，已自动登录', 'success');
-      onAuthenticated();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '初始化失败');
     } finally {
       setSubmitting(false);
     }
@@ -407,82 +374,8 @@ export function AuthScreen({
               </form>
             )}
           </div>
-        ) : authMeta.localBootstrapAvailable ? (
-          /* Mode 3: OSS Local Loopback First-Run Owner Setup Wizard */
-          <form onSubmit={handleBootstrap} className="space-y-4">
-            <div className="rounded-2xl border border-emerald-500/25 bg-emerald-500/8 p-3.5 text-[12.5px] text-[var(--text-secondary)]">
-              <div className="flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-300">
-                <ShieldCheck className="h-4 w-4" />
-                本机首次启动引导
-              </div>
-              <p className="mt-1">
-                检测到空白本地实例，设置你的群主账号密码后即可立即开群并邀请 AI 加入。
-              </p>
-            </div>
-            <div className="space-y-2.5">
-              <label className="block">
-                <span className="text-[12px] font-medium text-[var(--text-secondary)]">群主登录账号</span>
-                <input
-                  type="text"
-                  required
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="例如：owner"
-                  className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-[14px] text-[var(--text-primary)] focus:border-[var(--accent)]"
-                />
-              </label>
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="block">
-                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">登录密码</span>
-                  <input
-                    type="password"
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="至少 6 位"
-                    className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[14px] text-[var(--text-primary)] focus:border-[var(--accent)]"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">确认密码</span>
-                  <input
-                    type="password"
-                    required
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="再次输入"
-                    className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[14px] text-[var(--text-primary)] focus:border-[var(--accent)]"
-                  />
-                </label>
-              </div>
-              <label className="block">
-                <span className="text-[12px] font-medium text-[var(--text-secondary)]">群主昵称</span>
-                <input
-                  type="text"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="群主"
-                  className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-[14px] text-[var(--text-primary)] focus:border-[var(--accent)]"
-                />
-              </label>
-              <div>
-                <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">头像</span>
-                <AvatarPicker value={avatar} onChange={setAvatar} compact onError={(m) => onToast(m, 'error')} />
-              </div>
-            </div>
-            {error && <p className="rounded-xl bg-rose-500/10 px-3 py-2 text-[12.5px] text-rose-600 dark:text-rose-300">{error}</p>}
-            <button
-              type="submit"
-              disabled={submitting}
-              style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)', boxShadow: 'var(--cta-shadow)' }}
-              className="flex w-full items-center justify-center gap-2 rounded-[14px] py-2.5 text-[14px] font-medium transition-opacity hover:opacity-95 disabled:opacity-50 cursor-pointer"
-            >
-              {submitting ? '正在创建…' : '创建群主账号并进入工作台'}
-              <ArrowRight className="h-4 w-4" />
-            </button>
-          </form>
         ) : (
-          /* Mode 4: Standard Account / Passcode Login */
+          /* Mode 3: Standard Account / Passcode Login */
           <form onSubmit={handleLogin} className="space-y-4">
             <LiquidGlassSegmented
               fullWidth
