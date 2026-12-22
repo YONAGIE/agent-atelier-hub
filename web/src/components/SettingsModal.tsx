@@ -4,6 +4,7 @@ import {
   Cloud,
   CloudDownload,
   CloudUpload,
+  LogOut,
   Palette,
   RefreshCw,
   User,
@@ -37,6 +38,7 @@ interface SettingsModalProps {
   onUiPrefsChange: (next: UiPrefs) => void;
   onRefreshAuth: () => Promise<void>;
   onRefreshGroups: () => Promise<void>;
+  onLogout: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -52,6 +54,7 @@ export function SettingsModal({
   onUiPrefsChange,
   onRefreshAuth,
   onRefreshGroups,
+  onLogout,
   onToast,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>('profile');
@@ -63,6 +66,8 @@ export function SettingsModal({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   // Sync state
   const [syncStatus, setSyncStatus] = useState<SyncStatusData | null>(null);
@@ -82,7 +87,13 @@ export function SettingsModal({
     setAvatar(authMeta.account?.profile?.avatar || { type: 'preset', value: 'moss-calm' });
     setCurrentPassword('');
     setNewPassword('');
+    setConfirmLogout(false);
+    setLoggingOut(false);
   }, [open, authMeta]);
+
+  useEffect(() => {
+    setConfirmLogout(false);
+  }, [tab]);
 
   const loadSync = useCallback(async () => {
     if (!authMeta.isInstanceOwner) return;
@@ -247,7 +258,8 @@ export function SettingsModal({
         {/* Right Detail Pane */}
         <div className="min-w-0 flex-1 overflow-y-auto p-5 sm:p-6">
           {tab === 'profile' && (
-            <form onSubmit={handleSaveProfile} className="space-y-5">
+            <div className="space-y-6">
+              <form onSubmit={handleSaveProfile} className="space-y-5">
               <div>
                 <h3 className="text-[16px] font-semibold">我的资料与头像</h3>
                 <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
@@ -335,7 +347,78 @@ export function SettingsModal({
                   </div>
                 </>
               )}
-            </form>
+              </form>
+
+              <div className="border-t border-[var(--border-hairline)] pt-5">
+                {!confirmLogout ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/55 px-4 py-3">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                        退出当前登录
+                      </div>
+                      <div className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)]">
+                        {authMeta.account
+                          ? `当前已登录账号：${authMeta.account.username}，退出后需重新输入密码登录`
+                          : '当前为口令登录会话，退出后将返回登录页'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="settings-logout-btn"
+                      onClick={() => setConfirmLogout(true)}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-rose-500/25 bg-rose-500/8 px-3.5 py-1.5 text-[12.5px] font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      退出登录
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    data-testid="settings-logout-confirm"
+                    className="rounded-2xl border border-rose-500/30 bg-rose-500/[0.07] p-4"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13.5px] font-semibold text-rose-700 dark:text-rose-200">
+                          确认退出当前登录？
+                        </div>
+                        <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                          退出后将立即返回登录页，重新进入需要输入账号和密码。
+                        </p>
+                      </div>
+                    </div>
+                    <div className="mt-3 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={loggingOut}
+                        onClick={() => setConfirmLogout(false)}
+                        className="rounded-full px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="settings-logout-confirm-btn"
+                        disabled={loggingOut}
+                        onClick={async () => {
+                          setLoggingOut(true);
+                          try {
+                            await onLogout();
+                          } finally {
+                            setLoggingOut(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-rose-500 px-4 py-1.5 text-[12.5px] font-semibold text-white hover:bg-rose-600 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        {loggingOut ? '正在退出…' : '确认退出'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
           )}
 
           {tab === 'sync' && (

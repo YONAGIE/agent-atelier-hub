@@ -2337,11 +2337,6 @@ export function App() {
             palette={palette}
             onPaletteChange={setPalette}
             onOpenSettings={() => setSettingsOpen(true)}
-            onLogout={async () => {
-              await api.logout().catch(() => {});
-              pushToast('已安全退出登录', 'info');
-              await bootstrapSession();
-            }}
             syncHasConflict={syncHasConflict}
             className="rounded-[22px]"
           />
@@ -2378,11 +2373,6 @@ export function App() {
             palette={palette}
             onPaletteChange={setPalette}
             onOpenSettings={() => setSettingsOpen(true)}
-            onLogout={async () => {
-              await api.logout().catch(() => {});
-              pushToast('已安全退出登录', 'info');
-              await bootstrapSession();
-            }}
             syncHasConflict={syncHasConflict}
             className="rounded-none border-0"
           />
@@ -2932,6 +2922,12 @@ export function App() {
             onRefreshGroups={async () => {
               await loadGroups();
               if (activeGroupId) await loadGroupDetail(activeGroupId);
+            }}
+            onLogout={async () => {
+              setSettingsOpen(false);
+              await api.logout().catch(() => {});
+              pushToast('已安全退出登录', 'info');
+              await bootstrapSession();
             }}
             onToast={pushToast}
           />

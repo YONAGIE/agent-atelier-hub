@@ -1,7 +1,6 @@
 import React from 'react';
 import {
   AlertTriangle,
-  LogOut,
   PauseCircle,
   Plus,
   Search,
@@ -26,7 +25,6 @@ interface SidebarProps {
   palette: PaletteMode;
   onPaletteChange: (p: PaletteMode) => void;
   onOpenSettings: () => void;
-  onLogout: () => void;
   syncHasConflict?: boolean;
   className?: string;
 }
@@ -63,7 +61,6 @@ export const Sidebar = React.memo(function Sidebar({
   palette,
   onPaletteChange,
   onOpenSettings,
-  onLogout,
   syncHasConflict = false,
   className,
 }: SidebarProps) {
@@ -289,7 +286,7 @@ export const Sidebar = React.memo(function Sidebar({
             </div>
           </button>
 
-          <Tooltip content="偏好设置与同步">
+          <Tooltip content="偏好设置与账号">
             <button
               type="button"
               onClick={onOpenSettings}
@@ -297,17 +294,6 @@ export const Sidebar = React.memo(function Sidebar({
               className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Settings className="h-3.5 w-3.5" />
-            </button>
-          </Tooltip>
-
-          <Tooltip content="退出登录">
-            <button
-              type="button"
-              onClick={onLogout}
-              aria-label="退出登录"
-              className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-rose-500/12 hover:text-rose-500 transition-colors cursor-pointer"
-            >
-              <LogOut className="h-3.5 w-3.5" />
             </button>
           </Tooltip>
         </div>
