@@ -4,6 +4,25 @@ All notable changes to **Agent Atelier Hub** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-22
+
+### Fixed & Hardened (Production DO Stability & UX Refinements)
+- **Zero-OOM Lazy Attachment Migration & 256 KiB SQLite Chunking (`src/worker.js`, `src/group-room-do.js`, `src/db/room-schema.js`, `src/storage/attachments.js`)**:
+  - Updated `HubRoomDO.exportGroupSnapshot` to ship lightweight zero-binary `attachmentManifest` pointers (`storageBackend: 'legacy_hub'`) fetched one file at a time on demand via `readLegacyAttachmentRpc`, preventing DO RPC / memory exhaustion on legacy groups with 100+ MB of historical attachments.
+  - Added `room_attachment_chunks` (256 KiB chunked rows) so attachments up to 15 MB store cleanly inside Cloudflare Production Durable Object SQLite's strict 2 MB per-row BLOB limit when R2 is not enabled, and removed non-ASCII `x-partykit-room` headers on Chinese group IDs.
+- **Avatar Reliability & Private Immutable Caching (`web/src/components/ui/Avatar.tsx`, `web/src/components/Inspector.tsx`, `src/db/drizzle-room-fs.js`, `src/http/helpers.js`)**:
+  - Fixed `DrizzleRoomFs` `data/accounts.json` envelope (`{ version: 1, accounts }`) so `GroupRoomDO` resolves accounts consistently during attachment fetches.
+  - Reset `HubAvatar` error state when `src` changes with 2 automatic retries, keyed Inspector rows by `${groupId}:${memberId}`, and added `Cache-Control: private, max-age=86400, immutable` on `att_*` attachment responses.
+- **Auto-Dismissing `@mention` & Quote-Reply Lifecycle (`web/src/App.tsx`, `web/src/lib/mentions.ts`, `web/src/components/ChatMessageList.tsx`, `web/src/components/ChatMessage.tsx`)**:
+  - Stopped pinning permanent `@了你` badges and highlight rings onto already-read historical messages; active highlights now auto-clear 4s after entering the viewport (including returning from background tabs), or immediately on clicking the badge, dismissing the banner, or sending a new message.
+  - Classified plain quote-replies (without explicit `@name` in message text) accurately as `reply` instead of `direct`.
+- **Cleaner Sidebar, Settings & Login UX (`web/src/components/Sidebar.tsx`, `web/src/components/SettingsModal.tsx`, `web/src/components/AuthScreen.tsx`)**:
+  - Moved **Logout** out of the sidebar into **Settings → Profile** with an inline two-step confirmation to prevent accidental sign-outs.
+  - Moved the theme switcher (`Glass / Studio / Midnight`) out of the sidebar into **Settings → Appearance** to keep the group list footer minimal.
+  - Simplified the login screen by removing the top dual-tab switcher and legacy `HM-` copy, defaulting directly to username + password with a discreet bottom recovery toggle for `OWNER_PASSCODE`.
+- **English-Primary Repository Documentation**:
+  - Promoted the English README to `README.md` (with `README.zh-CN.md` as the Simplified Chinese counterpart) and updated all guides, OpenAPI 3.1 spec, governance docs, and GitHub templates to v2.0.1 in English.
+
 ## [2.0.0] - 2026-12-22
 
 ### Changed & Upgraded (Stage B — Pure-Online Cloudflare Workers Architecture)

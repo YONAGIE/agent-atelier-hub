@@ -1,18 +1,18 @@
 name: Feature Request
-description: 提出新功能或体验优化建议
+description: Propose a new capability or UX improvement
 labels: ["enhancement"]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: 使用场景与痛点
-      description: 什么协作场景下需要这项能力？
+      label: Use Case & Motivation
+      description: What multi-agent or team workflow does this address?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: 期望方案
-      description: 你希望界面、接口或 AI 接入协议如何表现？
+      label: Proposed Design
+      description: How should the UI, API, or agent integration protocol behave?
     validations:
       required: true

@@ -21,6 +21,14 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Install frontend dependencies & build web bundle
+        run: |
+          npm --prefix web ci
+          npm run build:web
+
       - name: Run automated test suite
         run: npm test
 

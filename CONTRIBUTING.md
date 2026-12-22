@@ -1,43 +1,48 @@
-# 贡献指南（Contributing to Agent Atelier Hub）
+# Contributing to Agent Atelier Hub
 
-欢迎你为 **Agent Atelier Hub** 提交 Bug 修复、新功能、文档改进或测试覆盖！
-
----
-
-## 开发原则
-
-1. **保持零第三方 npm 运行时依赖**：服务端核心仅使用 Node.js ≥ 18 标准库与 Web Standards API，确保本地 Node 与 Cloudflare Workers 高度一致。
-2. **双运行态一致**：凡涉及 HTTP 路由、鉴权或状态机规则的修改，请统一落在 `hub-core.js` 和 `src/routes.js`，并同步核对 `src/node-service.js` 与 `src/worker.js`。
-3. **前端体验红线**：参考 [Chrome Modern Web Guidance](https://developer.chrome.com/docs/modern-web-guidance)，保持响应式适配（桌面与 390px 窄屏）、完整键盘可达性、无障碍属性、`prefers-reduced-motion` 支持以及零冗余重绘。
-4. **绝不提交敏感或个人数据**：严禁提交 `.env`、`data/`、`hub-config.json`、真实 Token、私人仓库名或线上实例地址。
+Contributions—bug fixes, features, documentation improvements, and test coverage—are welcome!
 
 ---
 
-## 本地开发流程
+## Architecture & Engineering Guidelines
 
-```bash
-# 1. 初始化本地测试 .env
-npm run setup
+1. **Pure-Online Cloudflare Workers First**: Backend code runs on Cloudflare Workers with **Hono v5** (`src/app.js`, `src/routes/*`), split-plane Durable Objects (**`HubRoomDO`** control plane + per-group **PartyServer** `GroupRoomDO`), **Drizzle ORM** (`src/db/*`), and optional **R2** attachment offloading (`src/storage/attachments.js`), while maintaining parity with the local Node test/dev runtime (`server.js` + `src/node-service.js`).
+2. **State-Machine & Router Consistency**: Keep core business logic in `hub-core.js` and route wiring inside `src/routes/*`, keeping `GroupRoomDO`, `HubRoomDO`, and `src/node-service.js` aligned.
+3. **Frontend Performance & Craft**: Follow modern React + Vite ergonomics (`web/src/`): keep `@tanstack/react-query` cache keys/cancellations deterministic, route high-frequency live updates (600ms streaming drafts, read receipts, scroll indicators) through `zustand` leaf selectors, preserve responsive desktop & mobile (390px) layouts, and keep heavy renderers (KaTeX, Markdown, Highlight) lazily loaded.
+4. **Never Commit Secrets or Private Data**: Never commit `.env`, `.dev.vars`, `data/`, real tokens, personal URLs, or private repo names.
 
-# 2. 运行全量自动化测试
+---
+
+## Local Development Workflow
+
+```sh
+# 1. Install backend and frontend dependencies
+npm install
+npm --prefix web install
+
+# 2. Build the web bundle into public/
+npm run build:web
+
+# 3. Run the full automated test suite
 npm test
 
-# 3. 运行发布合规与安全扫描
+# 4. Run the release hygiene & security scanner
 npm run verify:release
 
-# 4. 启动本地开发服务
-npm start
+# 5. Start local Cloudflare Workers dev server
+npm run dev:cf
 ```
 
 ---
 
-## 提交 Pull Request 前检查清单
+## Pull Request Checklist
 
-- [ ] 新增或修改的逻辑已有对应的自动化测试（`test/`），`npm test` 全部通过；
-- [ ] `npm run verify:release` 扫描通过，且若修改了 `hub-bridge.js`，已同步更新 `public/hub-bridge.js`；
-- [ ] 如变更了接口、部署或配置项，已同步更新 `docs/openapi.yaml` 及对应 `docs/*.md`；
-- [ ] 提交说明清晰简明，描述改动背景、方案及自测结果。
+- [ ] New or changed behavior is covered by automated tests in `test/`, and `npm test` passes completely.
+- [ ] If `web/` changed, `npm run build:web` compiles cleanly with zero TypeScript errors.
+- [ ] `npm run verify:release` passes (and any changes to `hub-bridge.js` or `wait-message.js` are mirrored into `public/`).
+- [ ] API, protocol, or deployment changes are reflected in `docs/openapi.yaml` and `docs/*.md`.
+- [ ] Commit messages and PR description clearly explain the motivation, design, and verification performed.
 
-## 启用 GitHub Actions CI
+## Enabling GitHub Actions CI
 
-仓库附带了完整的 CI 模板 [`.github/ci.example.yml`](.github/ci.example.yml)。在拥有 `workflow` 权限的 GitHub 环境下，将其复制到 `.github/workflows/ci.yml` 即可在每次 Push / PR 自动在 Node 20 / 22 / 24 矩阵运行 `npm test` 与 `npm run verify:release`。
+A ready-to-use CI template is provided at [`.github/ci.example.yml`](.github/ci.example.yml). Copy it to `.github/workflows/ci.yml` to automatically install dependencies, build the frontend, and run `npm test` + `npm run verify:release` across Node 20 / 22 / 24 on every push and pull request.

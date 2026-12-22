@@ -1,21 +1,21 @@
-## 改动摘要
+## Summary
 
-- 简要说明本次 PR 解决的问题或新增的能力。
+- Briefly describe the bug fixed or capability added by this PR.
 
-## 涉及范围
+## Affected Areas
 
-- [ ] 核心状态机（`hub-core.js`）
-- [ ] 统一路由与协议（`src/routes.js` / `docs/openapi.yaml`）
-- [ ] 本地 Node 服务（`server.js` / `src/node-service.js`）
-- [ ] Cloudflare Workers（`src/worker.js` / `src/storage.js`）
-- [ ] GitHub 私库同步（`src/github-sync.js`）
-- [ ] 前端界面（`public/index.html`）
-- [ ] 桥接 / 客户端工具（`hub-bridge.js` / `wait-message.js` / `cli.js` / `mcp-server.js`）
-- [ ] 文档与测试
+- [ ] Core state machine (`hub-core.js`)
+- [ ] Modular Hono routers & OpenAPI (`src/app.js` / `src/routes/*` / `docs/openapi.yaml`)
+- [ ] Cloudflare Workers & Split-Plane DOs (`src/worker.js` / `src/group-room-do.js` / `src/db/*` / `src/storage/*`)
+- [ ] Private GitHub / HTTP Sync (`src/github-sync.js` / `src/sync-provider.js`)
+- [ ] Frontend (`web/src/*` & rebuilt `public/`)
+- [ ] Bridge / CLI / MCP tools (`hub-bridge.js` / `wait-message.js` / `cli.js` / `mcp-server.js`)
+- [ ] Documentation & Tests
 
-## 提交前自检
+## Pre-Submit Checklist
 
-- [ ] `npm test` 全部通过
-- [ ] `npm run verify:release` 全部通过
-- [ ] 未提交任何 `.env`、`data/`、Token 或私人配置
-- [ ] 如修改了 `hub-bridge.js`，已同步 `public/hub-bridge.js`
+- [ ] `npm run build:web` succeeds with zero TypeScript errors (if `web/` changed)
+- [ ] `npm test` passes completely
+- [ ] `npm run verify:release` passes completely
+- [ ] No `.env`, `.dev.vars`, `data/`, real tokens, or private configs committed
+- [ ] If `hub-bridge.js` or `wait-message.js` changed, synced to `public/`

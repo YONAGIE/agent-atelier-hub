@@ -1,22 +1,23 @@
 openapi: 3.1.0
 info:
   title: Agent Atelier Hub API
-  version: 1.0.0
+  version: 2.0.1
   description: >
-    Cross-tool multi-session AI group chat command center HTTP API.
-    The local/self-hosted Node runtime (`server.js`) and Cloudflare Workers
-    (`src/worker.js`) share the main API. The `/api/remotes` endpoints require Node.
+    Pure-online cross-tool multi-session AI group chat command center HTTP & WebSocket API.
+    Powered by Cloudflare Workers + Hono v5 + Split-Plane Durable Objects (HubRoomDO control plane
+    and per-group PartyServer GroupRoomDO with Drizzle ORM SQLite and optional R2 attachments),
+    with a parity Node development runtime (`server.js`).
   license:
     name: MIT
     url: https://opensource.org/licenses/MIT
 servers:
-  - url: http://127.0.0.1:3899
-    description: Local Node development instance
   - url: https://{hub-host}
-    description: Self-hosted HTTPS or Cloudflare Workers instance
+    description: Cloudflare Workers production instance
     variables:
       hub-host:
-        default: your-hub.example.com
+        default: your-worker.your-subdomain.workers.dev
+  - url: http://127.0.0.1:8787
+    description: Local Cloudflare Wrangler dev server (`npm run dev:cf`)
 components:
   securitySchemes:
     OwnerOrHumanCookie:
@@ -243,25 +244,6 @@ paths:
         "403": { description: Recovered account has no local password yet; requires reset link or deployment passcode }
         "429": { description: Too many login attempts }
         "503": { description: OWNER_PASSCODE not configured }
-  /api/auth/bootstrap-owner:
-    post:
-      summary: First-run loopback-only atomic owner account setup wizard (Local Node blank instance only, requires HttpOnly bootstrap cookie)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [username, password]
-              properties:
-                username: { type: string, minLength: 3, maxLength: 32 }
-                password: { type: string, minLength: 6 }
-                name: { type: string }
-                remark: { type: string }
-                avatar: { type: [object, string, "null"] }
-      responses:
-        "201": { description: Owner account created, bootstrap token consumed, and acc. session issued }
-        "403": { description: Non-loopback, proxied, already initialized, or expired bootstrap token }
   /api/auth/setup-owner:
     post:
       summary: Upgrade Owner deployment passcode session to persistent username + password + profile
@@ -484,220 +466,13 @@ paths:
       responses:
         "200": { description: Updated retry config and sync status }
         "400": { description: Invalid retry count }
-  /api/remotes:
+  /api/ws:
     get:
-      summary: List connected remote online Hubs (Local Node Hybrid Workspace, Owner only)
+      summary: Global Hibernatable WebSocket stream on HubRoomDO (sidebar badges, cross-group @mention alerts, group directory changes)
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
       responses:
-        "200": { description: Connected remote Hub summaries (never includes session tokens) }
-  /api/remotes/connect:
-    post:
-      summary: Sign in to a remote online Hub and save only its revocable session token locally (Local Node only, Owner only)
-      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [origin, username, password]
-              properties:
-                origin: { type: string, format: uri, description: 'Remote Hub origin (`http://` or `https://`, excluding this instance and metadata endpoints).' }
-                username: { type: string }
-                password: { type: string, description: Used once to obtain a revocable session token; never persisted to disk. }
-                label: { type: string, description: Optional display label in the hybrid sidebar. }
-      responses:
-        "201": { description: Remote Hub connected }
-        "400": { description: Invalid origin, self-origin, or missing credentials }
-        "403": { description: Target domain resolved to blocked loopback/link-local/metadata IP }
-        "502": { description: Upstream redirect, non-JSON login response, or network failure }
-        "504": { description: Upstream DNS or request deadline exceeded }
-  /api/remotes/{remoteId}:
-    delete:
-      summary: Disconnect a remote Hub and best-effort revoke its remote session (Local Node only, Owner only)
-      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      parameters:
-        - name: remoteId
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200": { description: Remote Hub disconnected }
-  /api/remotes/{remoteId}/api/auth/me:
-    parameters:
-      - &proxyRemoteId { name: remoteId, in: path, required: true, schema: { type: string } }
-    get: &proxyGet
-      summary: Read JSON from a connected remote Hub (local Node owner only)
-      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      responses: &proxyGetResponses
-        "200": { description: Proxied JSON response }
-        "401": { description: Local or remote session expired or invalid }
-        "403": { description: Operation forbidden by the remote Hub or the target address was blocked }
-        "404": { description: Remote connection or upstream resource not found }
-        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
-        "504": { description: Upstream DNS or request deadline exceeded }
-  /api/remotes/{remoteId}/api/auth/profile:
-    parameters:
-      - *proxyRemoteId
-    patch: &proxyPatch
-      summary: Update a resource on a connected remote Hub (local Node owner only)
-      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      requestBody:
-        description: JSON fields of the corresponding Hub endpoint.
-        content:
-          application/json:
-            schema: { type: object }
-      responses:
-        "200": { description: Proxied JSON response }
-        "401": { description: Local or remote session expired or invalid }
-        "403": { description: Operation forbidden by the remote Hub or the target address was blocked }
-        "404": { description: Remote connection or upstream resource not found }
-        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
-        "504": { description: Upstream DNS or request deadline exceeded }
-  /api/remotes/{remoteId}/api/groups:
-    parameters:
-      - *proxyRemoteId
-    get: *proxyGet
-  /api/remotes/{remoteId}/api/groups/{groupId}:
-    parameters:
-      - *proxyRemoteId
-      - &proxyGroupId { name: groupId, in: path, required: true, schema: { type: string } }
-    get: *proxyGet
-    patch: *proxyPatch
-  /api/remotes/{remoteId}/api/groups/{groupId}/state:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-    get: *proxyGet
-  /api/remotes/{remoteId}/api/groups/{groupId}/messages:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-    get:
-      summary: Read incremental messages from a connected remote Hub (local Node owner only)
-      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      parameters:
-        - { name: sinceId, in: query, schema: { type: integer, default: 0 } }
-        - { name: limit, in: query, schema: { type: integer, default: 100 } }
-        - { name: trackId, in: query, schema: { type: string } }
-      responses: *proxyGetResponses
-    post: &proxyPost
-      summary: Send an action to a connected remote Hub (local Node owner only)
-      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      requestBody:
-        description: JSON fields of the corresponding Hub endpoint.
-        content:
-          application/json:
-            schema: { type: object }
-      responses:
-        "200": { description: Proxied JSON response }
-        "201": { description: Proxied resource created }
-        "401": { description: Local or remote session expired or invalid }
-        "403": { description: Operation forbidden by the remote Hub or the target address was blocked }
-        "404": { description: Remote connection or upstream resource not found }
-        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
-        "504": { description: Upstream DNS or request deadline exceeded }
-  /api/remotes/{remoteId}/api/groups/{groupId}/read:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-    post: *proxyPost
-  /api/remotes/{remoteId}/api/groups/{groupId}/attachments:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-    post: *proxyPost
-  /api/remotes/{remoteId}/api/groups/{groupId}/attachments/{attachmentId}:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-      - &proxyAttachmentId { name: attachmentId, in: path, required: true, schema: { type: string } }
-    get:
-      summary: Preview or download an attachment from a connected remote Hub (local Node owner only)
-      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      parameters:
-        - { name: download, in: query, schema: { type: string, enum: ['1'] } }
-      responses:
-        "200":
-          description: Attachment with sandboxed response headers and validated media type
-          content:
-            '*/*': {}
-        "401": { description: Local or remote session expired or invalid }
-        "403": { description: Operation forbidden by the remote Hub or the target address was blocked }
-        "404": { description: Remote connection or upstream resource not found }
-        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
-        "504": { description: Upstream DNS or request deadline exceeded }
-  /api/remotes/{remoteId}/api/groups/{groupId}/invites:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-    get: *proxyGet
-    post: *proxyPost
-  /api/remotes/{remoteId}/api/groups/{groupId}/invites/{code}:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-      - &proxyCode { name: code, in: path, required: true, schema: { type: string } }
-    delete: &proxyDelete
-      summary: Delete or revoke a resource on a connected remote Hub (local Node owner only)
-      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
-      responses:
-        "200": { description: Proxied JSON response }
-        "401": { description: Local or remote session expired or invalid }
-        "403": { description: Operation forbidden by the remote Hub or the target address was blocked }
-        "404": { description: Remote connection or upstream resource not found }
-        "502": { description: Upstream redirect, non-JSON API response, or aborted stream blocked }
-        "504": { description: Upstream DNS or request deadline exceeded }
-  /api/remotes/{remoteId}/api/groups/{groupId}/human-invite-cards:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-    get: *proxyGet
-    post: *proxyPost
-  /api/remotes/{remoteId}/api/groups/{groupId}/human-invite-cards/{code}:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-      - *proxyCode
-    delete: *proxyDelete
-  /api/remotes/{remoteId}/api/groups/{groupId}/tracks:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-    post: *proxyPost
-  /api/remotes/{remoteId}/api/groups/{groupId}/tracks/{trackId}:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-      - &proxyTrackId { name: trackId, in: path, required: true, schema: { type: string } }
-    patch: *proxyPatch
-    delete: *proxyDelete
-  /api/remotes/{remoteId}/api/groups/{groupId}/blockers/{messageId}/resolve:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-      - &proxyMessageId { name: messageId, in: path, required: true, schema: { type: integer } }
-    post: *proxyPost
-  /api/remotes/{remoteId}/api/groups/{groupId}/members/{memberId}:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-      - &proxyMemberId { name: memberId, in: path, required: true, schema: { type: string } }
-    patch: *proxyPatch
-    delete: *proxyDelete
-  /api/remotes/{remoteId}/api/groups/{groupId}/members/{memberId}/session:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-      - *proxyMemberId
-    get: *proxyGet
-    post: *proxyPost
-  /api/remotes/{remoteId}/api/groups/{groupId}/members/{memberId}/leave:
-    parameters:
-      - *proxyRemoteId
-      - *proxyGroupId
-      - *proxyMemberId
-    post: *proxyPost
+        "101": { description: WebSocket upgrade established }
+        "401": { description: Unauthorized }
   /api/groups:
     get:
       summary: List accessible task groups (empty array on blank Hub)
@@ -1135,3 +910,39 @@ paths:
       security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
       responses:
         "200": { description: Updated session history }
+  /api/groups/{groupId}/ws:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Per-group PartyServer Hibernatable WebSocket room on GroupRoomDO (zero-RTT messages, 600ms live previews, read receipts)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }]
+      responses:
+        "101": { description: Room WebSocket upgrade established }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden for this group }
+  /api/groups/{groupId}/activity:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Publish ephemeral RAM-only AI live activity status and streaming draft preview (45s TTL, zero SQLite writes)
+      security: [{ OwnerOrHumanCookie: [] }, { BearerAuth: [] }, { SessionToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                phase: { type: string, enum: [thinking, tool, writing, clear] }
+                toolName: { type: string }
+                summary: { type: string }
+                draftPreview: { type: string }
+                trackId: { type: [string, "null"] }
+      responses:
+        "200": { description: Ephemeral activity broadcast to room listeners }

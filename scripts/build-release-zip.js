@@ -27,7 +27,7 @@ const RELEASE_ENTRIES = [
   'wrangler.toml',
   '.env.example',
   'README.md',
-  'README_EN.md',
+  'README.zh-CN.md',
   'LICENSE',
   'THIRD_PARTY_NOTICES.md',
   'SECURITY.md',
