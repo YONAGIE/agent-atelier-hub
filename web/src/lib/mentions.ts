@@ -4,6 +4,17 @@ export type MentionHitKind = 'direct' | 'reply' | 'all';
 
 const ALL_MENTION_TOKENS = new Set(['all', '所有人', '全体', '全体成员']);
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasExplicitAtInContent(content: string | undefined, token: string): boolean {
+  if (!content || !token) return false;
+  const escaped = escapeRegExp(token);
+  const re = new RegExp(`@${escaped}(?=$|[\\s,，。！？!?：:;；)）\\]】>、])`, 'i');
+  return re.test(content);
+}
+
 export function checkMessageMentionsMe(
   msg: HubMessage | null | undefined,
   viewer: { myMemberId?: string | null; myName?: string | null; isOwner?: boolean },
@@ -13,9 +24,11 @@ export function checkMessageMentionsMe(
   if (msg.type === 'system' || msg.memberId === myId) return null;
 
   const isOwnerRole = Boolean(viewer.isOwner || myId === 'owner');
-  const myNameLower = String(viewer.myName || '').trim().toLowerCase();
+  const myNameTrimmed = String(viewer.myName || '').trim();
+  const myNameLower = myNameTrimmed.toLowerCase();
   const names = Array.isArray(msg.mentions) ? msg.mentions : [];
   const ids = Array.isArray(msg.mentionMemberIds) ? msg.mentionMemberIds : [];
+  const isReplyToMe = Boolean(msg.replyTo?.memberId && msg.replyTo.memberId === myId);
 
   const explicitlyNamedMe = names.some((raw) => {
     const token = String(raw || '').trim().toLowerCase();
@@ -25,12 +38,24 @@ export function checkMessageMentionsMe(
     return false;
   });
 
+  // Backend automatically appends the quoted author into `mentions` / `mentionMemberIds`
+  // when replying via `replyToId`. Unless the message body actually contains `@me` / `@群主`
+  // (or it's a blocker card), treat quote-replies as `'reply'` (`回复了你`) instead of `'direct'` (`@了你`).
+  const explicitlyAtInText =
+    msg.type === 'blocker' ||
+    hasExplicitAtInContent(msg.content, myNameTrimmed) ||
+    (isOwnerRole &&
+      (hasExplicitAtInContent(msg.content, '群主') || hasExplicitAtInContent(msg.content, 'owner')));
+
+  if (isReplyToMe && !explicitlyAtInText) {
+    return 'reply';
+  }
   if (explicitlyNamedMe) return 'direct';
   if (ids.includes(myId)) {
-    if (msg.replyTo?.memberId === myId) return 'reply';
+    if (isReplyToMe) return 'reply';
     return 'direct';
   }
-  if (msg.replyTo?.memberId === myId) return 'reply';
+  if (isReplyToMe) return 'reply';
   if (names.some((raw) => ALL_MENTION_TOKENS.has(String(raw || '').trim().toLowerCase()))) {
     return 'all';
   }

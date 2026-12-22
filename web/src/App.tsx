@@ -83,6 +83,9 @@ const SettingsModal = lazy(() =>
   import('@/components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
 
+const EMPTY_NUM_SET = new Set<number>();
+const MENTION_FLASH_MS = 4000;
+
 function readStoredPalette(): PaletteMode {
   try {
     const p = localStorage.getItem('hub_palette');
@@ -242,6 +245,7 @@ export function App() {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [expandedMsgIds, setExpandedMsgIds] = useState<Set<number>>(() => new Set());
   const [pendingMentions, setPendingMentions] = useState<PendingMentionItem[]>([]);
+  const [flashMentionIds, setFlashMentionIds] = useState<Set<number>>(() => new Set());
   const [dragOverStage, setDragOverStage] = useState(false);
 
   // ===== Modals & Popovers =====
@@ -270,8 +274,10 @@ export function App() {
   const lastTailKeyRef = useRef<string>('');
   const lastMarkedReadRef = useRef<{ key: string; msgId: number }>({ key: '', msgId: 0 });
   const loadingOlderRef = useRef(false);
-  const pendingMentionsCountRef = useRef(0);
-  pendingMentionsCountRef.current = pendingMentions.length;
+  const pendingMentionsRef = useRef<PendingMentionItem[]>([]);
+  pendingMentionsRef.current = pendingMentions;
+  const flashMentionTimersRef = useRef<Map<number, number>>(new Map());
+  const lastVisibleRangeRef = useRef<{ groupId: string; startIdx: number; endIdx: number } | null>(null);
   const detailSeqRef = useRef(0);
   const lastDetailAtRef = useRef(Date.now());
   const invitesLoadedKeyRef = useRef('');
@@ -370,6 +376,79 @@ export function App() {
   }, [authMeta?.authenticated, lightboxSrc]);
 
   // ===== Data Fetchers (TanStack Query + L2 IndexedDB Hydration) =====
+  // ===== Active Mention Highlight Lifecycle (auto-dismiss after seen/flashed or on click/reply) =====
+  const clearAllFlashMentions = useCallback(() => {
+    for (const timer of flashMentionTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    flashMentionTimersRef.current.clear();
+    setFlashMentionIds((prev) => (prev.size === 0 ? prev : new Set()));
+  }, []);
+
+  const flashMentionMessageIds = useCallback((msgIds: number[], durationMs = MENTION_FLASH_MS) => {
+    const validIds = msgIds.filter((id) => typeof id === 'number' && id > 0);
+    if (validIds.length === 0) return;
+    setFlashMentionIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of validIds) {
+        if (!next.has(id)) {
+          next.add(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    for (const id of validIds) {
+      const existing = flashMentionTimersRef.current.get(id);
+      if (existing !== undefined) window.clearTimeout(existing);
+      const timer = window.setTimeout(() => {
+        flashMentionTimersRef.current.delete(id);
+        setFlashMentionIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }, durationMs);
+      flashMentionTimersRef.current.set(id, timer);
+    }
+  }, []);
+
+  const dismissMentionHighlight = useCallback((msgId: number) => {
+    const existing = flashMentionTimersRef.current.get(msgId);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      flashMentionTimersRef.current.delete(msgId);
+    }
+    setFlashMentionIds((prev) => {
+      if (!prev.has(msgId)) return prev;
+      const next = new Set(prev);
+      next.delete(msgId);
+      return next;
+    });
+    setPendingMentions((prev) => {
+      const remaining = prev.filter((item) => item.msg.id !== msgId);
+      return remaining.length === prev.length ? prev : remaining;
+    });
+  }, []);
+
+  const dismissAllMentions = useCallback(() => {
+    setPendingMentions((prev) => (prev.length === 0 ? prev : []));
+    clearAllFlashMentions();
+  }, [clearAllFlashMentions]);
+
+  useEffect(() => clearAllFlashMentions, [clearAllFlashMentions]);
+
+  const activeMentionIds = useMemo(() => {
+    if (pendingMentions.length === 0 && flashMentionIds.size === 0) return EMPTY_NUM_SET;
+    const next = new Set<number>(flashMentionIds);
+    for (const item of pendingMentions) {
+      next.add(item.msg.id);
+    }
+    return next;
+  }, [pendingMentions, flashMentionIds]);
+
   const loadGroups = useCallback(async () => {
     const res = await queryClient.fetchQuery({
       queryKey: hubQueryKeys.groups,
@@ -401,7 +480,10 @@ export function App() {
             const tag = mentionTagLabel(lm.kind);
             const openTarget = () => {
               selectGroupRef.current(g).then(() => {
-                setTimeout(() => jumpToMessageRef.current(lm.id), 180);
+                setTimeout(() => {
+                  jumpToMessageRef.current(lm.id);
+                  flashMentionMessageIds([lm.id]);
+                }, 180);
               });
             };
             pushToast(`「${g.name}」${lm.senderName} ${tag}：${lm.content}`, 'mention', {
@@ -425,7 +507,7 @@ export function App() {
     setGroups(merged);
     groupCache.saveGroupList(merged);
     return merged;
-  }, [pushToast]);
+  }, [pushToast, flashMentionMessageIds]);
 
   const loadGroupInvites = useCallback(
     async (groupId: string, canManage = false, force = false) => {
@@ -626,6 +708,8 @@ export function App() {
                 }
                 return mergedHits;
               });
+            } else {
+              flashMentionMessageIds(newHits.map((h) => h.msg.id));
             }
             if (uiPrefsRef.current.soundNotify) playMentionChime();
             const newest = newHits[newHits.length - 1];
@@ -676,7 +760,7 @@ export function App() {
         }
       }
     },
-    [pushToast, inspectorOpen, aiInviteOpen, humanInviteOpen, loadGroupInvites],
+    [pushToast, inspectorOpen, aiInviteOpen, humanInviteOpen, loadGroupInvites, flashMentionMessageIds],
   );
 
   // Direct zero-RTT merge of WS/SSE-pushed messages (and optimistic sends) into active group + sidebar + cache
@@ -818,6 +902,8 @@ export function App() {
               }
               return merged;
             });
+          } else {
+            flashMentionMessageIds(newHits.map((h) => h.msg.id));
           }
           if (uiPrefsRef.current.soundNotify) playMentionChime();
           const newest = newHits[newHits.length - 1];
@@ -846,7 +932,7 @@ export function App() {
       }
       return true;
     },
-    [],
+    [flashMentionMessageIds],
   );
 
   const bootstrapSession = useCallback(
@@ -1681,17 +1767,54 @@ export function App() {
     }
   }, []);
 
-  const handleVisibleRangeChange = useCallback((startIdx: number, endIdx: number) => {
-    if (pendingMentionsCountRef.current === 0 || document.hidden) return;
-    const slice = visibleMessagesRef.current.slice(startIdx, endIdx + 1);
+  const pruneVisiblePendingMentions = useCallback(() => {
+    if (document.hidden) return;
+    const currentPending = pendingMentionsRef.current;
+    if (currentPending.length === 0) return;
+    const range = lastVisibleRangeRef.current;
+    const curGroupId = activeGroupIdRef.current;
+    if (!range || !curGroupId || range.groupId !== curGroupId) return;
+    const slice = visibleMessagesRef.current.slice(range.startIdx, range.endIdx + 1);
     if (slice.length === 0) return;
     const visibleIds = new Set(slice.map((m) => m.id));
+    const seenIds = currentPending
+      .filter((item) => visibleIds.has(item.msg.id))
+      .map((item) => item.msg.id);
+    if (seenIds.length === 0) return;
+    const seenSet = new Set(seenIds);
     setPendingMentions((prev) => {
-      if (prev.length === 0) return prev;
-      const remaining = prev.filter((item) => !visibleIds.has(item.msg.id));
+      const remaining = prev.filter((item) => !seenSet.has(item.msg.id));
       return remaining.length === prev.length ? prev : remaining;
     });
-  }, []);
+    flashMentionMessageIds(seenIds);
+  }, [flashMentionMessageIds]);
+
+  const handleVisibleRangeChange = useCallback(
+    (startIdx: number, endIdx: number) => {
+      const curGroupId = activeGroupIdRef.current;
+      if (curGroupId) {
+        lastVisibleRangeRef.current = { groupId: curGroupId, startIdx, endIdx };
+      }
+      pruneVisiblePendingMentions();
+    },
+    [pruneVisiblePendingMentions],
+  );
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (!document.hidden) {
+        pruneVisiblePendingMentions();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [pruneVisiblePendingMentions]);
+
+  useEffect(() => {
+    if (pendingMentions.length === 0) return;
+    const rafId = requestAnimationFrame(() => pruneVisiblePendingMentions());
+    return () => cancelAnimationFrame(rafId);
+  }, [pendingMentions.length, activeGroupId, visibleMessages.length, pruneVisiblePendingMentions]);
 
   const handleAtBottomChange = useCallback((atBottom: boolean) => {
     isNearBottomRef.current = atBottom;
@@ -1739,7 +1862,8 @@ export function App() {
       setReplyTo(null);
       setPendingAttachments([]);
       setOptimisticMsgs([]);
-      setPendingMentions([]);
+      dismissAllMentions();
+      lastVisibleRangeRef.current = null;
       setStatusCard(null);
       setGroupLoadError(null);
       setInvites([]);
@@ -1808,7 +1932,7 @@ export function App() {
         isSwitch: true,
       });
     },
-    [loadGroupDetail],
+    [loadGroupDetail, dismissAllMentions],
   );
   selectGroupRef.current = handleSelectGroup;
 
@@ -1893,7 +2017,7 @@ export function App() {
       setOptimisticMsgs((prev) => [...prev, optimistic]);
       setReplyTo(null);
       setPendingAttachments([]);
-      setPendingMentions([]);
+      dismissAllMentions();
       setSending(true);
       isNearBottomRef.current = true;
       requestAnimationFrame(() => scrollToBottom('smooth'));
@@ -1904,7 +2028,7 @@ export function App() {
         setSending(false);
       }
     },
-    [dispatchMessagePayload, scrollToBottom],
+    [dispatchMessagePayload, scrollToBottom, dismissAllMentions],
   );
 
   const retryPendingMessage = useCallback(
@@ -2069,8 +2193,9 @@ export function App() {
     (msgId: number) => {
       jumpToMessage(msgId);
       setPendingMentions((prev) => prev.filter((item) => item.msg.id !== msgId));
+      flashMentionMessageIds([msgId]);
     },
-    [jumpToMessage],
+    [jumpToMessage, flashMentionMessageIds],
   );
 
   // ===== Live Browser Tab Title for Unread @Mentions & Unread Counts =====
@@ -2324,7 +2449,7 @@ export function App() {
               <MentionBanner
                 mentions={pendingMentions}
                 onJumpToMention={handleJumpToPendingMention}
-                onDismissAll={() => setPendingMentions([])}
+                onDismissAll={dismissAllMentions}
               />
 
               {/* Virtualized Messages Stream (react-virtuoso + Zustand LiveActivity footer) */}
@@ -2341,6 +2466,8 @@ export function App() {
                 loadingOlder={loadingOlder}
                 autoCollapseLong={uiPrefs.autoCollapseLong}
                 expandedMsgIds={expandedMsgIds}
+                activeMentionIds={activeMentionIds}
+                onDismissMention={dismissMentionHighlight}
                 onLoadOlder={() => void loadOlderMessages()}
                 onAtBottomChange={handleAtBottomChange}
                 onVisibleRangeChange={handleVisibleRangeChange}

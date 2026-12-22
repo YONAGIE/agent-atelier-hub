@@ -26,6 +26,8 @@ interface ChatMessageListProps {
   loadingOlder: boolean;
   autoCollapseLong: boolean;
   expandedMsgIds: Set<number>;
+  activeMentionIds: Set<number>;
+  onDismissMention: (msgId: number) => void;
   onLoadOlder: () => void;
   onAtBottomChange: (atBottom: boolean) => void;
   onVisibleRangeChange?: (startArrayIdx: number, endArrayIdx: number) => void;
@@ -105,6 +107,8 @@ export const ChatMessageList = React.memo(
       loadingOlder,
       autoCollapseLong,
       expandedMsgIds,
+      activeMentionIds,
+      onDismissMention,
       onLoadOlder,
       onAtBottomChange,
       onVisibleRangeChange,
@@ -241,13 +245,14 @@ export const ChatMessageList = React.memo(
     const renderItem = useCallback(
       (_virtIndex: number, msg: HubMessage) => {
         const isMe = msg.memberId === myId;
-        const mentionKind = isMe
-          ? null
-          : checkMessageMentionsMe(msg, {
-              myMemberId: myId,
-              myName: myDisplayName,
-              isOwner: isViewerOwner,
-            });
+        const mentionKind =
+          !isMe && activeMentionIds.has(msg.id)
+            ? checkMessageMentionsMe(msg, {
+                myMemberId: myId,
+                myName: myDisplayName,
+                isOwner: isViewerOwner,
+              })
+            : null;
         return (
           <div className="mx-auto max-w-[860px]">
             <ChatMessage
@@ -255,6 +260,7 @@ export const ChatMessageList = React.memo(
               groupId={group.meta.id}
               isMe={isMe}
               mentionKind={mentionKind}
+              onDismissMention={onDismissMention}
               canManageGroup={canManageGroup}
               senderMember={memberMap[msg.memberId] || null}
               members={group.members}
@@ -283,6 +289,8 @@ export const ChatMessageList = React.memo(
         memberMap,
         autoCollapseLong,
         expandedMsgIds,
+        activeMentionIds,
+        onDismissMention,
         onToggleExpand,
         onJumpToMessage,
         onOpenContextMenu,

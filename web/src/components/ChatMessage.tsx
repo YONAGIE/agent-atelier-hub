@@ -40,6 +40,7 @@ interface ChatMessageProps {
   groupId: string;
   isMe: boolean;
   mentionKind?: MentionHitKind | null;
+  onDismissMention?: (msgId: number) => void;
   canManageGroup: boolean;
   senderMember?: GroupMember | null;
   members: GroupMember[];
@@ -244,6 +245,7 @@ export const ChatMessage = React.memo(function ChatMessage({
   groupId,
   isMe,
   mentionKind = null,
+  onDismissMention,
   canManageGroup,
   senderMember,
   members,
@@ -577,17 +579,20 @@ export const ChatMessage = React.memo(function ChatMessage({
             </span>
           )}
           {!isMe && mentionKind && (
-            <span
+            <button
+              type="button"
               data-testid="mention-me-badge"
+              title="点击消除提醒"
+              onClick={() => onDismissMention?.(message.id)}
               className={cn(
-                'inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold',
+                'inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition-opacity hover:opacity-75 cursor-pointer',
                 mentionKind === 'direct'
                   ? 'bg-rose-500/14 text-rose-600 dark:text-rose-300'
                   : 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
               )}
             >
               {mentionTagLabel(mentionKind)}
-            </span>
+            </button>
           )}
           {typeMeta && (
             <span
@@ -639,7 +644,7 @@ export const ChatMessage = React.memo(function ChatMessage({
               boxShadow: isMe ? 'var(--bubble-me-shadow)' : 'var(--bubble-other-shadow)',
             }}
             className={cn(
-              'msg-bubble-surface relative max-w-full rounded-[18px] sm:rounded-[20px] border px-3 py-2 sm:px-4 sm:py-2.5 transition-[box-shadow,transform] duration-150',
+              'msg-bubble-surface relative max-w-full rounded-[18px] sm:rounded-[20px] border px-3 py-2 sm:px-4 sm:py-2.5 transition-[box-shadow,border-color,transform] duration-300',
               isMe ? 'rounded-tr-[6px]' : 'rounded-tl-[6px]',
               !isMe && mentionKind === 'direct' && 'ring-1 ring-rose-500/20',
               !isMe && mentionKind && mentionKind !== 'direct' && 'ring-1 ring-amber-500/20',
