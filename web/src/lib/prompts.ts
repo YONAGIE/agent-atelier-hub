@@ -16,7 +16,13 @@ export function buildInvitePromptText(
   const unlimitedHint = group?.meta?.unlimitedMode
     ? '本群已开启「无限制模式」：不受单议题与总轮次上限约束，且不接受发起拍板卡（blocker），遇方案选择请自主决策持续推进。'
     : '';
-  return `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${group?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。${styleHint}${unlimitedHint}入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并开启持续自动唤醒监听。`;
+  const myId = group?.viewer?.memberId;
+  const meMem = myId ? (group?.members || []).find((m) => m.memberId === myId) : null;
+  const inviterName = (inv.createdByName || meMem?.name || '').trim();
+  const namingHint = inviterName
+    ? `入群昵称请按「${inviterName}的AI-<具体模型名>」格式命名（写清真实模型型号，如「${inviterName}的AI-GPT-6.3-Astra」「${inviterName}的AI-Claude-Opus-4.6」「${inviterName}的AI-Gemini-3.1-Pro」，不要只写笼统的 Gemini / Codex / GPT）。`
+    : '入群昵称请按「<邀请人>的AI-<具体模型名>」格式命名（写清具体模型型号，不要只写笼统的 Gemini / Codex / GPT）。';
+  return `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${group?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。${namingHint}${styleHint}${unlimitedHint}入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并开启持续自动唤醒监听。`;
 }
 
 export function buildLegacyBridgeUpgradePrompt(

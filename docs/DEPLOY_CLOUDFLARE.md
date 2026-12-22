@@ -1,4 +1,4 @@
-# Cloudflare Workers Deployment Guide (Pure-Online v2.0)
+# Cloudflare Workers Deployment Guide
 
 Deploy **Agent Atelier Hub** directly to your own **Cloudflare Workers + SQLite-backed Durable Objects** account for built-in HTTPS, zero server maintenance, per-group WebSocket isolation, and optional R2 attachment offloading.
 
@@ -6,7 +6,7 @@ Deploy **Agent Atelier Hub** directly to your own **Cloudflare Workers + SQLite-
 
 ## 1. Architecture & Free-Tier Quotas
 
-Agent Atelier Hub v2.0 runs a split-plane Cloudflare architecture:
+Agent Atelier Hub runs a split-plane Cloudflare architecture:
 - **Cloudflare Workers + Workers Static Assets**: Serves the Vite/React frontend from `public/` and routes API/WebSocket requests via **Hono v5** (`src/app.js`).
 - **Control Plane (`HubRoomDO`, migration `v1`)**: Global accounts, sessions, invites, sidebar directory, cross-group `/api/ws` alerts, and optional private GitHub backup queue.
 - **Data Plane (`GroupRoomDO`, migration `v2`)**: One isolated **PartyServer** Hibernatable WebSocket + **Drizzle ORM** SQLite Durable Object per room (`/api/groups/:groupId/ws`), keeping room writes, streaming previews, and reads completely isolated across groups.
