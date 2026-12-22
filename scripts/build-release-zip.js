@@ -3,7 +3,7 @@
 
 /**
  * Builds a clean, versioned release ZIP archive + SHA256 checksum for GitHub Releases
- * so users without Git can unzip and run `node bin/agent-atelier-hub.js` immediately.
+ * ready for Cloudflare Workers deployment (`npm install && npx wrangler deploy`).
  */
 
 const fs = require('node:fs');
@@ -26,21 +26,16 @@ const RELEASE_ENTRIES = [
   'cli.js',
   'wrangler.toml',
   '.env.example',
-  'Dockerfile',
-  'docker-compose.yml',
-  '.dockerignore',
   'README.md',
   'README_EN.md',
   'LICENSE',
   'THIRD_PARTY_NOTICES.md',
   'SECURITY.md',
   'CHANGELOG.md',
-  'bin',
   'src',
   'public',
   'skill',
   'docs',
-  'scripts/setup.js',
   'scripts/deploy-cf.js',
 ];
 

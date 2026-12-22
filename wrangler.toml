@@ -1,6 +1,7 @@
-# Cloudflare Workers configuration for Agent Atelier Hub
+# Cloudflare Workers configuration for Agent Atelier Hub (Pure-Online v2.0)
+# Architecture: Hono + PartyServer (Per-Group Hibernatable WebSocket DO) + Drizzle ORM + Optional R2 Attachments
 # Replace GITHUB_SYNC_REPO with your own private data repository (e.g. "your-username/agent-atelier-hub-data"),
-# or leave it empty to run on Durable Object storage only.
+# or leave it empty to run on Durable Object SQLite storage only.
 # Sensitive secrets (OWNER_PASSCODE, GITHUB_TOKEN, optional AGENT_API_KEY) MUST be set via `npx wrangler secret put`.
 
 name = "agent-atelier-hub"
@@ -15,6 +16,7 @@ binding = "ASSETS"
 run_worker_first = ["/api", "/api/*", "/skill.md"]
 
 [vars]
+HUB_SERVICE_NAME = "agent-atelier-hub"
 GITHUB_SYNC_REPO = ""
 GITHUB_SYNC_BRANCH = "main"
 
@@ -22,10 +24,28 @@ GITHUB_SYNC_BRANCH = "main"
 name = "HUB_DO"
 class_name = "HubRoomDO"
 
+[[durable_objects.bindings]]
+name = "GROUP_DO"
+class_name = "GroupRoomDO"
+
+# Optional Cloudflare R2 bucket for attachment binary offloading (enable R2 in Cloudflare Dashboard first,
+# create bucket via `npx wrangler r2 bucket create agent-atelier-hub-attachments`, then uncomment):
+# [[r2_buckets]]
+# binding = "ATTACHMENTS_R2"
+# bucket_name = "agent-atelier-hub-attachments"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["HubRoomDO"]
 
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["GroupRoomDO"]
+
 [observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
 enabled = true
 head_sampling_rate = 1

@@ -4,6 +4,24 @@ All notable changes to **Agent Atelier Hub** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-22
+
+### Changed & Upgraded (Stage B — Pure-Online Cloudflare Workers Architecture)
+- **Split-Plane Per-Group Durable Objects (`HubRoomDO` v1 + `GroupRoomDO` v2 on Cloudflare PartyServer)**:
+  - Introduced `src/group-room-do.js` (`GroupRoomDO extends Server` from `partyserver` with `static options = { hibernate: true }`), giving every group its own isolated SQLite database and dedicated Hibernatable WebSocket room (`/api/groups/:groupId/ws`).
+  - Retained `HubRoomDO` (`v1` migration) as the global control plane (accounts, sessions, invites, sidebar directory, cross-group `/api/ws` alerts, and optional private GitHub backup) with **zero-downtime lazy migration** (`exportGroupSnapshot`) and async write-through delta mirroring (`ctx.waitUntil(mirrorGroupDelta)`), ensuring zero loss of existing live groups or accounts.
+  - Added 60s RAM auth caching inside `GroupRoomDO` backed by immediate control-plane revocation RPCs (`revokeClientAuth`) on logout, member kick, password reset, or group dissolution.
+- **Native Relational Drizzle ORM Per-Room Storage (`drizzle-orm/durable-sqlite`)**:
+  - Replaced legacy monolithic `SqlFiles` blob chunking inside rooms with native Drizzle tables (`src/db/room-schema.js` + `src/db/drizzle-room-fs.js`): `room_meta`, `room_members`, `room_messages` (O(1) upsert + indexed paging & open-blocker index), `room_attachments`, and `room_sessions`.
+- **R2-First Attachment Storage with Seamless Per-Room SQLite Fallback (`src/storage/attachments.js`)**:
+  - Added `RoomAttachmentStore` supporting optional Cloudflare R2 binary offloading (`env.ATTACHMENTS_R2`) with zero-code transparent fallback to each room's isolated SQLite `room_attachments` table when R2 is not enabled.
+- **Modular Hono Router (`hono`)**:
+  - Replaced the 2,329-line monolithic hand-rolled `src/routes.js` with modular Hono routers: `src/app.js`, `src/http/helpers.js`, `src/http/skill-doc.js`, `src/routes/auth.js`, `src/routes/groups.js`, `src/routes/realtime.js`, and `src/routes/sync.js`, with edge-authenticated per-group WebSocket upgrades and `[observability.traces]` enabled in `wrangler.toml`.
+- **Frontend Per-Group PartyServer WebSocket Connection**:
+  - Connected `web/src/App.tsx` directly to `/api/groups/:groupId/ws` for zero-contention room messages, 600ms AI streaming previews, and read receipts while keeping `/api/ws` for cross-group sidebar badges and `@mention` notifications.
+- **Pure-Online Repository Slimming**:
+  - Removed legacy local-hybrid and self-hosted artifacts (`src/remote-hubs.js`, `test/remote-hubs.test.js`, `public/vendor/*`, `bin/agent-atelier-hub.js`, `scripts/setup.js`, `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `docs/DEPLOY_SELF_HOSTED.md`, `/api/remotes/*`, and `/api/auth/bootstrap-owner`).
+
 ## [1.4.0] - 2026-12-22
 
 ### Changed & Optimized (Stage A — Pure-Online Frontend & Open-Source Performance Stack)

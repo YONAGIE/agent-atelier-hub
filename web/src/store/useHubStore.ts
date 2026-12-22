@@ -3,6 +3,7 @@ import type { LiveActivityItem, ReadReceiptEntry } from '@/types/hub';
 
 export type RealtimeStatus = 'connected' | 'connecting' | 'reconnecting' | 'offline';
 export type RealtimeTransport = 'ws' | 'sse' | 'none';
+export type RoomWsStatus = 'connected' | 'connecting' | 'disconnected';
 
 export const EMPTY_ACTIVITIES: LiveActivityItem[] = [];
 export const EMPTY_RECEIPTS: Record<string, ReadReceiptEntry> = {};
@@ -10,6 +11,7 @@ export const EMPTY_RECEIPTS: Record<string, ReadReceiptEntry> = {};
 interface HubRuntimeState {
   sseStatus: RealtimeStatus;
   realtimeTransport: RealtimeTransport;
+  roomWsStatus: RoomWsStatus;
   liveActivitiesByGroup: Record<string, LiveActivityItem[]>;
   readReceiptsByGroup: Record<string, Record<string, ReadReceiptEntry>>;
   showScrollBottom: boolean;
@@ -17,6 +19,7 @@ interface HubRuntimeState {
 
   setSseStatus: (status: RealtimeStatus | ((prev: RealtimeStatus) => RealtimeStatus)) => void;
   setRealtimeTransport: (transport: RealtimeTransport) => void;
+  setRoomWsStatus: (status: RoomWsStatus) => void;
   hydrateGroupRuntime: (
     groupId: string,
     data: {
@@ -41,6 +44,7 @@ interface HubRuntimeState {
 export const useHubStore = create<HubRuntimeState>((set) => ({
   sseStatus: 'connecting',
   realtimeTransport: 'none',
+  roomWsStatus: 'disconnected',
   liveActivitiesByGroup: {},
   readReceiptsByGroup: {},
   showScrollBottom: false,
@@ -54,6 +58,9 @@ export const useHubStore = create<HubRuntimeState>((set) => ({
 
   setRealtimeTransport: (transport) =>
     set((state) => (state.realtimeTransport === transport ? state : { realtimeTransport: transport })),
+
+  setRoomWsStatus: (status) =>
+    set((state) => (state.roomWsStatus === status ? state : { roomWsStatus: status })),
 
   hydrateGroupRuntime: (groupId, data) =>
     set((state) => {
@@ -185,6 +192,7 @@ export const useHubStore = create<HubRuntimeState>((set) => ({
     set({
       sseStatus: 'connecting',
       realtimeTransport: 'none',
+      roomWsStatus: 'disconnected',
       liveActivitiesByGroup: {},
       readReceiptsByGroup: {},
       showScrollBottom: false,

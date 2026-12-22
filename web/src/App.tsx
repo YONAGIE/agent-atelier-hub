@@ -276,6 +276,7 @@ export function App() {
   const lastDetailAtRef = useRef(Date.now());
   const invitesLoadedKeyRef = useRef('');
   const reconnectSseRef = useRef<() => void>(() => {});
+  const handleRealtimeRawRef = useRef<(rawData: string) => void>(() => {});
   const activeGroupIdRef = useRef(activeGroupId);
   activeGroupIdRef.current = activeGroupId;
   const currentGroupRef = useRef(currentGroup);
@@ -297,15 +298,17 @@ export function App() {
   const selectGroupRef = useRef<(g: GroupSummary) => Promise<void>>(async () => {});
   const jumpToMessageRef = useRef<(msgId: number) => void>(() => {});
 
-  // Keep <main data-realtime-transport="..."> synced without triggering App re-renders
+  // Keep <main data-realtime-transport="..." data-room-ws="..."> synced without triggering App re-renders
   useEffect(() => {
-    const syncTransportAttr = (transport: string) => {
+    const syncTransportAttrs = (transport: string, roomWs: string) => {
       if (mainStageRef.current) {
         mainStageRef.current.dataset.realtimeTransport = transport;
+        mainStageRef.current.dataset.roomWs = roomWs;
       }
     };
-    syncTransportAttr(useHubStore.getState().realtimeTransport);
-    return useHubStore.subscribe((state) => syncTransportAttr(state.realtimeTransport));
+    const init = useHubStore.getState();
+    syncTransportAttrs(init.realtimeTransport, init.roomWsStatus);
+    return useHubStore.subscribe((state) => syncTransportAttrs(state.realtimeTransport, state.roomWsStatus));
   }, [booting, authMeta?.authenticated]);
 
   // ===== Toast helper =====
@@ -1157,6 +1160,7 @@ export function App() {
     const handleIncomingEvent = (ev: MessageEvent) => {
       handleIncomingRaw(typeof ev.data === 'string' ? ev.data : '');
     };
+    handleRealtimeRawRef.current = handleIncomingRaw;
 
     const clearWsTimers = () => {
       if (wsPingTimer !== null) {
@@ -1432,6 +1436,7 @@ export function App() {
 
     return () => {
       closed = true;
+      handleRealtimeRawRef.current = () => {};
       closeStream();
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       if (pollTimer !== null) window.clearInterval(pollTimer);
@@ -1447,6 +1452,143 @@ export function App() {
     loadGroupDetail,
     applyPushedMessagesToActiveGroup,
   ]);
+
+  // ===== Isolated Per-Group PartyServer Room WebSocket (`/api/groups/:groupId/ws`) =====
+  // Delivers zero-contention room messages, 600ms AI streaming previews & read receipts directly from GroupRoomDO.
+  useEffect(() => {
+    const store = useHubStore.getState();
+    if (!authMeta?.authenticated || !activeGroupId || typeof WebSocket !== 'function') {
+      store.setRoomWsStatus('disconnected');
+      return;
+    }
+
+    let closed = false;
+    let roomWs: WebSocket | null = null;
+    let pingTimer: number | null = null;
+    let reconnectTimer: number | null = null;
+    let backoffMs = 1500;
+    let consecutiveFails = 0;
+
+    const clearTimers = () => {
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const closeRoomWs = () => {
+      clearTimers();
+      if (roomWs) {
+        const prev = roomWs;
+        roomWs = null;
+        try {
+          prev.onopen = null;
+          prev.onmessage = null;
+          prev.onerror = null;
+          prev.onclose = null;
+          prev.close();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    const connectRoom = () => {
+      if (closed || document.hidden || roomWs) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        useHubStore.getState().setRoomWsStatus('disconnected');
+        return;
+      }
+      try {
+        useHubStore.getState().setRoomWsStatus('connecting');
+        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const roomUrl = `${wsProto}//${window.location.host}/api/groups/${encodeURIComponent(activeGroupId)}/ws`;
+        const nextWs = new WebSocket(roomUrl);
+        let opened = false;
+        roomWs = nextWs;
+
+        nextWs.onopen = () => {
+          if (roomWs !== nextWs) return;
+          opened = true;
+          consecutiveFails = 0;
+          backoffMs = 1500;
+          useHubStore.getState().setRoomWsStatus('connected');
+          clearTimers();
+          pingTimer = window.setInterval(() => {
+            if (roomWs !== nextWs || nextWs.readyState !== WebSocket.OPEN) return;
+            try {
+              nextWs.send('ping');
+            } catch {
+              // Ignore
+            }
+          }, 25000);
+        };
+
+        nextWs.onmessage = (ev) => {
+          if (roomWs !== nextWs) return;
+          const raw = typeof ev.data === 'string' ? ev.data : '';
+          if (!raw || raw === 'pong') return;
+          handleRealtimeRawRef.current(raw);
+        };
+
+        nextWs.onerror = () => {
+          // Handled cleanly in onclose
+        };
+
+        nextWs.onclose = (ev) => {
+          if (roomWs !== nextWs) return;
+          clearTimers();
+          roomWs = null;
+          useHubStore.getState().setRoomWsStatus('disconnected');
+          if (closed || document.hidden || ev.code === 4001 || ev.code === 4004) return;
+          if (!opened) {
+            consecutiveFails += 1;
+            if (consecutiveFails >= 3) return; // Global /api/ws remains active as seamless fallback
+          }
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            connectRoom();
+          }, backoffMs);
+          backoffMs = Math.min(15000, Math.round(backoffMs * 1.6));
+        };
+      } catch {
+        roomWs = null;
+        useHubStore.getState().setRoomWsStatus('disconnected');
+      }
+    };
+
+    const onVis = () => {
+      if (document.hidden) closeRoomWs();
+      else {
+        consecutiveFails = 0;
+        connectRoom();
+      }
+    };
+    const onOnline = () => {
+      if (!document.hidden) {
+        consecutiveFails = 0;
+        connectRoom();
+      }
+    };
+
+    connectRoom();
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('pagehide', closeRoomWs);
+
+    return () => {
+      closed = true;
+      closeRoomWs();
+      useHubStore.getState().setRoomWsStatus('disconnected');
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('pagehide', closeRoomWs);
+    };
+  }, [authMeta?.authenticated, activeGroupId]);
 
   // ===== Virtualized Messages Stream & History Prepending =====
   const visibleMessages = useMemo(() => {

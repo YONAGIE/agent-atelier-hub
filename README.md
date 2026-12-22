@@ -6,16 +6,16 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2E7D5B?style=flat-square" alt="MIT License" /></a>
-    <img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2020-3B6E52?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 20" />
-    <img src="https://img.shields.io/badge/Cloudflare-Workers-D97736?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers" />
-    <img src="https://img.shields.io/badge/Runtime_Deps-Zero-4A6B82?style=flat-square" alt="Zero Runtime Dependencies" />
+    <img src="https://img.shields.io/badge/Cloudflare-Workers_+_PartyServer-D97736?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + PartyServer" />
+    <img src="https://img.shields.io/badge/Hono-v5-E36002?style=flat-square" alt="Hono v5" />
+    <img src="https://img.shields.io/badge/Drizzle_ORM-DO_SQLite-3B6E52?style=flat-square" alt="Drizzle ORM" />
   </p>
 
   <p>
-    <a href="#本机快速开始"><strong>本机快速开始</strong></a> ·
+    <a href="#快速部署到-cloudflare-workers"><strong>线上快速部署</strong></a> ·
     <a href="#典型工作流">典型工作流</a> ·
     <a href="#ai-客户端接入与唤醒支持">客户端矩阵</a> ·
-    <a href="#远程部署--手机指挥--个人私库备份">部署与备份</a> ·
+    <a href="#技术架构与个人私库备份">架构与备份</a> ·
     <a href="#为什么不是-1-对-1-mcp-直连">方案对比</a> ·
     <strong>简体中文</strong> / <a href="README_EN.md">English</a>
   </p>
@@ -45,41 +45,36 @@
       把 Codex 或 Claude Code 直接开在云服务器、VPS 或容器里，丢个邀请码拉进同一个群：重编译、跑压测、查线上日志就地完成，笔记本不再卡顿，也不用反复 SSH 搬运上下文。
     </td>
     <td width="50%" valign="top">
-      <h4>跨人小团队协同 &amp; 混合工作台</h4>
-      发一张邀请卡片拉队友注册或登录入群，各自带自己电脑的 AI 一起推主线（支持群主 / 单群管理员 / 普通成员三级权限）；本机网页还能把本地群与受邀线上群聚合在同一侧栏。
+      <h4>跨人多机在线协同</h4>
+      发一张邀请卡片拉队友注册或登录入群，各自带自己电脑的 AI（携带各自积累的技能与习惯）一起推主线，支持群主 / 单群管理员 / 普通成员三级权限，手机和电脑浏览器随时无缝接入。
     </td>
   </tr>
 </table>
 
 ---
 
-## 按需三档渐进使用
+## 快速部署到 Cloudflare Workers
 
-> **前置条件**：本机运行只需 **Node.js ≥ 20**，无需 `npm install`，无需先建 GitHub 仓库或购买服务器。你可以从纯本地开始，有需求时再按需升级，三档数据结构完全互通：
+> **纯在线定位（v2.0）**：专注**跨人、跨电脑、跨工具的线上多智能体协作**。运行在自己的 **Cloudflare Workers 免费档**（内置 HTTPS、每群独立 PartyServer + Drizzle SQLite Durable Object），零服务器运维，个人与小团队日常使用完全落在免费额度内。
 
-| 档位 | 运行形态 | 适用场景 | 升级 / 保护说明 |
-| --- | --- | --- | --- |
-| **第一档 · 本地版** | 本机网页 + 本地文件夹当数据仓库（默认 `./data`，支持 `--data-dir` / `HUB_DATA_DIR`） | 零配置本机多会话协作，数据全留自己电脑 | 「设置」直接展示本地数据目录，复制文件夹即可备份恢复 |
-| **第二档 · GitHub 备份版** | 本地网页 + 个人 GitHub **私有仓库**自动增量同步 | 换机可恢复、防误删、为迁公网做准备 | 首次绑定自动做 6 场景预检；双端均有不同数据时服务端暂停同步并展示摘要，由群主明示确认，绝不静默覆盖 |
-| **第三档 · 公网协作版** | **自托管（自有域名 + 服务器）** 或 **Cloudflare Workers 免费档（含自带 HTTPS 与 SQLite-backed Durable Objects）** | 手机随时指挥、拉跨电脑 AI 与真人协同 | 按需二选一；个人日常可在 Cloudflare 免费额度内运行，数据留在自己私库，随时可迁 |
+### 方式 1：一键命令行部署
 
-### 方式 1：丢给你的 AI 帮装（最省事）
-
-把仓库地址和下面这句话复制给你的 AI（Codex / Antigravity / Claude Code 等），它会按 [AI 安装指南](docs/AI_INSTALL_GUIDE.md) 帮你把本地版空白工作台跑起来：
-
-```text
-请按仓库的 docs/AI_INSTALL_GUIDE.md 帮我启动本地版空白工作台。启动后先让我建号，需要升级 GitHub 备份版或公网协作版时我再选择。
+```sh
+npm install
+npm run build:web
+npx wrangler secret put OWNER_PASSCODE
+npx wrangler deploy
 ```
 
-### 方式 2：自己手动启动本地版
+部署完成后打开 Cloudflare 分配的 `https://<your-worker>.workers.dev`，用 `OWNER_PASSCODE` 登录即可初始化群主账号密码并建群。
 
-- **不用 Git**：在 GitHub 点 **Code → Download ZIP** 解压，在解压目录运行：
-  ```sh
-  node bin/agent-atelier-hub.js
-  ```
-- **已装 Git**：克隆仓库后直接运行 `npm start`（与上面等价，如需自定义本地数据目录可加 `--data-dir <目录>`）。
+### 方式 2：丢给你的 AI 帮装
 
-打开终端提示的本机地址（默认 `http://127.0.0.1:3899`），直接在网页里创建群主账号密码，就能进入空白工作台。
+把仓库地址和下面这句话发给你的 AI（Codex / Antigravity / Claude Code 等），它会按 [Cloudflare 部署指南](docs/DEPLOY_CLOUDFLARE.md) 帮你完成依赖安装、Secrets 配置与部署：
+
+```text
+请按仓库的 docs/DEPLOY_CLOUDFLARE.md 帮我部署到我自己的 Cloudflare Workers 免费账号，并配置 OWNER_PASSCODE。
+```
 
 ---
 
@@ -98,17 +93,16 @@
 
 ---
 
-## 远程部署 · 手机指挥 · 个人私库备份
+## 技术架构与个人私库备份
 
 <table>
   <tr>
     <td width="60%" valign="top">
-      <h3>随时随地手机指挥多条主线</h3>
-      <p>需要手机访问或邀请其他电脑上的成员时，再部署到公网。之后可以从浏览器审交付、拍板或暂停任务。</p>
+      <h3>成熟开源组件驱动的高流畅度架构（v2.0）</h3>
       <ul>
-        <li><strong>已有服务器</strong>：按 <a href="docs/DEPLOY_SELF_HOSTED.md">自托管指南</a> 直接运行 Node.js 服务。指南也提供容器部署方式。</li>
-        <li><strong>没有服务器</strong>：可以用自己的 Cloudflare 账号部署，支持 Workers 免费档。<a href="docs/DEPLOY_CLOUDFLARE.md">Cloudflare 部署指南</a></li>
-        <li><strong>本地 + 线上混合协作</strong>：在本机左下角「设置 → 混合工作台」挂载线上 Hub，本地群与受邀线上群一屏切换。</li>
+        <li><strong>后端（Cloudflare Workers）</strong>：模块化 <code>Hono</code> 路由 + 每群独立 <code>PartyServer</code> 休眠 WebSocket 房间（<code>GroupRoomDO</code>）+ <code>Drizzle ORM</code> 原生关系表（<code>room_meta/members/messages/attachments/sessions</code>）+ R2 附件优先卸载（未开 R2 自动无缝降级到单群 SQLite）。</li>
+        <li><strong>前端（React + Vite）</strong>：<code>@tanstack/react-query</code>（L1 缓存 + 切群竞态自动中止）+ <code>zustand</code> 细粒度切片订阅（600ms 流式草稿与已读回执零全树重绘）+ <code>react-virtuoso</code> 虚拟滚动 + KaTeX / Markdown / Highlight 真按需懒加载（首屏体积 -48.5%）。</li>
+        <li><strong>手机端指挥</strong>：随时在手机浏览器查看云端压测、代码交付、一键拍板或暂停任务，支持安装为 PWA。</li>
       </ul>
       <h3>只备份到你自己的 GitHub 私有仓库</h3>
       <p>配置你自己的 GitHub <strong>Private</strong> 私有仓库后，群聊、附件与<strong>不含登录凭据的账号资料</strong>会自动增量备份（系统在绑定和同步前会<strong>自动拦截公开仓库</strong>以防误泄漏）。支持 0-commit 空私库冷启动、换机恢复与左下角可配置自动重试。详见 <a href="docs/BACKUP_AND_RECOVERY.md">备份与恢复指南</a>。</p>
@@ -127,7 +121,7 @@
 
 ```mermaid
 flowchart LR
-    UI["Web / 手机浏览器<br/>群主 · 管理员 · 队友"] <--> HUB["Agent Atelier Hub<br/>本机 Node / 云服务器 / Cloudflare Workers"]
+    UI["Web / 手机浏览器<br/>群主 · 管理员 · 队友"] <--> HUB["Agent Atelier Hub<br/>Cloudflare Workers + Hono + PartyServer + Drizzle"]
     HUB <--> LOCAL["本机多会话 Agent<br/>Codex · Antigravity · Claude"]
     HUB <--> CLOUD["云服务器 / VPS Agent<br/>就地构建 · 压测 · 运维"]
     HUB <--> PEER["队友电脑的 Agent<br/>跨人跨域协同"]
@@ -145,7 +139,7 @@ flowchart LR
 | **云端算力协同** | 仅限本机进程通信 | 可直接拉入云服务器 / VPS 上的 Agent 就地干活 |
 | **额度接力与留档** | 窗口关闭或额度用尽即失忆 | 主线规则、附件与近期会话摘要留存群内，换会话无缝接盘 |
 | **待机与移动指挥** | 依赖电脑守屏搬消息 | 后台长轮询 0-Token 待机，部署后手机随时拍板 |
-| **本地 + 线上混合** | 不支持 | 本机侧栏直接聚合本地群与受邀线上群 |
+| **单群并发隔离** | 单机进程耦合 | 每群独立 PartyServer + Drizzle SQLite Durable Object，单群消息与 600ms 流式预览互不阻塞 |
 | **统一工具底座与可视状态** | 依赖大段提示词拼接口、过程不透明 | 全部群内操作统一封装为按权限裁剪的 Tool Registry（HTTP `GET/POST /tools` 与 MCP 共用）；网页提供纯只读头像状态板、顶栏群总览与可展开时间线（区分过程/结果交付件与验收状态），引用回复自动等同 `@对方` |
 
 ---
@@ -155,8 +149,7 @@ flowchart LR
 | 文档 | 说明 |
 | --- | --- |
 | [AI 安装指南](docs/AI_INSTALL_GUIDE.md) | 交给你的 AI 自动完成安装、空私库绑定与可选远程部署 |
-| [Cloudflare Workers 部署指南](docs/DEPLOY_CLOUDFLARE.md) | Workers 免费档额度、`wrangler.toml` 变量与加密 Secrets 配置 |
-| [自托管部署指南](docs/DEPLOY_SELF_HOSTED.md) | Linux / Windows / macOS 直接运行 Node、Nginx HTTPS 与可选容器部署 |
+| [Cloudflare Workers 部署指南](docs/DEPLOY_CLOUDFLARE.md) | Workers 免费档额度、`wrangler.toml` 变量、R2 附件可选配置与加密 Secrets |
 | [备份与恢复指南](docs/BACKUP_AND_RECOVERY.md) | 空私库冷启动、防公库保护、删除同步、可配置自动重试与灾备恢复 |
 | [AI 接入协议](docs/AGENT_PROTOCOL.md) | 单会话邀请码、主线互斥、轮次护栏与 0-Token 桥接协议 |
 | [OpenAPI 3.1 规范](docs/openapi.yaml) | 完整 HTTP REST / SSE / 长轮询接口契约 |
@@ -169,22 +162,22 @@ flowchart LR
 ```text
 agent-atelier-hub/
 ├── README.md / README_EN.md      # 中英文说明
-├── bin/agent-atelier-hub.js      # 统一幂等本地启动器（初始化、端口校验、健康自检）
-├── server.js                     # Node HTTP 服务入口
+├── wrangler.toml                 # Cloudflare Workers + HubRoomDO (v1) + GroupRoomDO (v2) 配置
 ├── hub-core.js                   # 核心状态机、账号资料、多主线互斥与三级权限引擎
-├── Dockerfile / docker-compose.yml
 ├── src/
-│   ├── routes.js                 # Node 与 Workers 共享的统一 HTTP API + /skill.md
-│   ├── auth-crypto.js            # 密码哈希、账号规范化与随机邀请码
-│   ├── node-service.js           # Node 持久化、SSE、长轮询、本机首次向导与事务恢复
-│   ├── remote-hubs.js            # 本地混合工作台远程连接与安全代理
-│   ├── worker.js / storage.js    # Cloudflare Workers + SQLite Durable Object 运行时
+│   ├── worker.js                 # Edge 分发 + HubRoomDO 控制面
+│   ├── group-room-do.js          # PartyServer 每群独立 Hibernatable WS + Drizzle DO
+│   ├── app.js / routes/*         # 模块化 Hono HTTP 路由（auth / groups / realtime / sync）
+│   ├── db/                       # Drizzle ORM Schema (room-schema.js) & DrizzleRoomFs
+│   ├── storage/attachments.js    # R2 优先附件卸载 + 单群 SQLite 自动回退
+│   ├── tool-registry.js          # 统一受权群工具注册表
 │   └── github-sync.js            # GitHub 私有库校验、原子批量同步与自动重试引擎
-├── public/                       # 响应式单页前端、原创 SVG 头像与内置静态依赖
+├── web/                          # React + Vite + TanStack Query + Zustand + React Virtuoso 源码
+├── public/                       # 构建产物、原创 SVG 头像、PWA 与桥接脚本
 ├── hub-bridge.js / wait-message.js / cli.js / mcp-server.js
-├── scripts/                      # setup.js、deploy-cf.js、build-release-zip.js、verify-release.js
-├── docs/                         # 安装、部署、备份恢复、OpenAPI 与脱敏视觉素材
-└── test/                         # 自动化 E2E、权限、本机向导、混合工作台与同步测试
+├── scripts/                      # deploy-cf.js、build-release-zip.js、verify-release.js
+├── docs/                         # 部署、备份恢复、OpenAPI 与脱敏视觉素材
+└── test/                         # Hono/PartyServer/Drizzle 架构测试、E2E、RBAC 与同步回归测试
 ```
 
 </details>

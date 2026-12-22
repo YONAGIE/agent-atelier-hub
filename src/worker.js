@@ -1,9 +1,21 @@
 import { DurableObject } from 'cloudflare:workers';
+import { Buffer } from 'node:buffer';
 import { posix } from 'node:path';
 import core from '../hub-core.js';
 import { createSyncProvider, listSyncDrivers, normalizeSyncRetries } from './sync-provider.js';
 import { createSchema, createFileCache, first, SqlFiles } from './storage.js';
 import { routeRequest, buildSkillMarkdown } from './routes.js';
+import {
+  authenticateRealtimeRequest,
+  json,
+  readId,
+  resolveAuthContext,
+  resolveEffectiveMethod,
+  signRoomAuth,
+} from './http/helpers.js';
+import { GroupRoomDO } from './group-room-do.js';
+
+export { GroupRoomDO };
 
 const RESTORE_BATCH = 20;
 const PUSH_BYTES = 24 * 1024 * 1024;
@@ -23,6 +35,7 @@ export class HubRoomDO extends DurableObject {
     this.humanPresence = new Map();
     this.liveActivities = new Map();
     this.bridgeRegistry = new core.BridgeTelemetryRegistry();
+    this.activeRoomIds = new Set();
     this.liveCache = createFileCache();
     this.syncProvider = createSyncProvider(env);
     this.github = this.syncProvider;
@@ -237,6 +250,7 @@ export class HubRoomDO extends DurableObject {
       });
       this.invalidateLiveCache();
       this.broadcast({ groupId: '*', kind: 'github_pulled' });
+      this.#scheduleBackground(this.#invalidateAllGroupRoomsForRehydration());
       return { restored: true, emptyRemote: false, remaining: 0 };
     } catch (error) {
       this.ctx.storage.transactionSync(() => {
@@ -360,6 +374,7 @@ export class HubRoomDO extends DurableObject {
   revokeMemberToken(groupId, memberId) {
     this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, memberId);
     this.sql.exec('DELETE FROM invites WHERE group_id = ? AND reconnect_member_id = ?', groupId, memberId);
+    this.#scheduleBackground(this.notifyRoomsAuthRevoked({ memberId }, groupId));
   }
 
   revokeHumanAndOwnedAccess(groupId, memberId, cascadedIds = []) {
@@ -374,12 +389,19 @@ export class HubRoomDO extends DurableObject {
       this.sql.exec('DELETE FROM invites WHERE group_id = ? AND reconnect_member_id = ?', groupId, cid);
     }
     this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId && c.memberId === memberId);
+    this.#scheduleBackground((async () => {
+      await this.notifyRoomsAuthRevoked({ memberId }, groupId);
+      for (const cid of cascadedIds) {
+        await this.notifyRoomsAuthRevoked({ memberId: cid }, groupId);
+      }
+    })());
   }
 
   revokeLegacyHumanPasscodeAndSessions(groupId, memberId) {
     this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ? AND member_id = ?', groupId, memberId);
     this.sql.exec('DELETE FROM human_sessions WHERE group_id = ? AND member_id = ?', groupId, memberId);
     this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId && c.memberId === memberId);
+    this.#scheduleBackground(this.notifyRoomsAuthRevoked({ memberId }, groupId));
   }
 
   async redeemHumanInviteCard(code, opts = {}) {
@@ -450,6 +472,7 @@ export class HubRoomDO extends DurableObject {
       result = { groupId: card.groupId, account: acc, member };
     });
     this.broadcast({ groupId: result.groupId, kind: 'member_joined' });
+    await this.syncRoomMembersFromGlobal(result.groupId, { groupId: result.groupId, kind: 'member_joined' });
     if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
       await this.alarmAfter(2500);
     }
@@ -502,11 +525,13 @@ export class HubRoomDO extends DurableObject {
   deleteAccountSession(tokenHash) {
     this.sql.exec('DELETE FROM account_sessions WHERE token = ?', tokenHash);
     this.closeClients((c) => c.sessionType === 'account' && c.sessionTokenHash === tokenHash);
+    this.#scheduleBackground(this.notifyRoomsAuthRevoked({ sessionTokenHash: tokenHash }));
   }
 
   revokeAccountSessions(accountId) {
     this.sql.exec('DELETE FROM account_sessions WHERE account_id = ?', accountId);
     this.closeClients((c) => c.sessionType === 'account' && c.accountId === accountId);
+    this.#scheduleBackground(this.notifyRoomsAuthRevoked({ accountId }));
   }
 
   createHumanInviteCard({ groupId, isGroupAdmin = false, maxUses = 1, expiresInMinutes = 7 * 24 * 60, createdBy = 'owner' }) {
@@ -683,6 +708,7 @@ export class HubRoomDO extends DurableObject {
   deleteHumanSession(tokenHash) {
     this.sql.exec('DELETE FROM human_sessions WHERE token = ?', tokenHash);
     this.closeClients((c) => c.sessionType === 'human' && c.sessionTokenHash === tokenHash);
+    this.#scheduleBackground(this.notifyRoomsAuthRevoked({ sessionTokenHash: tokenHash }));
   }
 
   createInvite({ groupId, trackId = null, roles = ['observer'], maxUses = 1, expiresInMinutes = 60, createdBy = 'owner', createdByAccountId = null, createdByName = '' }) {
@@ -868,6 +894,10 @@ export class HubRoomDO extends DurableObject {
       result = { groupId: inv.group_id, ...joined };
     });
     this.broadcast({ groupId: result.groupId, kind: eventKind });
+    await this.syncRoomMembersFromGlobal(result.groupId, { groupId: result.groupId, kind: eventKind });
+    if (eventKind === 'member_updated' && result.member?.memberId) {
+      await this.notifyRoomsAuthRevoked({ memberId: result.member.memberId }, result.groupId);
+    }
     if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
       await this.alarmAfter(2500);
     }
@@ -886,6 +916,7 @@ export class HubRoomDO extends DurableObject {
   deleteSession(tokenHash) {
     this.sql.exec('DELETE FROM owner_sessions WHERE token = ?', tokenHash);
     this.closeClients((c) => c.sessionType === 'owner' && c.sessionTokenHash === tokenHash);
+    this.#scheduleBackground(this.notifyRoomsAuthRevoked({ sessionTokenHash: tokenHash }));
   }
 
   allowLogin(address) {
@@ -1425,13 +1456,305 @@ export class HubRoomDO extends DurableObject {
     } });
   }
 
+  // ===== Split-Plane Per-Group DO Coordination RPCs =====
+
+  #scheduleBackground(promise) {
+    const safe = Promise.resolve(promise).catch(() => {});
+    if (typeof this.ctx?.waitUntil === 'function') {
+      this.ctx.waitUntil(safe);
+    }
+  }
+
+  #getGroupRoomStub(groupId) {
+    if (!this.env?.GROUP_DO || !groupId) return null;
+    if (typeof this.env.GROUP_DO.getByName === 'function') {
+      return this.env.GROUP_DO.getByName(groupId);
+    }
+    return this.env.GROUP_DO.get(this.env.GROUP_DO.idFromName(groupId));
+  }
+
+  async #ensureReady() {
+    if (!this.meta('ready') || this.meta('restoring')) {
+      if (!this.syncProvider.enabled) {
+        this.setMeta('ready', true);
+      } else {
+        const restored = await this.restore();
+        if (!restored.restored) {
+          throw unavailable(restored.error || '正在从远端存储初始化或恢复，请稍后重试');
+        }
+      }
+    }
+  }
+
+  async exportGroupSnapshot(groupId) {
+    await this.#ensureReady();
+    this.activeRoomIds.add(groupId);
+    const live = new SqlFiles(this.sql, 'live', false, this.liveCache);
+    const hub = this.hub('live');
+    const accounts = hub.listAccounts();
+    const prefix = `data/groups/${groupId}`;
+    if (!live.existsSync(`${prefix}/meta.json`)) {
+      return { exists: false, groupId, accounts };
+    }
+    const metaJson = live.readFileSync(`${prefix}/meta.json`, 'utf8');
+    const stateJson = live.existsSync(`${prefix}/state.json`) ? live.readFileSync(`${prefix}/state.json`, 'utf8') : null;
+    const membersJson = live.existsSync(`${prefix}/members.json`) ? live.readFileSync(`${prefix}/members.json`, 'utf8') : '[]\n';
+    const messages = live.queryGroupMessagesPage(groupId, {}).messages;
+
+    const sessions = {};
+    for (const fileName of live.readdirSync(`${prefix}/sessions`)) {
+      if (!fileName.endsWith('.json')) continue;
+      const mid = fileName.slice(0, -'.json'.length);
+      sessions[mid] = live.readFileSync(`${prefix}/sessions/${fileName}`, 'utf8');
+    }
+
+    let stateObj = null;
+    try { stateObj = stateJson ? JSON.parse(stateJson) : null; } catch { /* ignore */ }
+    const attMetaByDisk = new Map((stateObj?.attachments || []).map((a) => [a.diskName, a]));
+    const attachments = [];
+    for (const storedName of live.readdirSync(`${prefix}/attachments`)) {
+      const buf = live.readFileSync(`${prefix}/attachments/${storedName}`);
+      const meta = attMetaByDisk.get(storedName);
+      attachments.push({
+        storedName,
+        attachmentId: meta?.id || storedName.split('_')[0] || storedName,
+        name: meta?.name || storedName,
+        mimeType: meta?.mimeType || null,
+        bytes: new Uint8Array(buf),
+      });
+    }
+
+    return {
+      exists: true,
+      groupId,
+      metaJson,
+      stateJson,
+      membersJson,
+      messages,
+      sessions,
+      attachments,
+      accounts,
+    };
+  }
+
+  async mirrorGroupDelta(groupId, delta = {}) {
+    await this.#ensureReady();
+    this.activeRoomIds.add(groupId);
+    const prefix = `data/groups/${groupId}`;
+    const live = new SqlFiles(this.sql, 'live', !this.local && this.syncProvider.enabled, this.liveCache);
+    try {
+      this.ctx.storage.transactionSync(() => {
+        if (delta.metaJson) live.writeFileSync(`${prefix}/meta.json`, delta.metaJson);
+        if (delta.stateJson) live.writeFileSync(`${prefix}/state.json`, delta.stateJson);
+        if (delta.membersJson) live.writeFileSync(`${prefix}/members.json`, delta.membersJson);
+        if (delta.fullMessagesJson) {
+          live.writeFileSync(`${prefix}/messages.json`, delta.fullMessagesJson);
+        } else if (Array.isArray(delta.upsertedMessages) && delta.upsertedMessages.length > 0) {
+          live.upsertGroupMessages(groupId, delta.upsertedMessages);
+        }
+        if (delta.sessions && typeof delta.sessions === 'object') {
+          for (const [mid, payload] of Object.entries(delta.sessions)) {
+            live.writeFileSync(`${prefix}/sessions/${mid}.json`, payload);
+          }
+        }
+        if (Array.isArray(delta.attachments)) {
+          for (const att of delta.attachments) {
+            if (!att?.storedName || att.bytes == null) continue;
+            const buf = Buffer.isBuffer(att.bytes) ? att.bytes : Buffer.from(att.bytes);
+            live.writeFileSync(`${prefix}/attachments/${att.storedName}`, buf);
+          }
+        }
+      });
+    } catch (err) {
+      this.invalidateLiveCache();
+      throw err;
+    }
+    if (delta.broadcastEvent) {
+      this.broadcast(delta.broadcastEvent);
+    }
+    if (this.syncProvider.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+      await this.alarmAfter(2500);
+    }
+    return { ok: true };
+  }
+
+  async verifyAuthForRoom({ groupId, cookieHeader = '', authHeader = '', sessionTokenHeader = '', agentMemberTokenHeader = '', agentKeyHeader = '' } = {}) {
+    if (groupId) this.activeRoomIds.add(groupId);
+    const headers = new Headers();
+    if (cookieHeader) headers.set('Cookie', cookieHeader);
+    if (authHeader) headers.set('Authorization', authHeader);
+    if (sessionTokenHeader) headers.set('X-Session-Token', sessionTokenHeader);
+    if (agentMemberTokenHeader) headers.set('X-Agent-Member-Token', agentMemberTokenHeader);
+    if (agentKeyHeader) headers.set('X-Agent-Key', agentKeyHeader);
+    const req = new Request('https://hub.internal/api/auth/verify', { method: 'GET', headers });
+    return resolveAuthContext(req, this.env, this, { requireAuth: false, touchPresence: true });
+  }
+
+  async verifyRealtimeGroupWs({
+    groupId,
+    urlOrigin = 'https://hub.internal',
+    originHeader = '',
+    secFetchSite = '',
+    cookieHeader = '',
+    authHeader = '',
+    sessionTokenHeader = '',
+    agentMemberTokenHeader = '',
+    agentKeyHeader = '',
+  } = {}) {
+    if (groupId) this.activeRoomIds.add(groupId);
+    const headers = new Headers();
+    if (originHeader) headers.set('Origin', originHeader);
+    if (secFetchSite) headers.set('Sec-Fetch-Site', secFetchSite);
+    if (cookieHeader) headers.set('Cookie', cookieHeader);
+    if (authHeader) headers.set('Authorization', authHeader);
+    if (sessionTokenHeader) headers.set('X-Session-Token', sessionTokenHeader);
+    if (agentMemberTokenHeader) headers.set('X-Agent-Member-Token', agentMemberTokenHeader);
+    if (agentKeyHeader) headers.set('X-Agent-Key', agentKeyHeader);
+    const req = new Request(`${urlOrigin}/api/groups/${encodeURIComponent(groupId)}/ws`, { method: 'GET', headers });
+    try {
+      const auth = await authenticateRealtimeRequest(req, this.env, this, { groupId });
+      return { ok: true, auth };
+    } catch (error) {
+      const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? error.status : 401;
+      return { ok: false, status, error: error?.message || '未认证' };
+    }
+  }
+
+  async hasMemberRpc(groupId, memberId, tokenHash) {
+    return this.hasMember(groupId, memberId, tokenHash);
+  }
+
+  async revokeMemberAccessRpc(groupId, memberId, cascadedIds = [], mode = 'human_or_owned') {
+    if (mode === 'member_token') {
+      this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, memberId);
+      this.sql.exec('DELETE FROM invites WHERE group_id = ? AND reconnect_member_id = ?', groupId, memberId);
+      return { ok: true };
+    }
+    this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM invites WHERE group_id = ? AND reconnect_member_id = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ? AND member_id = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM human_sessions WHERE group_id = ? AND member_id = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM invites WHERE group_id = ? AND created_by = ?', groupId, memberId);
+    this.sql.exec('DELETE FROM human_invite_cards WHERE group_id = ? AND created_by = ?', groupId, memberId);
+    for (const cid of cascadedIds || []) {
+      this.sql.exec('DELETE FROM member_tokens WHERE group_id = ? AND member_id = ?', groupId, cid);
+      this.sql.exec('DELETE FROM invites WHERE group_id = ? AND reconnect_member_id = ?', groupId, cid);
+    }
+    this.closeClients((c) => c.sessionType === 'human' && c.groupId === groupId && c.memberId === memberId);
+    return { ok: true };
+  }
+
+  async readCrossGroupAvatarFallbackRpc(groupId, attachmentId) {
+    await this.#ensureReady();
+    const hub = this.hub('live');
+    const found = hub.getHumanAvatarAttachmentFallback(groupId, attachmentId);
+    if (!found) return null;
+    const buf = this.readAttachment(found);
+    if (!buf) return null;
+    return { record: found.record, bytes: new Uint8Array(buf) };
+  }
+
+  async syncAccountProfileFromRoomRpc(accountId, patch) {
+    await this.run((hub) => hub.updateAccountProfile(accountId, patch), {
+      changed: { groupId: '*', kind: 'member_updated' },
+    });
+    await this.syncRoomsAfterAccountUpdate(accountId);
+    return { ok: true };
+  }
+
+  async syncRoomMembersFromGlobal(groupId, event = null) {
+    const stub = this.#getGroupRoomStub(groupId);
+    if (!stub || typeof stub.applyGlobalSync !== 'function') return;
+    const live = new SqlFiles(this.sql, 'live', false, this.liveCache);
+    const prefix = `data/groups/${groupId}`;
+    if (!live.existsSync(`${prefix}/meta.json`)) return;
+    const membersJson = live.existsSync(`${prefix}/members.json`) ? live.readFileSync(`${prefix}/members.json`, 'utf8') : null;
+    const metaJson = live.readFileSync(`${prefix}/meta.json`, 'utf8');
+    const accounts = this.hub('live').listAccounts();
+    try {
+      await stub.applyGlobalSync({ membersJson, metaJson, accounts, event });
+    } catch { /* ignore transient sync error; room hydrates lazily if needed */ }
+  }
+
+  async syncRoomsAfterAccountUpdate(accountId) {
+    if (!this.env?.GROUP_DO) return;
+    const hub = this.hub('live');
+    const groups = hub.listGroups();
+    await Promise.allSettled(
+      groups.map((g) => this.syncRoomMembersFromGlobal(g.id, { groupId: g.id, kind: 'member_updated' })),
+    );
+  }
+
+  async notifyRoomDissolved(groupId) {
+    this.activeRoomIds.delete(groupId);
+    const stub = this.#getGroupRoomStub(groupId);
+    if (!stub || typeof stub.dissolveRoom !== 'function') return;
+    try {
+      await stub.dissolveRoom();
+    } catch { /* ignore */ }
+  }
+
+  async notifyRoomsAuthRevoked(criteria, targetGroupId = null) {
+    if (!this.env?.GROUP_DO) return;
+    const targets = targetGroupId
+      ? [targetGroupId]
+      : [...new Set([...this.activeRoomIds, ...this.hub('live').listGroups().map((g) => g.id)])];
+    await Promise.allSettled(
+      targets.map(async (gid) => {
+        const stub = this.#getGroupRoomStub(gid);
+        if (stub && typeof stub.revokeClientAuth === 'function') {
+          await stub.revokeClientAuth(criteria);
+        }
+      }),
+    );
+  }
+
+  async #invalidateAllGroupRoomsForRehydration() {
+    if (!this.env?.GROUP_DO) return;
+    const targets = [...new Set([...this.activeRoomIds, ...this.hub('live').listGroups().map((g) => g.id)])];
+    await Promise.allSettled(
+      targets.map(async (gid) => {
+        const stub = this.#getGroupRoomStub(gid);
+        if (stub && typeof stub.invalidateForRehydration === 'function') {
+          await stub.invalidateForRehydration();
+        }
+      }),
+    );
+  }
+
   fetch(request) {
     return routeRequest(request, this.env, this);
   }
 }
 
+/**
+ * Determines whether a `/api/groups/:groupId/...` request belongs to the isolated per-group
+ * `GroupRoomDO` (Data Plane) vs the global `HubRoomDO` (Control Plane).
+ */
+export function matchGroupRoomRoute(pathname, effectiveMethod) {
+  const m = /^\/api\/groups\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+  if (!m) return null;
+  let groupId;
+  try {
+    groupId = readId(m[1]);
+  } catch {
+    return null;
+  }
+  const sub = m[2] || '';
+
+  // Control-plane routes owned by global HubRoomDO (invites, member tokens, group dissolution):
+  if (sub === '' && effectiveMethod === 'DELETE') return null;
+  if (sub === 'join') return null;
+  if (sub === 'invites' || sub.startsWith('invites/')) return null;
+  if (sub === 'human-invites') return null;
+  if (sub === 'human-invite-cards' || sub.startsWith('human-invite-cards/')) return null;
+  if (/^members\/[^/]+\/reconnect-code$/.test(sub)) return null;
+
+  return { groupId, sub, isRoomWs: sub === 'ws' && effectiveMethod === 'GET' };
+}
+
 export default {
-  fetch(request, env) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === '/skill.md' && request.method === 'GET') {
       return new Response(buildSkillMarkdown(url.origin), {
@@ -1443,9 +1766,54 @@ export default {
         },
       });
     }
+
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+      const effectiveMethod = resolveEffectiveMethod(request);
+      const roomMatch = env.GROUP_DO ? matchGroupRoomRoute(url.pathname, effectiveMethod) : null;
+
+      if (roomMatch) {
+        // PartyServer per-group WebSocket: authenticate & authorize at edge BEFORE upgrading!
+        if (roomMatch.isRoomWs) {
+          const upgrade = (request.headers.get('Upgrade') || '').toLowerCase();
+          if (upgrade !== 'websocket') {
+            return json(426, { error: '请使用 WebSocket 协议升级连接' });
+          }
+          const hubStub = env.HUB_DO.getByName('global');
+          const check = await hubStub.verifyRealtimeGroupWs({
+            groupId: roomMatch.groupId,
+            urlOrigin: url.origin,
+            originHeader: request.headers.get('Origin') || '',
+            secFetchSite: request.headers.get('Sec-Fetch-Site') || '',
+            cookieHeader: request.headers.get('Cookie') || '',
+            authHeader: request.headers.get('Authorization') || '',
+            sessionTokenHeader: request.headers.get('X-Session-Token') || '',
+            agentMemberTokenHeader: request.headers.get('X-Agent-Member-Token') || '',
+            agentKeyHeader: request.headers.get('X-Agent-Key') || '',
+          });
+          if (!check || !check.ok) {
+            return json(check?.status || 401, { error: check?.error || '未认证，请先登录' });
+          }
+          const signedAuth = await signRoomAuth(
+            { ...check.auth, groupId: roomMatch.groupId, exp: Date.now() + 60_000 },
+            env,
+          );
+          const forwardHeaders = new Headers(request.headers);
+          forwardHeaders.set('X-Hub-Room-Auth', signedAuth);
+          forwardHeaders.set('x-partykit-room', roomMatch.groupId);
+          const authedReq = new Request(request, { headers: forwardHeaders });
+          return env.GROUP_DO.getByName(roomMatch.groupId).fetch(authedReq);
+        }
+
+        // Hot per-group HTTP routes run directly inside the group's isolated Drizzle + PartyServer DO!
+        const forwardHeaders = new Headers(request.headers);
+        forwardHeaders.set('x-partykit-room', roomMatch.groupId);
+        const roomReq = new Request(request, { headers: forwardHeaders });
+        return env.GROUP_DO.getByName(roomMatch.groupId).fetch(roomReq);
+      }
+
       return env.HUB_DO.getByName('global').fetch(request);
     }
+
     return env.ASSETS.fetch(request);
   },
 };

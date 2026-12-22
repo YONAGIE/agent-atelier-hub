@@ -13,7 +13,6 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '..');
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.wrangler', 'data', 'dist']);
-const SKIP_CONTENT_DIRS = new Set([path.join('public', 'vendor')]);
 
 const REQUIRED_FILES = [
   'LICENSE',
@@ -28,11 +27,6 @@ const REQUIRED_FILES = [
   'wrangler.toml',
   '.env.example',
   '.gitignore',
-  'Dockerfile',
-  'docker-compose.yml',
-  '.dockerignore',
-  'bin/agent-atelier-hub.js',
-  'scripts/setup.js',
   'scripts/deploy-cf.js',
   'scripts/build-release-zip.js',
   'server.js',
@@ -41,22 +35,27 @@ const REQUIRED_FILES = [
   'public/hub-bridge.js',
   'public/wait-message.js',
   'public/index.html',
-  'public/vendor/markdown-it-15.0.3.min.js',
-  'public/vendor/markdown-it-15.0.3.LICENSE.txt',
-  'public/vendor/highlight-11.12.0.min.js',
-  'public/vendor/highlight-11.12.0.LICENSE.txt',
   'src/worker.js',
+  'src/group-room-do.js',
+  'src/app.js',
   'src/routes.js',
+  'src/http/helpers.js',
+  'src/http/skill-doc.js',
+  'src/routes/auth.js',
+  'src/routes/groups.js',
+  'src/routes/realtime.js',
+  'src/routes/sync.js',
+  'src/db/room-schema.js',
+  'src/db/drizzle-room-fs.js',
+  'src/storage/attachments.js',
   'src/tool-registry.js',
   'src/storage.js',
   'src/auth-crypto.js',
   'src/github-sync.js',
   'src/sync-provider.js',
   'src/node-service.js',
-  'src/remote-hubs.js',
   'skill/SKILL.md',
   'docs/AI_INSTALL_GUIDE.md',
-  'docs/DEPLOY_SELF_HOSTED.md',
   'docs/DEPLOY_CLOUDFLARE.md',
   'docs/BACKUP_AND_RECOVERY.md',
   'docs/AGENT_PROTOCOL.md',
@@ -116,7 +115,6 @@ function walk(dir, out = []) {
     const full = path.join(dir, entry.name);
     const rel = path.relative(ROOT, full);
     if (entry.isDirectory()) {
-      if (SKIP_CONTENT_DIRS.has(rel)) continue;
       walk(full, out);
     } else if (entry.isFile()) {
       out.push({ full, rel });

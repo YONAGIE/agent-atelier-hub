@@ -236,11 +236,9 @@ function servePublicFile(pathname, res, extraHeaders = {}) {
     'Content-Type': contentType,
     'Cache-Control': rel.startsWith('assets/hub-')
       ? 'public, max-age=31536000, immutable'
-      : rel.startsWith('vendor/')
-        ? 'public, max-age=86400'
-        : rel === 'hub-bridge.js'
-          ? 'no-store'
-          : 'no-cache',
+      : rel === 'hub-bridge.js'
+        ? 'no-store'
+        : 'no-cache',
     'X-Content-Type-Options': 'nosniff',
     ...extraHeaders,
   });
@@ -261,7 +259,6 @@ async function createHubServer(options = {}) {
     syncOptions: options.syncOptions || {},
     syncProvider: options.syncProvider || null,
     githubOptions: options.githubOptions || {},
-    localBootstrap: Boolean(options.localBootstrap),
     bridgeScriptPath,
   });
 
@@ -310,14 +307,6 @@ async function createHubServer(options = {}) {
       res.end('Method Not Allowed');
       return;
     }
-    const extraHeaders = {};
-    if ((urlObj.pathname === '/' || urlObj.pathname === '/index.html') && isDirectLoopback(req)) {
-      const bootTok = service.getLocalBootstrapToken?.();
-      if (bootTok) {
-        extraHeaders['Set-Cookie'] = `hub_local_bootstrap=${bootTok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=900`;
-        extraHeaders['Cache-Control'] = 'no-store';
-      }
-    }
     if (urlObj.pathname === '/hub-bridge.js' && bridgeScriptPath && fs.existsSync(bridgeScriptPath)) {
       res.writeHead(200, {
         'Content-Type': 'application/javascript; charset=utf-8',
@@ -331,7 +320,7 @@ async function createHubServer(options = {}) {
       }
       return;
     }
-    servePublicFile(urlObj.pathname, res, extraHeaders);
+    servePublicFile(urlObj.pathname, res);
   });
 
   server.on('upgrade', async (req, socket, head) => {
@@ -345,10 +334,12 @@ async function createHubServer(options = {}) {
       writeUpgradeError(socket, 400, 'Invalid request URL');
       return;
     }
-    if (urlObj.pathname !== '/api/ws') {
+    const roomWsMatch = /^\/api\/groups\/([^/]+)\/ws$/.exec(urlObj.pathname);
+    if (urlObj.pathname !== '/api/ws' && !roomWsMatch) {
       writeUpgradeError(socket, 404, 'WebSocket 路径不存在');
       return;
     }
+    const targetRoomGroupId = roomWsMatch ? decodeURIComponent(roomWsMatch[1]) : null;
     const upgradeHeader = String(req.headers.upgrade || '').toLowerCase();
     const wsKey = String(req.headers['sec-websocket-key'] || '').trim();
     if (upgradeHeader !== 'websocket' || !wsKey) {
@@ -368,7 +359,7 @@ async function createHubServer(options = {}) {
         }
       }
       const wsRequest = new Request(urlObj, { method: 'GET', headers });
-      authCtx = await authenticateRealtimeRequest(wsRequest, env, service);
+      authCtx = await authenticateRealtimeRequest(wsRequest, env, service, targetRoomGroupId ? { groupId: targetRoomGroupId } : {});
     } catch (err) {
       const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 401;
       writeUpgradeError(socket, status, err?.message || '未认证');
@@ -525,9 +516,7 @@ if (require.main === module) {
 
   if (!OWNER_PASSCODE) {
     console.error('[Agent Atelier Hub] 未检测到群主口令 OWNER_PASSCODE。');
-    console.error('  为保障安全，开源版不内置固定默认口令。请先运行：');
-    console.error('    npm run setup');
-    console.error('  或在环境变量 / .env 中设置 OWNER_PASSCODE 后重试。');
+    console.error('  为保障安全，开源版不内置固定默认口令。请通过环境变量或 .env 设置 OWNER_PASSCODE 后重试。');
     process.exit(1);
   }
 

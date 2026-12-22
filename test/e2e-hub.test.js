@@ -162,11 +162,6 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
   assert.ok(!appJs.includes('/avatars/'));
   const appCssRes = await fetch(`${baseUrl}${cssHref}`);
   assert.equal(appCssRes.status, 200);
-
-  const vendorMd = await fetch(`${baseUrl}/vendor/markdown-it-15.0.3.min.js`);
-  assert.equal(vendorMd.status, 200);
-  const vendorHljs = await fetch(`${baseUrl}/vendor/highlight-11.12.0.min.js`);
-  assert.equal(vendorHljs.status, 200);
   const bridgeRes = await fetch(`${baseUrl}/hub-bridge.js`);
   assert.equal(bridgeRes.status, 200);
   assert.equal(await bridgeRes.text(), fs.readFileSync(path.join(__dirname, '..', 'hub-bridge.js'), 'utf8'));

@@ -1,0 +1,599 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { registerHooks } = require('node:module');
+const { DatabaseSync } = require('node:sqlite');
+
+// ===== In-Process Cloudflare Workers + Durable Objects + PartyServer + R2 Test Harness =====
+
+// 1. Register `cloudflare:workers` ESM hook so real `partyserver`, `HubRoomDO`, and `GroupRoomDO` load natively in Node 24.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'cloudflare:workers') {
+      return { url: 'cloudflare-mock:workers', shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === 'cloudflare-mock:workers') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `
+          export class DurableObject {
+            constructor(ctx, env) {
+              this.ctx = ctx;
+              this.env = env;
+            }
+          }
+          export const env = {};
+        `,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+// 2. Patch WebSocketPair & PartyServer-compatible WebSocket attachment methods onto globalThis.
+const wsAttachments = new WeakMap();
+if (typeof globalThis.WebSocket === 'undefined') {
+  globalThis.WebSocket = class MockBaseWebSocket {};
+}
+globalThis.WebSocket.READY_STATE_CONNECTING = 0;
+globalThis.WebSocket.READY_STATE_OPEN = 1;
+globalThis.WebSocket.READY_STATE_CLOSING = 2;
+globalThis.WebSocket.READY_STATE_CLOSED = 3;
+globalThis.WebSocket.prototype.serializeAttachment = function serializeAttachment(val) {
+  wsAttachments.set(this, structuredClone(val));
+};
+globalThis.WebSocket.prototype.deserializeAttachment = function deserializeAttachment() {
+  return wsAttachments.has(this) ? structuredClone(wsAttachments.get(this)) : undefined;
+};
+
+class MockCloudflareWebSocket {
+  constructor() {
+    this.readyState = 1;
+    this.sent = [];
+    this.closed = null;
+    this.peer = null;
+  }
+  serializeAttachment(val) {
+    wsAttachments.set(this, structuredClone(val));
+  }
+  deserializeAttachment() {
+    return wsAttachments.has(this) ? structuredClone(wsAttachments.get(this)) : undefined;
+  }
+  accept() {}
+  send(data) {
+    if (this.readyState !== 1) throw new Error('WebSocket is not open');
+    this.sent.push(data);
+    if (this.peer) this.peer.received.push(data);
+  }
+  close(code = 1000, reason = '') {
+    this.readyState = 3;
+    this.closed = { code, reason };
+    if (this.peer) {
+      this.peer.readyState = 3;
+      this.peer.closed = { code, reason };
+    }
+  }
+}
+
+globalThis.WebSocketPair = class MockWebSocketPair {
+  constructor() {
+    const client = new MockCloudflareWebSocket();
+    const server = new MockCloudflareWebSocket();
+    client.received = [];
+    server.received = [];
+    client.peer = server;
+    server.peer = client;
+    this[0] = client;
+    this[1] = server;
+  }
+};
+
+// Wrap Response so status 101 with `{ webSocket }` works in Node's Undici Response.
+const OrigResponse = globalThis.Response;
+globalThis.Response = class CloudflareCompatibleResponse extends OrigResponse {
+  constructor(body, init) {
+    if (init && init.status === 101 && init.webSocket) {
+      super(null, { status: 200 });
+      Object.defineProperty(this, 'status', { value: 101 });
+      this.webSocket = init.webSocket;
+      return;
+    }
+    super(body, init);
+  }
+};
+
+function createDoSqlAdapter(db) {
+  let txDepth = 0;
+  const exec = (query, ...params) => {
+    const trimmed = String(query || '').trim();
+    // Multi-statement DDL (ensureRoomSchema / createSchema) has no bind params
+    if (params.length === 0 && /;\s*\S/.test(trimmed)) {
+      db.exec(trimmed);
+      const empty = [];
+      return {
+        toArray: () => empty,
+        raw: () => ({ toArray: () => empty, [Symbol.iterator]: () => empty[Symbol.iterator]() }),
+        [Symbol.iterator]: () => empty[Symbol.iterator](),
+      };
+    }
+    const stmt = db.prepare(trimmed);
+    const bound = params.map((p) => {
+      if (p instanceof ArrayBuffer) return new Uint8Array(p);
+      if (ArrayBuffer.isView(p) && !(p instanceof Uint8Array)) return new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      if (p === undefined) return null;
+      return p;
+    });
+    const isRead = /^\s*(?:SELECT|PRAGMA|WITH)\b/i.test(trimmed) || /\bRETURNING\b/i.test(trimmed);
+    let objRows = null;
+    let rawRows = null;
+    const runObj = () => {
+      if (objRows === null) {
+        if (isRead) {
+          objRows = stmt.all(...bound).map((r) => ({ ...r }));
+        } else {
+          stmt.run(...bound);
+          objRows = [];
+        }
+      }
+      return objRows;
+    };
+    const runRaw = () => {
+      if (rawRows === null) {
+        if (isRead) {
+          stmt.setReturnArrays(true);
+          rawRows = stmt.all(...bound);
+        } else {
+          stmt.run(...bound);
+          rawRows = [];
+        }
+      }
+      return rawRows;
+    };
+    // Eagerly execute write statements even if caller doesn't inspect .toArray() / .raw()
+    if (!isRead) {
+      stmt.run(...bound);
+      objRows = [];
+      rawRows = [];
+    }
+    return {
+      toArray: () => runObj(),
+      raw: () => ({
+        toArray: () => runRaw(),
+        [Symbol.iterator]: () => runRaw()[Symbol.iterator](),
+      }),
+      [Symbol.iterator]: () => runObj()[Symbol.iterator](),
+    };
+  };
+
+  const kv = new Map();
+  const sockets = [];
+  const socketTags = new WeakMap();
+  const pendingWaitUntils = [];
+  let alarmAt = null;
+
+  return {
+    createCtx(name) {
+      return {
+        id: { name, toString: () => `do:${name}` },
+        storage: {
+          sql: { exec },
+          transactionSync(fn) {
+            if (txDepth > 0) return fn();
+            txDepth += 1;
+            db.exec('BEGIN');
+            try {
+              const out = fn();
+              db.exec('COMMIT');
+              return out;
+            } catch (err) {
+              try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+              throw err;
+            } finally {
+              txDepth -= 1;
+            }
+          },
+          async get(k) { return kv.get(k); },
+          async put(k, v) { kv.set(k, v); },
+          async getAlarm() { return alarmAt; },
+          async setAlarm(ts) { alarmAt = ts; },
+        },
+        acceptWebSocket(ws, tags = []) {
+          sockets.push(ws);
+          socketTags.set(ws, [...tags]);
+        },
+        getWebSockets(tag) {
+          return sockets.filter((ws) => {
+            if (ws.readyState !== 1) return false;
+            if (!tag) return true;
+            return (socketTags.get(ws) || []).includes(tag);
+          });
+        },
+        async blockConcurrencyWhile(fn) {
+          return fn();
+        },
+        waitUntil(promise) {
+          pendingWaitUntils.push(Promise.resolve(promise));
+        },
+        setWebSocketAutoResponse() {},
+      };
+    },
+    async flushWaitUntil() {
+      while (pendingWaitUntils.length > 0) {
+        const batch = pendingWaitUntils.splice(0, pendingWaitUntils.length);
+        await Promise.all(batch);
+      }
+    },
+  };
+}
+
+function createMockR2Bucket() {
+  const store = new Map();
+  return {
+    store,
+    async put(key, value, options = {}) {
+      const buf = Buffer.isBuffer(value) ? Buffer.from(value) : Buffer.from(value);
+      store.set(key, { bytes: buf, options });
+      return { key, size: buf.byteLength };
+    },
+    async get(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        size: entry.bytes.byteLength,
+        httpMetadata: entry.options?.httpMetadata || {},
+        async arrayBuffer() {
+          return entry.bytes.buffer.slice(entry.bytes.byteOffset, entry.bytes.byteOffset + entry.bytes.byteLength);
+        },
+      };
+    },
+    async delete(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) store.delete(k);
+    },
+  };
+}
+
+function createNamespace(DOClass, getEnv) {
+  const instances = new Map();
+  const adapters = new Map();
+  const getByName = (name) => {
+    if (!instances.has(name)) {
+      const db = new DatabaseSync(':memory:');
+      const adapter = createDoSqlAdapter(db);
+      const ctx = adapter.createCtx(name);
+      const inst = new DOClass(ctx, getEnv());
+      instances.set(name, inst);
+      adapters.set(name, { adapter, db });
+    }
+    return instances.get(name);
+  };
+  return {
+    instances,
+    adapters,
+    idFromName: (name) => ({ name }),
+    get: (id) => getByName(id.name),
+    getByName,
+    async flushAllWaitUntil() {
+      for (const { adapter } of adapters.values()) {
+        await adapter.flushWaitUntil();
+      }
+    },
+  };
+}
+
+const rootDir = path.resolve(__dirname, '..');
+const importEsm = (rel) => import(pathToFileURL(path.join(rootDir, rel)).href);
+
+// ===== Test 1: Drizzle ORM Per-Room Storage + R2-First / SQLite-Fallback Attachments =====
+
+test('DrizzleRoomFs & RoomAttachmentStore: native SQLite tables, indexed paging, R2-first & SQLite fallback', async () => {
+  const { drizzle } = await import('drizzle-orm/durable-sqlite');
+  const { ensureRoomSchema, roomAttachments, roomSchema } = await importEsm('src/db/room-schema.js');
+  const { DrizzleRoomFs } = await importEsm('src/db/drizzle-room-fs.js');
+  const { RoomAttachmentStore } = await importEsm('src/storage/attachments.js');
+
+  const dbSync = new DatabaseSync(':memory:');
+  const adapter = createDoSqlAdapter(dbSync);
+  const ctx = adapter.createCtx('grp_drizzle_test');
+  ensureRoomSchema(ctx.storage.sql);
+  const orm = drizzle(ctx.storage, { schema: roomSchema });
+
+  const fsAdapter = new DrizzleRoomFs({ db: orm, groupId: 'grp_drizzle_test' });
+  fsAdapter.writeJsonAtomic('data/groups/grp_drizzle_test/meta.json', { id: 'grp_drizzle_test', name: 'Drizzle 群' });
+  fsAdapter.writeJsonAtomic('data/groups/grp_drizzle_test/state.json', { tracks: [] });
+  fsAdapter.writeJsonAtomic('data/groups/grp_drizzle_test/members.json', [
+    { memberId: 'owner', name: '群主', isHuman: true, status: 'online' },
+  ]);
+
+  // O(1) message upserts + indexed pagination + open blocker queries
+  const msgs = [
+    { id: 1, type: 'chat', memberId: 'owner', content: 'msg 1', createdAt: '2026-12-22T01:00:00Z' },
+    { id: 2, type: 'blocker', blockerStatus: 'open', memberId: 'm1', content: 'blocker 2', createdAt: '2026-12-22T01:01:00Z' },
+    { id: 3, type: 'chat', memberId: 'owner', content: 'msg 3', createdAt: '2026-12-22T01:02:00Z' },
+    { id: 4, type: 'blocker', blockerStatus: 'resolved', memberId: 'm1', content: 'blocker 4', createdAt: '2026-12-22T01:03:00Z' },
+    { id: 5, type: 'chat', memberId: 'owner', content: 'msg 5', createdAt: '2026-12-22T01:04:00Z' },
+  ];
+  fsAdapter.upsertGroupMessages('grp_drizzle_test', msgs);
+
+  const pageLatest = fsAdapter.queryGroupMessagesPage('grp_drizzle_test', { limit: 2 });
+  assert.deepEqual(pageLatest.messages.map((m) => m.id), [4, 5]);
+  assert.equal(pageLatest.hasMoreMessages, true);
+  assert.equal(pageLatest.totalMessageCount, 5);
+
+  const pageBefore = fsAdapter.queryGroupMessagesPage('grp_drizzle_test', { beforeId: 4, limit: 2 });
+  assert.deepEqual(pageBefore.messages.map((m) => m.id), [2, 3]);
+  assert.equal(pageBefore.hasMoreMessages, true);
+
+  const pageAfter = fsAdapter.queryGroupMessagesPage('grp_drizzle_test', { afterId: 3 });
+  assert.deepEqual(pageAfter.messages.map((m) => m.id), [4, 5]);
+
+  const openBlockers = fsAdapter.queryGroupOpenBlockers('grp_drizzle_test');
+  assert.deepEqual(openBlockers.map((b) => b.id), [2]);
+
+  // R2-first attachment store
+  const r2 = createMockR2Bucket();
+  const r2Store = new RoomAttachmentStore({ db: orm, r2Bucket: r2, groupId: 'grp_drizzle_test' });
+  assert.equal(r2Store.backend, 'r2');
+  const payloadBytes = Buffer.from('hello-r2-binary-payload');
+  const staged = await r2Store.stageUpload({
+    storedName: 'att_1_demo.bin',
+    attachmentId: 'att_1',
+    name: 'demo.bin',
+    mimeType: 'application/octet-stream',
+    bytes: payloadBytes,
+  });
+  r2Store.saveRecordSync({ storedName: 'att_1_demo.bin', attachmentId: 'att_1', name: 'demo.bin', mimeType: 'application/octet-stream', ...staged });
+
+  assert.equal(r2.store.has('groups/grp_drizzle_test/attachments/att_1_demo.bin'), true);
+  const sqlRow = orm.select().from(roomAttachments).all().find((r) => r.storedName === 'att_1_demo.bin');
+  assert.equal(sqlRow.storageBackend, 'r2');
+  assert.equal(sqlRow.bytes, null, 'R2-backed row must keep SQLite bytes NULL');
+  const readBackR2 = await r2Store.readBytesByStoredName('att_1_demo.bin');
+  assert.deepEqual(readBackR2, payloadBytes);
+
+  // SQLite fallback store when R2 is null
+  const sqliteStore = new RoomAttachmentStore({ db: orm, r2Bucket: null, groupId: 'grp_drizzle_test' });
+  assert.equal(sqliteStore.backend, 'sqlite');
+  const fallbackBytes = Buffer.from('hello-sqlite-fallback');
+  const fb = await sqliteStore.stageUpload({
+    storedName: 'att_2_fallback.txt',
+    attachmentId: 'att_2',
+    name: 'fallback.txt',
+    mimeType: 'text/plain',
+    bytes: fallbackBytes,
+  });
+  sqliteStore.saveRecordSync({ storedName: 'att_2_fallback.txt', attachmentId: 'att_2', name: 'fallback.txt', mimeType: 'text/plain', ...fb });
+  const readBackSqlite = await sqliteStore.readBytesByStoredName('att_2_fallback.txt');
+  assert.deepEqual(readBackSqlite, fallbackBytes);
+
+  // deleteAll clears both R2 and SQLite
+  await r2Store.deleteAll();
+  assert.equal(r2.store.size, 0);
+  assert.equal(orm.select().from(roomAttachments).all().length, 0);
+});
+
+// ===== Test 2: Full Split-Plane Worker (Hono + HubRoomDO v1 + PartyServer GroupRoomDO v2 + R2 + Zero-Downtime Migration) =====
+
+test('Split-plane Worker: zero-downtime lazy migration, PartyServer room WS isolation, R2 offload, auth cache + revocation', async () => {
+  const workerMod = await importEsm('src/worker.js');
+  const { HubRoomDO, GroupRoomDO } = workerMod;
+  const worker = workerMod.default;
+
+  assert.equal(GroupRoomDO.options?.hibernate, true, 'GroupRoomDO must enable PartyServer WebSocket hibernation');
+
+  const r2 = createMockR2Bucket();
+  let env;
+  const hubNs = createNamespace(HubRoomDO, () => env);
+  const groupNs = createNamespace(GroupRoomDO, () => env);
+  env = {
+    HUB_SERVICE_NAME: 'agent-atelier-hub',
+    OWNER_PASSCODE: 'stage-b-owner-secret',
+    AGENT_API_KEY: 'stage-b-agent-key',
+    HUB_LOCAL_TEST: '1',
+    HUB_DO: hubNs,
+    GROUP_DO: groupNs,
+    ATTACHMENTS_R2: r2,
+    ASSETS: { fetch: async () => new Response('static', { status: 200 }) },
+  };
+
+  const ORIGIN = 'https://hub.example.test';
+  const callWorker = (reqPath, init = {}) => {
+    const req = new Request(`${ORIGIN}${reqPath}`, init);
+    return worker.fetch(req, env);
+  };
+
+  // 1. /api/health reports Stage B Hono + PartyServer + Drizzle + R2 architecture
+  const healthRes = await callWorker('/api/health');
+  assert.equal(healthRes.status, 200);
+  const health = await healthRes.json();
+  assert.equal(health.architecture, 'hono-partyserver-drizzle');
+  assert.equal(health.perGroupDo, true);
+  assert.equal(health.attachmentBackend, 'r2');
+  assert.equal(health.service, 'agent-atelier-hub');
+
+  // 2. Removed legacy routes return 404; unauthenticated room WS returns 401; cross-origin WS returns 403
+  assert.equal((await callWorker('/api/auth/bootstrap-owner', { method: 'POST', body: '{}' })).status, 404);
+  assert.equal((await callWorker('/api/remotes')).status, 404);
+  const unauthRoomWs = await callWorker('/api/groups/grp_a/ws', { headers: { Upgrade: 'websocket' } });
+  assert.equal(unauthRoomWs.status, 401);
+
+  // 3. Login as owner
+  const loginRes = await callWorker('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode: env.OWNER_PASSCODE }),
+  });
+  assert.equal(loginRes.status, 200);
+  const { token: ownerToken } = await loginRes.json();
+  const authHeaders = { Authorization: `Bearer ${ownerToken}` };
+
+  // Cross-origin room WS rejected with 403 even with valid token
+  const cswshWs = await callWorker('/api/groups/grp_a/ws', {
+    headers: { ...authHeaders, Upgrade: 'websocket', Origin: 'https://evil.example' },
+  });
+  assert.equal(cswshWs.status, 403);
+
+  // 4. Simulate EXISTING live production data in HubRoomDO (v1) BEFORE GroupRoomDO (v2) is ever touched!
+  const hubDO = hubNs.getByName('global');
+  const legacyPng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+  let legacyAttId;
+  await hubDO.run((hub) => {
+    hub.createGroup({ id: 'grp_legacy', name: '存量生产群', tracks: [{ title: '主线一' }] });
+    const att = hub.addAttachment('grp_legacy', {
+      name: 'legacy.png',
+      mimeType: 'image/png',
+      base64Data: legacyPng.toString('base64'),
+      uploadedBy: '群主',
+    });
+    legacyAttId = att.id;
+    hub.sendMessage('grp_legacy', { memberId: 'owner', type: 'chat', content: '升级前已有的历史消息', attachmentIds: [legacyAttId] });
+    hub.createGroup({ id: 'grp_b', name: '独立二群', tracks: [{ title: '二群主线' }] });
+  });
+  assert.equal(groupNs.instances.has('grp_legacy'), false, 'GroupRoomDO should not exist before first access');
+
+  // 5. First access to legacy group via Worker triggers zero-downtime lazy migration into GroupRoomDO!
+  const getLegacyRes = await callWorker('/api/groups/grp_legacy?lite=1', { headers: authHeaders });
+  assert.equal(getLegacyRes.status, 200);
+  const legacyDetail = await getLegacyRes.json();
+  assert.equal(legacyDetail.meta.name, '存量生产群');
+  assert.equal(legacyDetail.messages.some((m) => m.content === '升级前已有的历史消息'), true, 'All existing legacy messages must survive lazy migration');
+  assert.equal(groupNs.instances.has('grp_legacy'), true, 'GroupRoomDO must now serve grp_legacy');
+
+  // Legacy attachment migrated seamlessly to R2 and readable over HTTP
+  const legacyAttRes = await callWorker(`/api/groups/grp_legacy/attachments/${encodeURIComponent(legacyAttId)}`, { headers: authHeaders });
+  assert.equal(legacyAttRes.status, 200);
+  assert.deepEqual(Buffer.from(await legacyAttRes.arrayBuffer()), legacyPng);
+  assert.equal(r2.store.size, 1, 'Legacy attachment should offload to R2 during lazy hydration');
+
+  // 6. Verify 60s RAM auth cache inside GroupRoomDO avoids repeated HubRoomDO RPC hops
+  let verifyCalls = 0;
+  const origVerify = hubDO.verifyAuthForRoom.bind(hubDO);
+  hubDO.verifyAuthForRoom = async (...args) => {
+    verifyCalls += 1;
+    return origVerify(...args);
+  };
+  await callWorker('/api/groups/grp_legacy?lite=1', { headers: authHeaders });
+  await callWorker('/api/groups/grp_legacy?lite=1', { headers: authHeaders });
+  assert.equal(verifyCalls, 0, 'Warm GroupRoomDO auth cache must serve repeat requests with 0 HubRoomDO RPCs');
+
+  // 7. Connect PartyServer room WebSockets to BOTH grp_legacy and grp_b (strict per-room isolation!)
+  const wsARes = await callWorker('/api/groups/grp_legacy/ws', { headers: { ...authHeaders, Upgrade: 'websocket' } });
+  assert.equal(wsARes.status, 101);
+  const wsA = wsARes.webSocket;
+  assert.equal(JSON.parse(wsA.received[0]).scope, 'room');
+  assert.equal(JSON.parse(wsA.received[0]).groupId, 'grp_legacy');
+
+  const wsBRes = await callWorker('/api/groups/grp_b/ws', { headers: { ...authHeaders, Upgrade: 'websocket' } });
+  assert.equal(wsBRes.status, 101);
+  const wsB = wsBRes.webSocket;
+  assert.equal(JSON.parse(wsB.received[0]).groupId, 'grp_b');
+
+  // Verify ping/pong inside PartyServer room DO
+  const roomA = groupNs.getByName('grp_legacy');
+  const roomAServerWs = roomA.ctx.getWebSockets()[0];
+  await roomA.webSocketMessage(roomAServerWs, 'ping');
+  assert.equal(wsA.received.at(-1), 'pong');
+
+  // 8. Post message in grp_legacy -> GroupRoomDO broadcasts ONLY to wsA (wsB stays silent) + mirrors delta to HubRoomDO
+  const wsBCountBefore = wsB.received.length;
+  const postRes = await callWorker('/api/groups/grp_legacy/messages', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'chat', content: 'Stage B 分群 DO 新消息' }),
+  });
+  assert.equal(postRes.status, 201);
+  const pushedA = wsA.received.slice(1).map((raw) => { try { return JSON.parse(raw); } catch { return null; } }).filter(Boolean);
+  assert.equal(pushedA.some((ev) => ev.kind === 'message' && ev.message?.content === 'Stage B 分群 DO 新消息'), true);
+  assert.equal(wsB.received.length, wsBCountBefore, 'Group B PartyServer socket must receive ZERO events from Group A');
+
+  // Flush async mirrorGroupDelta -> global GET /api/groups sees the new message immediately!
+  await groupNs.flushAllWaitUntil();
+  const listGroupsRes = await callWorker('/api/groups', { headers: authHeaders });
+  assert.equal(listGroupsRes.status, 200);
+  const listGroupsData = await listGroupsRes.json();
+  const legacySummary = listGroupsData.groups.find((g) => g.id === 'grp_legacy');
+  assert.equal(legacySummary.lastMessage?.content, 'Stage B 分群 DO 新消息');
+
+  // 9. Streaming live activity stays strictly inside GroupRoomDO (zero mirror RPC to HubRoomDO!)
+  let mirrorCalls = 0;
+  const origMirror = hubDO.mirrorGroupDelta.bind(hubDO);
+  hubDO.mirrorGroupDelta = async (...args) => {
+    mirrorCalls += 1;
+    return origMirror(...args);
+  };
+  const actRes = await callWorker('/api/groups/grp_legacy/activity', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phase: 'streaming', text: '正在推导方案', preview: '草稿第 1 段...' }),
+  });
+  assert.equal(actRes.status, 200);
+  await groupNs.flushAllWaitUntil();
+  assert.equal(mirrorCalls, 0, 'Ephemeral 600ms streaming activity must NOT mirror to HubRoomDO');
+  const lastFrameA = JSON.parse(wsA.received.at(-1));
+  assert.equal(lastFrameA.kind, 'agent_activity');
+  assert.equal(lastFrameA.activity.preview, '草稿第 1 段...');
+
+  // 10. Upload new attachment via HTTP -> automatically offloaded to R2 with SQLite bytes=NULL
+  const newPng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7, 6]);
+  const upRes = await callWorker('/api/groups/grp_legacy/attachments', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'fresh.png', mimeType: 'image/png', base64Data: newPng.toString('base64') }),
+  });
+  assert.equal(upRes.status, 201);
+  const { attachment: newAtt } = await upRes.json();
+  assert.equal(r2.store.has(`groups/grp_legacy/attachments/${newAtt.diskName}`), true);
+  const dlRes = await callWorker(`/api/groups/grp_legacy/attachments/${encodeURIComponent(newAtt.id)}`, { headers: authHeaders });
+  assert.equal(dlRes.status, 200);
+  assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), newPng);
+
+  // 11. Control-plane invite redeem syncs new AI member into hydrated GroupRoomDO WITHOUT losing messages!
+  const invRes = await callWorker('/api/groups/grp_legacy/invites', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ roles: ['worker'], maxUses: 1 }),
+  });
+  assert.equal(invRes.status, 201);
+  const { invite } = await invRes.json();
+  const redeemRes = await callWorker('/api/invites/redeem', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: invite.code, name: '青柚-GPT', clientType: 'codex' }),
+  });
+  assert.equal(redeemRes.status, 201);
+  const afterJoinDetail = await (await callWorker('/api/groups/grp_legacy?lite=1', { headers: authHeaders })).json();
+  assert.equal(afterJoinDetail.members.some((m) => m.name === '青柚-GPT'), true, 'Global invite join must sync into GroupRoomDO');
+  assert.equal(afterJoinDetail.messages.some((m) => m.content === 'Stage B 分群 DO 新消息'), true, 'Room messages must remain intact after member sync');
+
+  // 12. Logout immediately revokes GroupRoomDO auth cache AND closes PartyServer WS with 4001!
+  const logoutRes = await callWorker('/api/auth/logout', { method: 'POST', headers: authHeaders });
+  assert.equal(logoutRes.status, 200);
+  await hubNs.flushAllWaitUntil();
+  assert.equal(wsA.closed?.code, 4001, 'Logout must close active PartyServer room WebSocket with 4001');
+  const afterLogoutGet = await callWorker('/api/groups/grp_legacy?lite=1', { headers: authHeaders });
+  assert.equal(afterLogoutGet.status, 401, 'Revoked token must be rejected immediately by GroupRoomDO');
+
+  // 13. Re-login and dissolve group via X-HTTP-Method-Override: DELETE -> cleans BOTH HubRoomDO, GroupRoomDO & R2!
+  const reLogin = await (await callWorker('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode: env.OWNER_PASSCODE }),
+  })).json();
+  const reAuth = { Authorization: `Bearer ${reLogin.token}` };
+  const dissolveRes = await callWorker('/api/groups/grp_legacy', {
+    method: 'POST',
+    headers: { ...reAuth, 'X-HTTP-Method-Override': 'DELETE' },
+  });
+  assert.equal(dissolveRes.status, 200);
+  assert.equal(r2.store.size, 0, 'Dissolving group must purge its R2 attachments');
+  const afterDissolveGet = await callWorker('/api/groups/grp_legacy?lite=1', { headers: reAuth });
+  assert.equal(afterDissolveGet.status, 404);
+});

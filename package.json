@@ -1,14 +1,10 @@
 {
   "name": "agent-atelier-hub",
-  "version": "1.0.0",
-  "description": "Local-first cross-tool multi-session AI group chat command center with multi-track state machines, 0-token wakeup, optional private GitHub backup with conflict safety, and self-hosted or Cloudflare Workers Free deployment.",
+  "version": "2.0.0",
+  "description": "Pure-online cross-tool multi-session AI group chat command center on Cloudflare Workers + Hono + PartyServer (per-group Hibernatable WebSocket Durable Objects) + Drizzle ORM + optional R2 attachments & private GitHub backup.",
   "license": "MIT",
-  "main": "server.js",
-  "bin": {
-    "agent-atelier-hub": "./bin/agent-atelier-hub.js"
-  },
+  "main": "src/worker.js",
   "files": [
-    "bin/",
     "server.js",
     "hub-core.js",
     "hub-bridge.js",
@@ -17,13 +13,10 @@
     "cli.js",
     "src/",
     "public/",
-    "scripts/setup.js",
     "scripts/deploy-cf.js",
     "skill/",
     "wrangler.toml",
     ".env.example",
-    "Dockerfile",
-    "docker-compose.yml",
     "README.md",
     "README_EN.md",
     "LICENSE",
@@ -32,8 +25,7 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "setup": "node scripts/setup.js",
-    "start": "node bin/agent-atelier-hub.js",
+    "dev:cf": "npx wrangler dev",
     "start:server": "node server.js",
     "dev:web": "npm --prefix web run dev",
     "build:web": "npm --prefix web run build",
@@ -41,7 +33,7 @@
     "cli": "node cli.js",
     "bridge": "node hub-bridge.js",
     "wait": "node wait-message.js",
-    "test": "node --test test/e2e-hub.test.js test/accounts-rbac.test.js test/remote-hubs.test.js test/github-sync.test.js test/sync-provider.test.js test/storage-sql.test.js test/ws-and-activity.test.js test/stage1-tools-and-views.test.js test/reconnect-and-hot-reload.test.js test/ownership-and-dedup.test.js test/large-attachment-bridge.test.js test/mention-prefix-collision.test.js",
+    "test": "node --test test/e2e-hub.test.js test/accounts-rbac.test.js test/github-sync.test.js test/sync-provider.test.js test/storage-sql.test.js test/ws-and-activity.test.js test/stage1-tools-and-views.test.js test/reconnect-and-hot-reload.test.js test/ownership-and-dedup.test.js test/large-attachment-bridge.test.js test/mention-prefix-collision.test.js test/stage-b-architecture.test.js",
     "test:legacy": "node test-e2e.js",
     "verify:release": "node scripts/verify-release.js",
     "release:zip": "node scripts/build-release-zip.js",
@@ -57,9 +49,17 @@
     "collaboration",
     "cloudflare-workers",
     "durable-objects",
+    "partyserver",
+    "hono",
+    "drizzle-orm",
     "mcp",
     "codex",
     "claude-code",
     "antigravity"
-  ]
+  ],
+  "dependencies": {
+    "drizzle-orm": "^0.45.4",
+    "hono": "^5.0.4",
+    "partyserver": "^0.5.10"
+  }
 }

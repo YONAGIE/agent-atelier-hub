@@ -477,217 +477,30 @@ test('Accounts, card-based human invites, 3-tier RBAC (owner > admin > member), 
   }
 });
 
-test('Local-only first-run browser bootstrap: loopback Host/port guard, sync-ready guard, rollback on write failure, and restart persistence', async () => {
-  const http = require('node:http');
-  function rawHttpRequest(port, { method = 'GET', reqPath = '/', headers = {}, body = null }) {
-    return new Promise((resolve, reject) => {
-      const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers }, (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve({
-          status: res.statusCode,
-          headers: res.headers,
-          body: Buffer.concat(chunks).toString('utf8'),
-        }));
-      });
-      req.on('error', reject);
-      if (body) req.write(body);
-      req.end();
-    });
-  }
-
-  // Part A: When GitHub private-repo restore is NOT ready / failed, wizard MUST be disabled!
-  const unreadyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-boot-unready-'));
-  const unreadySrv = await startTestServer(unreadyDir, 'unused-pass-123', {
-    localBootstrap: true,
-    env: {
-      GITHUB_SYNC_REPO: 'tester/unready-repo',
-      GITHUB_SYNC_BRANCH: 'main',
-      GITHUB_TOKEN: 'bad-token-123',
-      GITHUB_API_ORIGIN: 'http://127.0.0.1:1',
-    },
-    githubOptions: { retryDelayMs: 1, maxRetries: 0 },
-  });
+test('Pure-online mode: legacy local bootstrap and hybrid /api/remotes endpoints are disabled', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-pure-online-'));
+  const srv = await startTestServer(tmpDir, 'online-pass-123');
   try {
-    const syncRes = await unreadySrv.service.startupSync();
-    assert.ok(syncRes.error, 'Unreachable GitHub repo startupSync must report error');
-    assert.equal(unreadySrv.service.canLocalBootstrap(), false, 'Wizard must stay disabled when remote restore is not ready');
-    const idx = await fetch(`${unreadySrv.baseUrl}/`);
-    const cookies = idx.headers.getSetCookie ? idx.headers.getSetCookie() : [idx.headers.get('set-cookie') || ''];
-    await idx.body?.cancel();
-    assert.equal(cookies.some((c) => c.startsWith('hub_local_bootstrap=')), false, 'No bootstrap cookie when remote restore is unready');
-  } finally {
-    await unreadySrv.close();
-    fs.rmSync(unreadyDir, { recursive: true, force: true });
-  }
+    const me = await (await fetch(`${srv.baseUrl}/api/auth/me`)).json();
+    assert.equal(me.localBootstrapAvailable, false, 'Pure-online mode must never expose localBootstrapAvailable');
 
-  // Part B: Direct loopback Host/port guard, atomic rollback on password write failure, retry, and restart persistence
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-local-boot-'));
-  let srv = await startTestServer(tmpDir, 'unused-bootstrap-pass-123', { localBootstrap: true });
-  try {
-    const port = Number(new URL(srv.baseUrl).port);
-
-    // 1a. Spoofed Host header (DNS rebinding) or wrong port MUST NOT receive bootstrap cookie on GET /
-    const spoofedGet = await rawHttpRequest(port, { method: 'GET', reqPath: '/', headers: { Host: `evil.example:${port}` } });
-    assert.equal(spoofedGet.status, 200);
-    assert.equal((spoofedGet.headers['set-cookie'] || []).some((c) => c.startsWith('hub_local_bootstrap=')), false,
-      'Spoofed Host header must not receive bootstrap cookie');
-    const wrongPortGet = await rawHttpRequest(port, { method: 'GET', reqPath: '/', headers: { Host: `127.0.0.1:${port + 1}` } });
-    assert.equal((wrongPortGet.headers['set-cookie'] || []).some((c) => c.startsWith('hub_local_bootstrap=')), false,
-      'Mismatched Host port must not receive bootstrap cookie');
-
-    // 1b. Direct loopback GET / with matching Host:port sets HttpOnly SameSite=Strict bootstrap cookie
-    const indexRes = await fetch(`${srv.baseUrl}/`);
-    assert.equal(indexRes.status, 200);
-    const setCookies = indexRes.headers.getSetCookie ? indexRes.headers.getSetCookie() : [indexRes.headers.get('set-cookie') || ''];
-    await indexRes.body?.cancel();
-    const bootCookieHeader = setCookies.find((c) => c.startsWith('hub_local_bootstrap='));
-    assert.ok(bootCookieHeader, 'Fresh local loopback GET / must set HttpOnly hub_local_bootstrap cookie');
-    assert.match(bootCookieHeader, /HttpOnly/i);
-    assert.match(bootCookieHeader, /SameSite=Strict/i);
-    const cookiePair = bootCookieHeader.split(';')[0];
-
-    // 2a. Spoofed Host header on POST /api/auth/bootstrap-owner MUST be rejected with 403 even with valid cookie
-    const spoofedPost = await rawHttpRequest(port, {
+    const bootPost = await fetch(`${srv.baseUrl}/api/auth/bootstrap-owner`, {
       method: 'POST',
-      reqPath: '/api/auth/bootstrap-owner',
-      headers: { Host: `evil.example:${port}`, 'Content-Type': 'application/json', Cookie: cookiePair },
-      body: JSON.stringify({ username: 'attacker', password: 'EvilPassword123', name: '黑客' }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'owner', password: 'Password123' }),
     });
-    assert.equal(spoofedPost.status, 403, 'Spoofed Host header on bootstrap POST must be rejected with 403');
+    assert.equal(bootPost.status, 404, 'Removed /api/auth/bootstrap-owner must return 404');
 
-    // 2b. Proxied request with X-Forwarded-For MUST NOT see localBootstrapAvailable and MUST be rejected on POST
-    const proxiedMe = await (await fetch(`${srv.baseUrl}/api/auth/me`, {
-      headers: { Cookie: cookiePair, 'X-Forwarded-For': '203.0.113.10' },
-    })).json();
-    assert.equal(proxiedMe.localBootstrapAvailable, false, 'Proxied request must never be eligible for local bootstrap');
-    const proxiedPost = await fetch(`${srv.baseUrl}/api/auth/bootstrap-owner`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookiePair, 'X-Forwarded-For': '203.0.113.10' },
-      body: JSON.stringify({ username: 'attacker', password: 'EvilPassword123', name: '黑客' }),
-    });
-    assert.equal(proxiedPost.status, 403, 'Proxied bootstrap attempt must be rejected with 403');
-
-    // 3. Direct loopback /api/auth/me reports localBootstrapAvailable: true
-    const directMe = await (await fetch(`${srv.baseUrl}/api/auth/me`, { headers: { Cookie: cookiePair } })).json();
-    assert.equal(directMe.localBootstrapAvailable, true);
-
-    // 4a. Fault injection: if second write (setAccountPasswordHash) fails, accounts.json MUST roll back cleanly
-    //     with 0 accounts left behind AND bootstrap token MUST remain valid for retry!
-    const origSetPwd = srv.service.setAccountPasswordHash.bind(srv.service);
-    srv.service.setAccountPasswordHash = () => {
-      throw new Error('simulated disk error on password persistence');
-    };
-    try {
-      const failedBoot = await fetch(`${srv.baseUrl}/api/auth/bootstrap-owner`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
-        body: JSON.stringify({ username: 'localowner', password: 'LocalOwnerPass#2026', name: '本机群主' }),
-      });
-      assert.equal(failedBoot.status, 500, 'Simulated password write failure must return 500');
-    } finally {
-      srv.service.setAccountPasswordHash = origSetPwd;
-    }
-    assert.equal(srv.service.hub().listAccounts().length, 0, 'Failed bootstrap must roll back accounts.json to 0 accounts');
-    assert.equal(fs.existsSync(path.join(tmpDir, 'accounts.json')), false, 'Rolled-back fresh instance must not keep partial accounts.json');
-    assert.equal(srv.service.canLocalBootstrap(), true, 'Bootstrap token must stay valid for retry after rolled-back failure');
-
-    // 4b. Retry succeeds atomically and consumes bootstrap token
-    const bootRes = await fetch(`${srv.baseUrl}/api/auth/bootstrap-owner`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
-      body: JSON.stringify({
-        username: 'localowner',
-        password: 'LocalOwnerPass#2026',
-        name: '本机群主',
-        remark: '首次向导创建',
-      }),
-    });
-    assert.equal(bootRes.status, 201);
-    const bootData = await bootRes.json();
-    assert.equal(bootData.isOwner, true);
-    assert.equal(bootData.account.username, 'localowner');
-    assert.match(bootData.token, /^acc\./);
-
-    // 5. Second attempt with same cookie MUST fail with 403 (single-use consumed)
-    const replayRes = await fetch(`${srv.baseUrl}/api/auth/bootstrap-owner`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
-      body: JSON.stringify({ username: 'secondowner', password: 'AnotherPass#2026' }),
-    });
-    assert.equal(replayRes.status, 403, 'Bootstrap token must be strictly single-use');
-
-    // 6. Restart server on same dataDir: wizard stays disabled AND owner logs in with username + password
-    await srv.close();
-    srv = await startTestServer(tmpDir, 'unused-bootstrap-pass-123', { localBootstrap: true });
-    assert.equal(srv.service.canLocalBootstrap(), false, 'Restarted initialized instance must not re-enable bootstrap wizard');
     const loginRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'localowner', password: 'LocalOwnerPass#2026' }),
+      body: JSON.stringify({ passcode: 'online-pass-123' }),
     });
-    assert.equal(loginRes.status, 200);
-
-    // 7. Crash-recovery WAL across hard process kill:
-    // 7a. Crash AFTER accounts.json written, BEFORE password hash written (.hub-bootstrap-tx.json exists, no credential):
-    //     Restart MUST roll back partial accounts.json and re-arm localBootstrap cleanly!
-    const crashPreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-boot-crash-pre-'));
-    try {
-      const pendingAccountId = `acc_bootstrap_${'a'.repeat(32)}`;
-      fs.writeFileSync(path.join(crashPreDir, '.hub-bootstrap-tx.json'), JSON.stringify({
-        state: 'pending', accountId: pendingAccountId, username: 'crashedowner',
-      }));
-      fs.writeFileSync(path.join(crashPreDir, 'accounts.json'), JSON.stringify({
-        accounts: [{ accountId: pendingAccountId, username: 'crashedowner', role: 'owner', profile: { name: '中断群主' } }],
-      }));
-      fs.writeFileSync(path.join(crashPreDir, '.hub-runtime.json'), JSON.stringify({
-        accountCredentials: { acc_owner: { passwordHash: 'historical-credential' } },
-      }));
-      const crashPreSrv = await startTestServer(crashPreDir, 'unused-pass-123', { localBootstrap: true });
-      try {
-        assert.equal(crashPreSrv.service.hub().listAccounts().length, 0, 'Interrupted bootstrap before password write must roll back on restart');
-        assert.equal(fs.existsSync(path.join(crashPreDir, 'accounts.json')), false);
-        assert.equal(fs.existsSync(path.join(crashPreDir, '.hub-bootstrap-tx.json')), false);
-        assert.equal(crashPreSrv.service.canLocalBootstrap(), true, 'Rolled-back interrupted bootstrap must re-arm wizard on restart');
-      } finally {
-        await crashPreSrv.close();
-      }
-    } finally {
-      fs.rmSync(crashPreDir, { recursive: true, force: true });
-    }
-
-    // 7b. Crash right AFTER password hash committed, BEFORE .hub-bootstrap-tx.json deleted:
-    //     Restart MUST preserve committed owner account and clean WAL marker!
-    fs.writeFileSync(path.join(tmpDir, '.hub-bootstrap-tx.json'), JSON.stringify({
-      state: 'pending', accountId: bootData.account.accountId, username: 'localowner',
-    }));
-    await srv.close();
-    srv = await startTestServer(tmpDir, 'unused-bootstrap-pass-123', { localBootstrap: true });
-    assert.equal(fs.existsSync(path.join(tmpDir, '.hub-bootstrap-tx.json')), false, 'Committed bootstrap WAL must be cleaned on restart');
-    assert.equal(srv.service.hub().listAccounts().length, 1, 'Committed owner must be preserved on restart');
-    assert.equal(srv.service.canLocalBootstrap(), false);
-
-    // 7c. A legitimate restored owner must survive an unrelated or legacy bootstrap journal.
-    const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atelier-boot-backup-'));
-    try {
-      fs.writeFileSync(path.join(backupDir, 'accounts.json'), JSON.stringify({
-        accounts: [{ accountId: 'acc_backup_owner', username: 'recoveredowner', role: 'owner', profile: { name: '灾备恢复群主' } }],
-      }));
-      fs.writeFileSync(path.join(backupDir, '.hub-bootstrap-tx.json'), JSON.stringify({
-        state: 'pending', accountId: `acc_bootstrap_${'b'.repeat(32)}`, username: 'someoneelse',
-      }));
-      const backupSrv = await startTestServer(backupDir, 'recovery-pass-123', { localBootstrap: true });
-      try {
-        assert.equal(backupSrv.service.hub().listAccounts().length, 1, 'Legitimate backup-restored passwordless owner must be preserved');
-        assert.equal(backupSrv.service.hub().getOwnerAccount()?.accountId, 'acc_backup_owner');
-        assert.equal(backupSrv.service.canLocalBootstrap(), false, 'Backup-restored instance must keep wizard disabled');
-        assert.equal(fs.existsSync(path.join(backupDir, '.hub-bootstrap-tx.json')), false);
-      } finally {
-        await backupSrv.close();
-      }
-    } finally {
-      fs.rmSync(backupDir, { recursive: true, force: true });
-    }
+    const loginData = await loginRes.json();
+    const remotesRes = await fetch(`${srv.baseUrl}/api/remotes`, {
+      headers: { Authorization: `Bearer ${loginData.token}` },
+    });
+    assert.equal(remotesRes.status, 404, 'Removed /api/remotes must return 404');
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

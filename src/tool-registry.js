@@ -969,9 +969,9 @@ export const GROUP_TOOL_DEFINITIONS = [
     },
     postExecute: async ({ result, service, groupId, actor }) => {
       if (actor.humanSession && actor.memberId === actor.humanSession.memberId) {
-        service.revokeHumanAndOwnedAccess(groupId, actor.memberId, []);
+        await service.revokeHumanAndOwnedAccess(groupId, actor.memberId, []);
       } else if (!actor.memberAccount) {
-        service.revokeMemberToken(groupId, actor.memberId);
+        await service.revokeMemberToken(groupId, actor.memberId);
       }
       return result;
     },
