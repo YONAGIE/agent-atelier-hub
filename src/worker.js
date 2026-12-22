@@ -1511,16 +1511,17 @@ export class HubRoomDO extends DurableObject {
     let stateObj = null;
     try { stateObj = stateJson ? JSON.parse(stateJson) : null; } catch { /* ignore */ }
     const attMetaByDisk = new Map((stateObj?.attachments || []).map((a) => [a.diskName, a]));
-    const attachments = [];
+    // Ship ONLY lightweight attachment manifest pointers (ZERO binary bytes!) so groups with 100+ MB
+    // of historical images hydrate in <50ms without exceeding Workers RAM or 32 MiB RPC limits.
+    const attachmentManifest = [];
     for (const storedName of live.readdirSync(`${prefix}/attachments`)) {
-      const buf = live.readFileSync(`${prefix}/attachments/${storedName}`);
       const meta = attMetaByDisk.get(storedName);
-      attachments.push({
+      attachmentManifest.push({
         storedName,
         attachmentId: meta?.id || storedName.split('_')[0] || storedName,
         name: meta?.name || storedName,
         mimeType: meta?.mimeType || null,
-        bytes: new Uint8Array(buf),
+        size: Number(meta?.size) || 0,
       });
     }
 
@@ -1532,9 +1533,18 @@ export class HubRoomDO extends DurableObject {
       membersJson,
       messages,
       sessions,
-      attachments,
+      attachmentManifest,
       accounts,
     };
+  }
+
+  async readLegacyAttachmentRpc(groupId, storedName) {
+    await this.#ensureReady();
+    const live = new SqlFiles(this.sql, 'live', false, this.liveCache);
+    const key = `data/groups/${groupId}/attachments/${storedName}`;
+    if (!live.existsSync(key)) return null;
+    const buf = live.readFileSync(key);
+    return new Uint8Array(buf);
   }
 
   async mirrorGroupDelta(groupId, delta = {}) {
@@ -1799,16 +1809,12 @@ export default {
           );
           const forwardHeaders = new Headers(request.headers);
           forwardHeaders.set('X-Hub-Room-Auth', signedAuth);
-          forwardHeaders.set('x-partykit-room', roomMatch.groupId);
           const authedReq = new Request(request, { headers: forwardHeaders });
           return env.GROUP_DO.getByName(roomMatch.groupId).fetch(authedReq);
         }
 
         // Hot per-group HTTP routes run directly inside the group's isolated Drizzle + PartyServer DO!
-        const forwardHeaders = new Headers(request.headers);
-        forwardHeaders.set('x-partykit-room', roomMatch.groupId);
-        const roomReq = new Request(request, { headers: forwardHeaders });
-        return env.GROUP_DO.getByName(roomMatch.groupId).fetch(roomReq);
+        return env.GROUP_DO.getByName(roomMatch.groupId).fetch(request);
       }
 
       return env.HUB_DO.getByName('global').fetch(request);

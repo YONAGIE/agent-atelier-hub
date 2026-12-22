@@ -61,6 +61,16 @@ export const roomAttachments = sqliteTable(
   (t) => [index('idx_room_attachments_id').on(t.attachmentId)],
 );
 
+/**
+ * 256 KiB BLOB chunks for SQLite-backed attachments so files up to 15 MB
+ * stay strictly below Cloudflare Production Durable Object SQLite's 2 MB per-row limit.
+ */
+export const roomAttachmentChunks = sqliteTable('room_attachment_chunks', {
+  storedName: text('stored_name').notNull(),
+  part: integer('part').notNull(),
+  bytes: blob('bytes', { mode: 'buffer' }).notNull(),
+});
+
 export const roomSessions = sqliteTable('room_sessions', {
   memberId: text('member_id').primaryKey(),
   payload: text('payload').notNull(),
@@ -72,6 +82,7 @@ export const roomSchema = {
   roomMembers,
   roomMessages,
   roomAttachments,
+  roomAttachmentChunks,
   roomSessions,
 };
 
@@ -122,6 +133,12 @@ export function ensureRoomSchema(sql) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_room_attachments_id ON room_attachments(attachment_id);
+    CREATE TABLE IF NOT EXISTS room_attachment_chunks (
+      stored_name TEXT NOT NULL,
+      part INTEGER NOT NULL,
+      bytes BLOB NOT NULL,
+      PRIMARY KEY (stored_name, part)
+    );
     CREATE TABLE IF NOT EXISTS room_sessions (
       member_id TEXT PRIMARY KEY,
       payload TEXT NOT NULL,

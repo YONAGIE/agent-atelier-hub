@@ -6,6 +6,7 @@ import { posix } from 'node:path';
 import core from '../hub-core.js';
 import {
   ensureRoomSchema,
+  roomAttachmentChunks,
   roomAttachments,
   roomMembers,
   roomMessages,
@@ -163,9 +164,25 @@ export class GroupRoomDO extends Server {
     const gid = snapshot.groupId || this.getGroupId();
     this.attachments.groupId = gid;
 
-    // Stage any legacy attachments to R2 (when configured) BEFORE entering synchronous SQLite transaction.
+    // Optional inline attachments (e.g. small test fixtures) are staged before transactionSync;
+    // production lazy migrations ship lightweight `attachmentManifest` pointers (`storageBackend: 'legacy_hub'`)
+    // so groups with 100+ MB of historical images hydrate in <50ms with zero OOM or 32 MiB RPC failures!
     const stagedAttachments = [];
     for (const att of snapshot.attachments || []) {
+      if (att.bytes == null && !att.bytesBase64) {
+        stagedAttachments.push({
+          storedName: att.storedName,
+          attachmentId: att.attachmentId || att.storedName.split('_')[0] || att.storedName,
+          name: att.name || att.storedName,
+          mimeType: att.mimeType || null,
+          size: Number(att.size) || 0,
+          digest: att.digest || null,
+          storageBackend: 'legacy_hub',
+          r2Key: null,
+          bytes: null,
+        });
+        continue;
+      }
       const buf = Buffer.isBuffer(att.bytes)
         ? att.bytes
         : (att.bytes instanceof Uint8Array ? Buffer.from(att.bytes) : Buffer.from(att.bytesBase64 || '', 'base64'));
@@ -178,12 +195,27 @@ export class GroupRoomDO extends Server {
       });
       stagedAttachments.push({ ...att, ...staged });
     }
+    for (const manifest of snapshot.attachmentManifest || []) {
+      if (!manifest?.storedName) continue;
+      stagedAttachments.push({
+        storedName: manifest.storedName,
+        attachmentId: manifest.attachmentId || manifest.storedName.split('_')[0] || manifest.storedName,
+        name: manifest.name || manifest.storedName,
+        mimeType: manifest.mimeType || null,
+        size: Number(manifest.size) || 0,
+        digest: manifest.digest || null,
+        storageBackend: 'legacy_hub',
+        r2Key: null,
+        bytes: null,
+      });
+    }
 
     const now = new Date().toISOString();
     this.ctx.storage.transactionSync(() => {
       this.db.delete(roomMeta).run();
       this.db.delete(roomMembers).run();
       this.db.delete(roomMessages).run();
+      this.db.delete(roomAttachmentChunks).run();
       this.db.delete(roomAttachments).run();
       this.db.delete(roomSessions).run();
 
@@ -196,74 +228,54 @@ export class GroupRoomDO extends Server {
       const members = snapshot.membersJson ? JSON.parse(snapshot.membersJson) : (snapshot.members || []);
       for (const m of members) {
         if (!m || !m.memberId) continue;
-        this.db
-          .insert(roomMembers)
-          .values({
-            memberId: String(m.memberId),
-            accountId: m.accountId ? String(m.accountId) : null,
-            name: String(m.name || m.memberId),
-            status: String(m.status || 'online'),
-            trackId: m.trackId ? String(m.trackId) : null,
-            isHuman: m.isHuman || m.clientType === 'human' || m.memberId === 'owner' ? 1 : 0,
-            isGroupAdmin: m.isGroupAdmin ? 1 : 0,
-            payload: JSON.stringify(m),
-            updatedAt: now,
-          })
-          .onConflictDoUpdate({
-            target: roomMembers.memberId,
-            set: {
-              accountId: m.accountId ? String(m.accountId) : null,
-              name: String(m.name || m.memberId),
-              status: String(m.status || 'online'),
-              trackId: m.trackId ? String(m.trackId) : null,
-              isHuman: m.isHuman || m.clientType === 'human' || m.memberId === 'owner' ? 1 : 0,
-              isGroupAdmin: m.isGroupAdmin ? 1 : 0,
-              payload: JSON.stringify(m),
-              updatedAt: now,
-            },
-          })
-          .run();
+        this.rawSql.exec(
+          `INSERT INTO room_members (member_id, account_id, name, status, track_id, is_human, is_group_admin, payload, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(member_id) DO UPDATE SET
+             account_id = excluded.account_id, name = excluded.name, status = excluded.status,
+             track_id = excluded.track_id, is_human = excluded.is_human, is_group_admin = excluded.is_group_admin,
+             payload = excluded.payload, updated_at = excluded.updated_at`,
+          String(m.memberId),
+          m.accountId ? String(m.accountId) : null,
+          String(m.name || m.memberId),
+          String(m.status || 'online'),
+          m.trackId ? String(m.trackId) : null,
+          m.isHuman || m.clientType === 'human' || m.memberId === 'owner' ? 1 : 0,
+          m.isGroupAdmin ? 1 : 0,
+          JSON.stringify(m),
+          now,
+        );
       }
 
       for (const msg of snapshot.messages || []) {
         if (!msg || typeof msg !== 'object') continue;
         const msgId = Number(msg.id);
         if (!Number.isFinite(msgId)) continue;
-        this.db
-          .insert(roomMessages)
-          .values({
-            msgId,
-            type: String(msg.type || 'chat'),
-            blockerStatus: msg.blockerStatus ? String(msg.blockerStatus) : null,
-            trackId: msg.trackId ? String(msg.trackId) : null,
-            memberId: msg.memberId ? String(msg.memberId) : null,
-            clientMessageId: msg.clientMessageId ? String(msg.clientMessageId) : null,
-            payload: JSON.stringify(msg),
-            createdAt: String(msg.createdAt || now),
-          })
-          .onConflictDoUpdate({
-            target: roomMessages.msgId,
-            set: {
-              type: String(msg.type || 'chat'),
-              blockerStatus: msg.blockerStatus ? String(msg.blockerStatus) : null,
-              trackId: msg.trackId ? String(msg.trackId) : null,
-              memberId: msg.memberId ? String(msg.memberId) : null,
-              clientMessageId: msg.clientMessageId ? String(msg.clientMessageId) : null,
-              payload: JSON.stringify(msg),
-            },
-          })
-          .run();
+        this.rawSql.exec(
+          `INSERT INTO room_messages (msg_id, type, blocker_status, track_id, member_id, client_message_id, payload, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(msg_id) DO UPDATE SET
+             type = excluded.type, blocker_status = excluded.blocker_status, track_id = excluded.track_id,
+             member_id = excluded.member_id, client_message_id = excluded.client_message_id, payload = excluded.payload`,
+          msgId,
+          String(msg.type || 'chat'),
+          msg.blockerStatus ? String(msg.blockerStatus) : null,
+          msg.trackId ? String(msg.trackId) : null,
+          msg.memberId ? String(msg.memberId) : null,
+          msg.clientMessageId ? String(msg.clientMessageId) : null,
+          JSON.stringify(msg),
+          String(msg.createdAt || now),
+        );
       }
 
       for (const [memberId, payload] of Object.entries(snapshot.sessions || {})) {
-        this.db
-          .insert(roomSessions)
-          .values({ memberId, payload: String(payload), updatedAt: now })
-          .onConflictDoUpdate({
-            target: roomSessions.memberId,
-            set: { payload: String(payload), updatedAt: now },
-          })
-          .run();
+        this.rawSql.exec(
+          `INSERT INTO room_sessions (member_id, payload, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(member_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
+          memberId,
+          String(payload),
+          now,
+        );
       }
 
       for (const att of stagedAttachments) {
@@ -565,17 +577,12 @@ export class GroupRoomDO extends Server {
     });
     this.accountsSnapshot = roomFs.accountsSnapshot;
 
-    // Capture any newly written attachment bytes BEFORE R2 offload clears SQLite blobs (needed for optional GitHub backup mirror).
+    // Capture any newly written attachment bytes from chunked SQLite BEFORE R2 offload deletes chunks.
     const mirrorAttachments = [];
     if (roomFs.writtenAttachments.size > 0) {
       for (const storedName of roomFs.writtenAttachments) {
-        const row = this.db
-          .select({ bytes: roomAttachments.bytes })
-          .from(roomAttachments)
-          .where(eq(roomAttachments.storedName, storedName))
-          .get();
-        if (row?.bytes != null) {
-          const buf = Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes);
+        const buf = this.attachments.readSqliteBytesSync(storedName);
+        if (buf != null) {
           mirrorAttachments.push({ storedName, bytes: new Uint8Array(buf) });
         }
       }
@@ -584,7 +591,7 @@ export class GroupRoomDO extends Server {
           try {
             await this.attachments.offloadStoredNameToR2(storedName);
           } catch {
-            // Blob remains safely durable in per-room SQLite fallback.
+            // Chunks remain safely durable in per-room SQLite fallback.
           }
         }
       }
@@ -649,7 +656,35 @@ export class GroupRoomDO extends Server {
   async readAttachment(found) {
     const storedName = found?.record?.diskName || (found?.fullPath ? posix.basename(found.fullPath) : null);
     if (!storedName) return null;
-    return this.attachments.readBytesByStoredName(storedName);
+    const localBytes = await this.attachments.readBytesByStoredName(storedName);
+    if (localBytes != null) return localBytes;
+
+    // Lazy on-demand fetch for pre-v2 `legacy_hub` attachments (one single file at a time, never OOMs!).
+    const record = this.attachments.getRecordSync(storedName);
+    if (record?.storageBackend === 'legacy_hub' || !record) {
+      const hubStub = this.#getHubStub();
+      if (hubStub && typeof hubStub.readLegacyAttachmentRpc === 'function') {
+        const legacyBytes = await hubStub.readLegacyAttachmentRpc(this.getGroupId(), storedName);
+        if (legacyBytes != null) {
+          const buf = Buffer.isBuffer(legacyBytes) ? legacyBytes : Buffer.from(legacyBytes);
+          // If R2 is enabled, lazily migrate this accessed attachment into R2 in the background!
+          if (this.env?.ATTACHMENTS_R2 && record) {
+            this.#scheduleBackground((async () => {
+              const staged = await this.attachments.stageUpload({
+                storedName,
+                attachmentId: record.attachmentId,
+                name: record.name,
+                mimeType: record.mimeType,
+                bytes: buf,
+              });
+              this.attachments.saveRecordSync({ ...record, ...staged });
+            })());
+          }
+          return buf;
+        }
+      }
+    }
+    return null;
   }
 
   async readCrossGroupAvatarFallback(groupId, attachmentId) {

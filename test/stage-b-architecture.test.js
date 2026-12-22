@@ -124,9 +124,23 @@ function createDoSqlAdapter(db) {
       };
     }
     const stmt = db.prepare(trimmed);
+    const CLOUDFLARE_DO_MAX_ROW_BYTES = 2 * 1024 * 1024;
     const bound = params.map((p) => {
-      if (p instanceof ArrayBuffer) return new Uint8Array(p);
-      if (ArrayBuffer.isView(p) && !(p instanceof Uint8Array)) return new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      if (p instanceof ArrayBuffer) {
+        if (p.byteLength > CLOUDFLARE_DO_MAX_ROW_BYTES) {
+          throw new Error(`SQLITE_TOOBIG: BLOB parameter ${p.byteLength} exceeds Cloudflare DO 2MB row limit`);
+        }
+        return new Uint8Array(p);
+      }
+      if (ArrayBuffer.isView(p)) {
+        if (p.byteLength > CLOUDFLARE_DO_MAX_ROW_BYTES) {
+          throw new Error(`SQLITE_TOOBIG: BLOB parameter ${p.byteLength} exceeds Cloudflare DO 2MB row limit`);
+        }
+        return p instanceof Uint8Array ? p : new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      }
+      if (typeof p === 'string' && Buffer.byteLength(p, 'utf8') > CLOUDFLARE_DO_MAX_ROW_BYTES) {
+        throw new Error(`SQLITE_TOOBIG: TEXT parameter exceeds Cloudflare DO 2MB row limit`);
+      }
       if (p === undefined) return null;
       return p;
     });
@@ -467,11 +481,13 @@ test('Split-plane Worker: zero-downtime lazy migration, PartyServer room WS isol
   assert.equal(legacyDetail.messages.some((m) => m.content === '升级前已有的历史消息'), true, 'All existing legacy messages must survive lazy migration');
   assert.equal(groupNs.instances.has('grp_legacy'), true, 'GroupRoomDO must now serve grp_legacy');
 
-  // Legacy attachment migrated seamlessly to R2 and readable over HTTP
+  // Legacy attachment stays readable lazily on demand AND migrates to R2 in background when R2 is bound!
+  assert.equal(r2.store.size, 0, 'Lazy hydration must NOT eagerly transfer attachment binaries');
   const legacyAttRes = await callWorker(`/api/groups/grp_legacy/attachments/${encodeURIComponent(legacyAttId)}`, { headers: authHeaders });
   assert.equal(legacyAttRes.status, 200);
   assert.deepEqual(Buffer.from(await legacyAttRes.arrayBuffer()), legacyPng);
-  assert.equal(r2.store.size, 1, 'Legacy attachment should offload to R2 during lazy hydration');
+  await groupNs.flushAllWaitUntil();
+  assert.equal(r2.store.size, 1, 'Accessed legacy attachment should lazily offload to R2 in background');
 
   // 6. Verify 60s RAM auth cache inside GroupRoomDO avoids repeated HubRoomDO RPC hops
   let verifyCalls = 0;
@@ -596,4 +612,83 @@ test('Split-plane Worker: zero-downtime lazy migration, PartyServer room WS isol
   assert.equal(r2.store.size, 0, 'Dissolving group must purge its R2 attachments');
   const afterDissolveGet = await callWorker('/api/groups/grp_legacy?lite=1', { headers: reAuth });
   assert.equal(afterDissolveGet.status, 404);
+});
+
+// ===== Test 3: Production-Scale Regression (Chinese Group ID + >2MB Legacy & New Attachments under Strict 2MB DO SQLite Row Guard) =====
+
+test('Production regression: Chinese group ID + 3.5MB legacy & uploaded attachments stay under Cloudflare DO 2MB row limit without R2', async () => {
+  const workerMod = await importEsm('src/worker.js');
+  const { HubRoomDO, GroupRoomDO } = workerMod;
+  const worker = workerMod.default;
+
+  let env;
+  const hubNs = createNamespace(HubRoomDO, () => env);
+  const groupNs = createNamespace(GroupRoomDO, () => env);
+  env = {
+    HUB_SERVICE_NAME: 'agent-group-hub',
+    OWNER_PASSCODE: 'prod-reg-secret',
+    HUB_LOCAL_TEST: '1',
+    HUB_DO: hubNs,
+    GROUP_DO: groupNs,
+    // Explicitly NO ATTACHMENTS_R2 -> exercises chunked 256 KiB per-room SQLite fallback!
+    ASSETS: { fetch: async () => new Response('static', { status: 200 }) },
+  };
+
+  const ORIGIN = 'https://prod.example.test';
+  const callWorker = (reqPath, init = {}) => worker.fetch(new Request(`${ORIGIN}${reqPath}`, init), env);
+
+  const login = await (await callWorker('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode: env.OWNER_PASSCODE }),
+  })).json();
+  const authHeaders = { Authorization: `Bearer ${login.token}` };
+
+  // Seed a legacy group with a Chinese ID and a 3.5 MB (> 2 MB Cloudflare DO row limit!) attachment in HubRoomDO v1
+  const bigLegacy = Buffer.alloc(3.5 * 1024 * 1024, 0x5a);
+  const groupId = '哈基米大群回归';
+  let legacyAttId;
+  await hubNs.getByName('global').run((hub) => {
+    hub.createGroup({ id: groupId, name: '哈基米大群回归', tracks: [{ title: '主线一' }] });
+    const att = hub.addAttachment(groupId, {
+      name: 'huge-legacy.bin',
+      mimeType: 'application/octet-stream',
+      base64Data: bigLegacy.toString('base64'),
+      uploadedBy: '群主',
+    });
+    legacyAttId = att.id;
+    hub.sendMessage(groupId, { memberId: 'owner', type: 'chat', content: '3.5MB 存量附件测试', attachmentIds: [legacyAttId] });
+  });
+
+  // 1. Export snapshot ships ZERO binary bytes (only attachmentManifest metadata)
+  const snap = await hubNs.getByName('global').exportGroupSnapshot(groupId);
+  assert.equal(snap.attachments, undefined);
+  assert.equal(snap.attachmentManifest.length, 1);
+  assert.equal(snap.attachmentManifest[0].bytes, undefined);
+
+  // 2. First GET on Chinese group ID hydrates cleanly under strict 2MB SQLite row guard!
+  const getRes = await callWorker(`/api/groups/${encodeURIComponent(groupId)}?lite=1`, { headers: authHeaders });
+  assert.equal(getRes.status, 200);
+  const detail = await getRes.json();
+  assert.equal(detail.meta.id, groupId);
+  assert.equal(detail.messages.some((m) => m.content === '3.5MB 存量附件测试'), true);
+
+  // 3. Downloading the 3.5MB legacy attachment fetches lazily on demand and matches byte-for-byte
+  const dlLegacy = await callWorker(`/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(legacyAttId)}`, { headers: authHeaders });
+  assert.equal(dlLegacy.status, 200);
+  assert.deepEqual(Buffer.from(await dlLegacy.arrayBuffer()), bigLegacy);
+
+  // 4. Uploading a brand-new 3.5MB attachment into GroupRoomDO without R2 chunks cleanly into 256 KiB rows!
+  const bigFresh = Buffer.alloc(3.5 * 1024 * 1024, 0x3c);
+  const upRes = await callWorker(`/api/groups/${encodeURIComponent(groupId)}/attachments`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'fresh-3.5mb.bin', mimeType: 'application/octet-stream', base64Data: bigFresh.toString('base64') }),
+  });
+  assert.equal(upRes.status, 201);
+  const { attachment: freshAtt } = await upRes.json();
+
+  const dlFresh = await callWorker(`/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(freshAtt.id)}`, { headers: authHeaders });
+  assert.equal(dlFresh.status, 200);
+  assert.deepEqual(Buffer.from(await dlFresh.arrayBuffer()), bigFresh);
 });

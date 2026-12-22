@@ -522,5 +522,6 @@ export function formatRouteError(error) {
   if (/权限拒绝|主线互斥/.test(message)) return json(403, { error: message });
   if (/不存在|未加入/.test(message)) return json(404, { error: message });
   if (/^[\u4e00-\u9fa5]/.test(message)) return json(400, { error: message });
+  console.error('[Hub 500]', error?.stack || error?.message || error);
   return json(500, { error: '服务器暂时无法处理请求' });
 }

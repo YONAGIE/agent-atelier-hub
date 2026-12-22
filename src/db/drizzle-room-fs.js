@@ -2,12 +2,14 @@ import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, gt, lt, lte, sql } from 'drizzle-orm';
 import {
+  roomAttachmentChunks,
   roomAttachments,
   roomMembers,
   roomMessages,
   roomMeta,
   roomSessions,
 } from './room-schema.js';
+import { ATTACHMENT_CHUNK_BYTES } from '../storage/attachments.js';
 
 const GROUP_PREFIX_RE = /^data\/groups\/([^/]+)(?:\/(.*))?$/;
 
@@ -215,12 +217,28 @@ export class DrizzleRoomFs {
       str = row ? row.payload : null;
     } else if (r.kind === 'attachment') {
       const row = this.db
-        .select({ bytes: roomAttachments.bytes })
+        .select({ bytes: roomAttachments.bytes, size: roomAttachments.size, storageBackend: roomAttachments.storageBackend })
         .from(roomAttachments)
         .where(eq(roomAttachments.storedName, r.storedName))
         .get();
-      if (!row || row.bytes == null) throw new Error('存储文件不存在');
-      buf = Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes);
+      if (!row) throw new Error('存储文件不存在');
+      if (row.bytes != null) {
+        buf = Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes);
+      } else {
+        const chunks = this.db
+          .select({ bytes: roomAttachmentChunks.bytes })
+          .from(roomAttachmentChunks)
+          .where(eq(roomAttachmentChunks.storedName, r.storedName))
+          .orderBy(asc(roomAttachmentChunks.part))
+          .all();
+        if (chunks.length > 0) {
+          buf = Buffer.concat(chunks.map((c) => (Buffer.isBuffer(c.bytes) ? c.bytes : Buffer.from(c.bytes))));
+        } else if (row.storageBackend === 'sqlite' && row.size === 0) {
+          buf = Buffer.alloc(0);
+        } else {
+          throw new Error('存储文件不存在');
+        }
+      }
     }
 
     if (buf === null && str === null) throw new Error('存储文件不存在');
@@ -315,6 +333,7 @@ export class DrizzleRoomFs {
       const digest = staged?.digest || createHash('sha256').update(buf).digest('hex');
       const now = new Date().toISOString();
       const attId = staged?.attachmentId || r.storedName.split('_')[0] || r.storedName;
+      const backend = staged?.storageBackend || 'sqlite';
       const record = {
         storedName: r.storedName,
         attachmentId: String(attId),
@@ -322,9 +341,9 @@ export class DrizzleRoomFs {
         mimeType: staged?.mimeType || null,
         size: staged?.size ?? buf.byteLength,
         digest,
-        storageBackend: staged?.storageBackend || 'sqlite',
+        storageBackend: backend,
         r2Key: staged?.r2Key || null,
-        bytes: staged?.storageBackend === 'r2' ? null : buf,
+        bytes: null, // Stored in 256 KiB room_attachment_chunks to respect DO SQLite 2 MB row limit
         createdAt: now,
       };
       this.db
@@ -340,11 +359,26 @@ export class DrizzleRoomFs {
             digest: record.digest,
             storageBackend: record.storageBackend,
             r2Key: record.r2Key,
-            bytes: record.bytes,
+            bytes: null,
             createdAt: record.createdAt,
           },
         })
         .run();
+      this.db.delete(roomAttachmentChunks).where(eq(roomAttachmentChunks.storedName, r.storedName)).run();
+      if (backend === 'sqlite' && buf.byteLength > 0) {
+        for (let offset = 0, part = 0; offset < buf.byteLength; offset += ATTACHMENT_CHUNK_BYTES, part += 1) {
+          const slice = buf.subarray(offset, offset + ATTACHMENT_CHUNK_BYTES);
+          const ab = slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+          this.db
+            .insert(roomAttachmentChunks)
+            .values({
+              storedName: r.storedName,
+              part,
+              bytes: ab,
+            })
+            .run();
+        }
+      }
       this.writtenAttachments.add(r.storedName);
       this.#markChanged(r.key);
       return;
@@ -362,6 +396,7 @@ export class DrizzleRoomFs {
       this.db.delete(roomMeta).run();
       this.db.delete(roomMembers).run();
       this.db.delete(roomMessages).run();
+      this.db.delete(roomAttachmentChunks).run();
       this.db.delete(roomAttachments).run();
       this.db.delete(roomSessions).run();
       this.#markChanged(r.key);
@@ -369,6 +404,7 @@ export class DrizzleRoomFs {
       this.db.delete(roomSessions).where(eq(roomSessions.memberId, r.memberId)).run();
       this.#markChanged(r.key);
     } else if (r.kind === 'attachment') {
+      this.db.delete(roomAttachmentChunks).where(eq(roomAttachmentChunks.storedName, r.storedName)).run();
       this.db.delete(roomAttachments).where(eq(roomAttachments.storedName, r.storedName)).run();
       this.#markChanged(r.key);
     }

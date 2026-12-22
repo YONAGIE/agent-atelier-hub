@@ -1,14 +1,22 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { eq } from 'drizzle-orm';
-import { roomAttachments } from '../db/room-schema.js';
+import { asc, eq } from 'drizzle-orm';
+import { roomAttachmentChunks, roomAttachments } from '../db/room-schema.js';
+
+export const ATTACHMENT_CHUNK_BYTES = 256 * 1024;
+
+function toExactArrayBuffer(buf) {
+  const u8 = buf instanceof Uint8Array ? buf : Buffer.from(buf);
+  return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+}
 
 /**
- * R2-first attachment storage adapter with seamless per-group Drizzle SQLite fallback.
- * - When Cloudflare R2 binding (`env.ATTACHMENTS_R2`) is configured: streams binary payloads directly
- *   to/from R2 (`groups/<groupId>/attachments/<storedName>`) and stores only metadata in SQLite.
- * - When R2 is not yet enabled on the Cloudflare account: stores binary payloads inside each group's
- *   isolated `GroupRoomDO` SQLite `room_attachments` table (never bloating global DO storage).
+ * R2-first attachment storage adapter with 256 KiB chunked per-group Drizzle SQLite fallback.
+ * - `r2`: binary payloads live in Cloudflare R2 (`groups/<groupId>/attachments/<storedName>`), metadata in SQLite.
+ * - `sqlite`: binary payloads live in `room_attachment_chunks` (256 KiB slices, staying safely below
+ *   Cloudflare Production DO SQLite's 2 MB per-row limit for files up to 15 MB).
+ * - `legacy_hub`: lightweight manifest pointer for pre-v2 attachments still stored in `HubRoomDO`;
+ *   fetched lazily one file at a time on demand (zero OOM / RPC explosion on large groups).
  */
 export class RoomAttachmentStore {
   constructor({ db, r2Bucket = null, groupId }) {
@@ -25,10 +33,6 @@ export class RoomAttachmentStore {
     return `groups/${this.groupId}/attachments/${storedName}`;
   }
 
-  /**
-   * Async upload to R2 (when configured) BEFORE entering synchronous SQLite transaction.
-   * Returns an offload descriptor `{ storageBackend, r2Key, digest, size }` to persist in Drizzle.
-   */
   async stageUpload({ storedName, attachmentId, name, mimeType, bytes }) {
     const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
     const digest = createHash('sha256').update(buf).digest('hex');
@@ -64,20 +68,25 @@ export class RoomAttachmentStore {
   }
 
   /**
-   * Synchronously records attachment metadata (and bytes if SQLite fallback) via Drizzle ORM.
+   * Synchronously records attachment metadata + chunked BLOB rows (<=256 KiB per row) via Drizzle ORM.
    */
   saveRecordSync({ storedName, attachmentId, name, mimeType, size, digest, storageBackend, r2Key, bytes }) {
     const now = new Date().toISOString();
+    const backend = storageBackend || 'sqlite';
+    const buf = backend === 'sqlite' && bytes != null
+      ? (Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes))
+      : null;
+
     const row = {
       storedName,
       attachmentId: String(attachmentId || storedName.split('_')[0] || storedName),
       name: String(name || storedName),
       mimeType: mimeType ? String(mimeType) : null,
-      size: Number(size) || 0,
+      size: Number(size) || (buf ? buf.byteLength : 0),
       digest: digest || null,
-      storageBackend: storageBackend || 'sqlite',
+      storageBackend: backend,
       r2Key: r2Key || null,
-      bytes: storageBackend === 'r2' ? null : (bytes ? Buffer.from(bytes) : Buffer.alloc(0)),
+      bytes: null, // Binary payload always lives in R2, legacy_hub, or 256 KiB room_attachment_chunks
       createdAt: now,
     };
     this.db
@@ -93,23 +102,57 @@ export class RoomAttachmentStore {
           digest: row.digest,
           storageBackend: row.storageBackend,
           r2Key: row.r2Key,
-          bytes: row.bytes,
+          bytes: null,
           createdAt: row.createdAt,
         },
       })
       .run();
+
+    this.db.delete(roomAttachmentChunks).where(eq(roomAttachmentChunks.storedName, storedName)).run();
+    if (backend === 'sqlite' && buf && buf.byteLength > 0) {
+      for (let offset = 0, part = 0; offset < buf.byteLength; offset += ATTACHMENT_CHUNK_BYTES, part += 1) {
+        const slice = buf.subarray(offset, offset + ATTACHMENT_CHUNK_BYTES);
+        this.db
+          .insert(roomAttachmentChunks)
+          .values({
+            storedName,
+            part,
+            bytes: toExactArrayBuffer(slice),
+          })
+          .run();
+      }
+    }
     return row;
   }
 
-  /**
-   * Async binary read: automatically routes R2-backed attachments to R2 and SQLite-backed ones to Drizzle.
-   */
-  async readBytesByStoredName(storedName) {
-    const row = this.db
+  getRecordSync(storedName) {
+    return this.db
       .select()
       .from(roomAttachments)
       .where(eq(roomAttachments.storedName, storedName))
-      .get();
+      .get() || null;
+  }
+
+  readSqliteBytesSync(storedName) {
+    const row = this.getRecordSync(storedName);
+    if (!row) return null;
+    if (row.bytes != null) {
+      return Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes);
+    }
+    const chunks = this.db
+      .select({ bytes: roomAttachmentChunks.bytes })
+      .from(roomAttachmentChunks)
+      .where(eq(roomAttachmentChunks.storedName, storedName))
+      .orderBy(asc(roomAttachmentChunks.part))
+      .all();
+    if (chunks.length === 0) {
+      return row.storageBackend === 'sqlite' && row.size === 0 ? Buffer.alloc(0) : null;
+    }
+    return Buffer.concat(chunks.map((c) => (Buffer.isBuffer(c.bytes) ? c.bytes : Buffer.from(c.bytes))));
+  }
+
+  async readBytesByStoredName(storedName) {
+    const row = this.getRecordSync(storedName);
     if (!row) return null;
     if (row.storageBackend === 'r2' && row.r2Key && this.r2Bucket) {
       const obj = await this.r2Bucket.get(row.r2Key);
@@ -117,10 +160,10 @@ export class RoomAttachmentStore {
       const ab = await obj.arrayBuffer();
       return Buffer.from(ab);
     }
-    if (row.bytes != null) {
-      return Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes);
+    if (row.storageBackend === 'legacy_hub') {
+      return null; // Caller fetches lazily on demand from HubRoomDO
     }
-    return null;
+    return this.readSqliteBytesSync(storedName);
   }
 
   async readBytesByAttachmentId(attachmentId) {
@@ -130,32 +173,19 @@ export class RoomAttachmentStore {
       .where(eq(roomAttachments.attachmentId, attachmentId))
       .get();
     if (!row) return null;
-    if (row.storageBackend === 'r2' && row.r2Key && this.r2Bucket) {
-      const obj = await this.r2Bucket.get(row.r2Key);
-      if (!obj) return null;
-      const ab = await obj.arrayBuffer();
-      return Buffer.from(ab);
-    }
-    if (row.bytes != null) {
-      return Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes);
-    }
-    return null;
+    return this.readBytesByStoredName(row.storedName);
   }
 
   /**
    * Post-commit R2 offload for attachments written synchronously via `hub-core.js` (`addAttachment`).
-   * Safely uploads to R2 if configured and then nulls `room_attachments.bytes` in SQLite to keep DO lean.
-   * If R2 is unavailable or errors transiently, the blob stays safely durable in SQLite fallback.
+   * Safely uploads to R2 if configured and then deletes SQLite chunks to keep DO storage lean.
    */
   async offloadStoredNameToR2(storedName) {
     if (!this.r2Bucket || !storedName) return false;
-    const row = this.db
-      .select()
-      .from(roomAttachments)
-      .where(eq(roomAttachments.storedName, storedName))
-      .get();
-    if (!row || row.storageBackend === 'r2' || row.bytes == null) return false;
-    const buf = Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes);
+    const row = this.getRecordSync(storedName);
+    if (!row || row.storageBackend === 'r2' || row.storageBackend === 'legacy_hub') return false;
+    const buf = this.readSqliteBytesSync(storedName);
+    if (buf == null) return false;
     const r2Key = this.r2KeyFor(storedName);
     await this.r2Bucket.put(r2Key, buf, {
       httpMetadata: {
@@ -177,6 +207,7 @@ export class RoomAttachmentStore {
       })
       .where(eq(roomAttachments.storedName, storedName))
       .run();
+    this.db.delete(roomAttachmentChunks).where(eq(roomAttachmentChunks.storedName, storedName)).run();
     return true;
   }
 
@@ -199,6 +230,7 @@ export class RoomAttachmentStore {
         /* ignore cleanup failure */
       }
     }
+    this.db.delete(roomAttachmentChunks).run();
     this.db.delete(roomAttachments).run();
   }
 }
