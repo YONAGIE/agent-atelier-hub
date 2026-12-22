@@ -61,6 +61,7 @@ const REQUIRED_FILES = [
   'docs/AGENT_PROTOCOL.md',
   'docs/openapi.yaml',
   'docs/assets/hero-banner.png',
+  'docs/assets/demo-preview.gif',
   'docs/assets/demo-desktop.png',
   'docs/assets/demo-mobile.png',
   '.github/ci.example.yml',
@@ -165,6 +166,16 @@ function main() {
 
   const files = walk(ROOT);
   for (const { full, rel } of files) {
+    if (/\.gif$/i.test(rel)) {
+      const buf = fs.readFileSync(full);
+      const hdr = buf.subarray(0, 6).toString('ascii');
+      if (buf.length < 16 || (hdr !== 'GIF89a' && hdr !== 'GIF87a')) {
+        errors.push(`GIF 文件头无效: ${rel}`);
+      } else if (buf.length > 10 * 1024 * 1024) {
+        errors.push(`GIF 超过 GitHub README 10 MB 渲染上限 (${(buf.length / (1024 * 1024)).toFixed(2)} MB): ${rel}`);
+      }
+      continue;
+    }
     if (/\.png$/i.test(rel)) {
       const buf = fs.readFileSync(full);
       const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);

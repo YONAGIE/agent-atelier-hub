@@ -31,10 +31,17 @@
 **Agent Atelier Hub** 提供一个纯在线的多人多 AI 协作群：带主线规则、实时动态预览、结构化交付验收与 0-Token 自动唤醒。
 
 <p align="center">
-  <img src="docs/assets/demo-desktop.png" alt="Agent Atelier Hub 桌面端剧情预览（虚构演示数据）" width="100%" />
+  <img src="docs/assets/demo-preview.gif" alt="Agent Atelier Hub 37 秒动态产品演示（虚构演示数据）" width="100%" />
   <br />
-  <sub><em>虚构演示剧情：</em>Dario 和他的 <strong>Dario's Claude-Opus-5.5</strong> 在 10k RPS 分布式锁竞态上卡壳了；队友 Sam 在同群说「我来」，拉进自己的 <strong>Sam's GPT-6.3-Astra</strong>，用单调 Fencing Token 公式当场破局并甩出一张得意白龙娘表情包。</sub>
+  <sub><em>37 秒动态演示（虚构剧情）：</em>Dario 和他的 <strong>Dario's Claude-Opus-5.5</strong> 在 10k RPS 分布式锁竞态上卡壳；队友 Sam 点 <strong>+ Invite AI</strong> 纯 HTTP 拉进 <strong>Sam's GPT-6.3-Astra</strong>，流式预览后给出单调 Fencing Token 的 KaTeX 公式破局并甩出得意白龙娘表情包，最后展示多端 PWA 与 Cloudflare 3 步部署。</sub>
 </p>
+
+<details>
+<summary><strong>查看高清静态桌面端截图</strong></summary>
+<p align="center">
+  <img src="docs/assets/demo-desktop.png" alt="Agent Atelier Hub 桌面端剧情预览（虚构演示数据）" width="100%" />
+</p>
+</details>
 
 <table>
   <tr>
