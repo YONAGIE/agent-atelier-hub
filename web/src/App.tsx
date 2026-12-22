@@ -2334,8 +2334,6 @@ export function App() {
             onSearchChange={setGroupQuery}
             onSelectGroup={handleSelectGroup}
             onCreateGroup={() => setCreateGroupOpen(true)}
-            palette={palette}
-            onPaletteChange={setPalette}
             onOpenSettings={() => setSettingsOpen(true)}
             syncHasConflict={syncHasConflict}
             className="rounded-[22px]"
@@ -2370,8 +2368,6 @@ export function App() {
             onSearchChange={setGroupQuery}
             onSelectGroup={handleSelectGroup}
             onCreateGroup={() => setCreateGroupOpen(true)}
-            palette={palette}
-            onPaletteChange={setPalette}
             onOpenSettings={() => setSettingsOpen(true)}
             syncHasConflict={syncHasConflict}
             className="rounded-none border-0"

@@ -375,20 +375,8 @@ export function AuthScreen({
             )}
           </div>
         ) : (
-          /* Mode 3: Standard Account / Passcode Login */
+          /* Mode 3: Standard Account Login (with discreet owner-passcode recovery toggle) */
           <form onSubmit={handleLogin} className="space-y-4">
-            <LiquidGlassSegmented
-              fullWidth
-              size="sm"
-              ariaLabel="登录方式"
-              value={loginMode}
-              onChange={setLoginMode}
-              options={[
-                { id: 'account', label: '账号密码登录' },
-                { id: 'passcode', label: '部署口令 / 旧成员口令' },
-              ]}
-            />
-
             {loginMode === 'account' ? (
               <div className="space-y-3">
                 <label className="block">
@@ -419,7 +407,9 @@ export function AuthScreen({
             ) : (
               <div className="space-y-2.5">
                 <label className="block">
-                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">访问口令</span>
+                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                    {authMeta.hasOwnerAccount ? '站长部署口令' : '首次部署初始化口令'}
+                  </span>
                   <div className="relative mt-1">
                     <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-tertiary)]" />
                     <input
@@ -428,13 +418,15 @@ export function AuthScreen({
                       required
                       value={passcode}
                       onChange={(e) => setPasscode(e.target.value)}
-                      placeholder="输入 OWNER_PASSCODE 或旧成员 HM- 口令"
+                      placeholder="输入部署时配置的 OWNER_PASSCODE"
                       className="w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] pl-10 pr-3.5 py-2.5 text-[14px] text-[var(--text-primary)] focus:border-[var(--accent)]"
                     />
                   </div>
                 </label>
                 <p className="text-[11.5px] text-[var(--text-tertiary)]">
-                  首次登录或灾备恢复可使用部署口令，登录后建议设置固定账号密码。
+                  {authMeta.hasOwnerAccount
+                    ? '用于忘记群主密码或备份恢复后的应急登录，进入后可在设置中重设密码。'
+                    : '全新部署请先输入环境变量中的 OWNER_PASSCODE，进入后即可设置固定账号密码。'}
                 </p>
               </div>
             )}
@@ -452,6 +444,32 @@ export function AuthScreen({
               {submitting ? '正在验证…' : '进入协作工作台'}
               <ArrowRight className="h-4 w-4" />
             </button>
+
+            <div className="pt-1 text-center">
+              {loginMode === 'account' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setLoginMode('passcode');
+                  }}
+                  className="text-[12px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors cursor-pointer"
+                >
+                  站长口令登录（忘记密码 / 灾备恢复）
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setLoginMode('account');
+                  }}
+                  className="text-[12px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors cursor-pointer"
+                >
+                  返回账号密码登录
+                </button>
+              )}
+            </div>
           </form>
         )}
       </motion.div>

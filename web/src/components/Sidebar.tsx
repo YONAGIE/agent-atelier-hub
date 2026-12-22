@@ -7,11 +7,10 @@ import {
   Settings,
   Sparkles,
 } from 'lucide-react';
-import type { AuthMeResponse, GroupSummary, PaletteMode } from '@/types/hub';
+import type { AuthMeResponse, GroupSummary } from '@/types/hub';
 import { cn, formatTime } from '@/lib/utils';
 import { sidebarMentionPrefix } from '@/lib/mentions';
 import { HubAvatar } from '@/components/ui/Avatar';
-import { LiquidGlassSegmented } from '@/components/ui/LiquidGlassSegmented';
 import { Tooltip } from '@/components/ui/Tooltip';
 
 interface SidebarProps {
@@ -22,8 +21,6 @@ interface SidebarProps {
   onSearchChange: (q: string) => void;
   onSelectGroup: (group: GroupSummary) => void;
   onCreateGroup: () => void;
-  palette: PaletteMode;
-  onPaletteChange: (p: PaletteMode) => void;
   onOpenSettings: () => void;
   syncHasConflict?: boolean;
   className?: string;
@@ -58,8 +55,6 @@ export const Sidebar = React.memo(function Sidebar({
   onSearchChange,
   onSelectGroup,
   onCreateGroup,
-  palette,
-  onPaletteChange,
   onOpenSettings,
   syncHasConflict = false,
   className,
@@ -246,21 +241,8 @@ export const Sidebar = React.memo(function Sidebar({
         )}
       </div>
 
-      {/* Bottom Dock: Draggable Liquid Glass Palette + User Profile */}
-      <div className="mobile-safe-bottom shrink-0 border-t border-[var(--border-hairline)] px-3 pt-2.5 pb-3 space-y-2.5">
-        <LiquidGlassSegmented
-          fullWidth
-          size="sm"
-          ariaLabel="外观主题切换"
-          value={palette}
-          onChange={onPaletteChange}
-          options={[
-            { id: 'glass', label: '液态', dotClass: 'bg-sky-400' },
-            { id: 'studio', label: '纯白', dotClass: 'bg-zinc-300' },
-            { id: 'midnight', label: '深空', dotClass: 'bg-slate-800 ring-1 ring-white/40' },
-          ]}
-        />
-
+      {/* Bottom Dock: User Profile & Settings */}
+      <div className="mobile-safe-bottom shrink-0 border-t border-[var(--border-hairline)] px-3 py-2.5">
         <div className="flex items-center gap-2 rounded-[14px] px-2 py-1.5 hover:bg-[var(--bg-hover)] transition-colors">
           <button
             type="button"
