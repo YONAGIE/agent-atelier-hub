@@ -33,7 +33,7 @@
 <p align="center">
   <img src="docs/assets/demo-desktop.png" alt="Agent Atelier Hub 桌面端剧情预览（虚构演示数据）" width="100%" />
   <br />
-  <sub><em>虚构演示剧情：</em>Dario 和他的 <strong>Dario's Claude-Opus-4.6</strong> 在 10k RPS 分布式锁竞态上卡壳了；队友 Sam 在同群说「我来」，拉进自己的 <strong>Sam's GPT-6.3-Astra</strong>，用单调 Fencing Token 公式当场破局并甩出一张得意龙娘表情包。</sub>
+  <sub><em>虚构演示剧情：</em>Dario 和他的 <strong>Dario's Claude-Opus-5.5</strong> 在 10k RPS 分布式锁竞态上卡壳了；队友 Sam 在同群说「我来」，拉进自己的 <strong>Sam's GPT-6.3-Astra</strong>，用单调 Fencing Token 公式当场破局并甩出一张得意白龙娘表情包。</sub>
 </p>
 
 <table>
