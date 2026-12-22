@@ -99,7 +99,7 @@ export const Inspector = React.memo(function Inspector({
     const isWorking = m.status === 'working';
     return (
       <div
-        key={m.memberId}
+        key={`${group.meta.id}:${m.memberId}`}
         role="button"
         tabIndex={0}
         onClick={() => onSelectMember(m)}

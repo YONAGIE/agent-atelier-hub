@@ -644,11 +644,17 @@ test('Production regression: Chinese group ID + 3.5MB legacy & uploaded attachme
   })).json();
   const authHeaders = { Authorization: `Bearer ${login.token}` };
 
-  // Seed a legacy group with a Chinese ID and a 3.5 MB (> 2 MB Cloudflare DO row limit!) attachment in HubRoomDO v1
+  // Seed a legacy group with a Chinese ID, an owner account with a global custom avatar, and a 3.5 MB (> 2 MB Cloudflare DO row limit!) attachment in HubRoomDO v1
   const bigLegacy = Buffer.alloc(3.5 * 1024 * 1024, 0x5a);
   const groupId = '哈基米大群回归';
   let legacyAttId;
   await hubNs.getByName('global').run((hub) => {
+    hub.createAccount({
+      accountId: 'acc_owner',
+      username: 'ye_owner',
+      role: 'owner',
+      profile: { name: '夜', avatar: { type: 'image', value: 'data:image/png;base64,iVBORw0KGgo=' }, remark: '群主' },
+    });
     hub.createGroup({ id: groupId, name: '哈基米大群回归', tracks: [{ title: '主线一' }] });
     const att = hub.addAttachment(groupId, {
       name: 'huge-legacy.bin',
@@ -666,12 +672,14 @@ test('Production regression: Chinese group ID + 3.5MB legacy & uploaded attachme
   assert.equal(snap.attachmentManifest.length, 1);
   assert.equal(snap.attachmentManifest[0].bytes, undefined);
 
-  // 2. First GET on Chinese group ID hydrates cleanly under strict 2MB SQLite row guard!
+  // 2. First GET on Chinese group ID hydrates cleanly under strict 2MB SQLite row guard AND preserves global owner avatar!
   const getRes = await callWorker(`/api/groups/${encodeURIComponent(groupId)}?lite=1`, { headers: authHeaders });
   assert.equal(getRes.status, 200);
   const detail = await getRes.json();
   assert.equal(detail.meta.id, groupId);
   assert.equal(detail.messages.some((m) => m.content === '3.5MB 存量附件测试'), true);
+  const ownerMem = detail.members.find((m) => m.memberId === 'owner');
+  assert.equal(ownerMem?.avatar?.value, 'data:image/png;base64,iVBORw0KGgo=', 'GroupRoomDO must read { version: 1, accounts } and apply global human avatar');
 
   // 3. Downloading the 3.5MB legacy attachment fetches lazily on demand and matches byte-for-byte
   const dlLegacy = await callWorker(`/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(legacyAttId)}`, { headers: authHeaders });

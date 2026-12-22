@@ -192,7 +192,7 @@ export class DrizzleRoomFs {
     let str = null;
     let buf = null;
     if (r.kind === 'accounts') {
-      str = JSON.stringify(this.accountsSnapshot) + '\n';
+      str = JSON.stringify({ version: 1, accounts: this.accountsSnapshot }) + '\n';
     } else if (r.kind === 'meta') {
       str = this.#getMetaRow('meta');
     } else if (r.kind === 'state') {
@@ -268,7 +268,8 @@ export class DrizzleRoomFs {
       // Accounts are owned by global HubRoomDO; keep snapshot updated in memory only.
       try {
         const parsed = JSON.parse(text);
-        if (Array.isArray(parsed)) this.accountsSnapshot = parsed;
+        const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.accounts) ? parsed.accounts : null);
+        if (list) this.accountsSnapshot = list;
       } catch { /* ignore */ }
       return;
     }

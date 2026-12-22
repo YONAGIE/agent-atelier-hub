@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type { AvatarValue, GroupMember } from '@/types/hub';
 import { getPresetSpec, resolveAvatarImageSrc } from '@/lib/avatars';
 import { cn } from '@/lib/utils';
@@ -117,8 +117,44 @@ export function HubAvatar({
   onClick,
 }: HubAvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
-  const src = resolveAvatarImageSrc(avatar, groupId, remoteHubId);
+  const [retryCount, setRetryCount] = useState(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const baseSrc = resolveAvatarImageSrc(avatar, groupId, remoteHubId);
   const presetId = avatar?.type === 'preset' ? avatar.value : 'moss-calm';
+
+  useEffect(() => {
+    setImgFailed(false);
+    setRetryCount(0);
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [baseSrc]);
+
+  const src =
+    baseSrc && retryCount > 0 && !baseSrc.startsWith('data:')
+      ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}_r=${retryCount}`
+      : baseSrc;
+
+  const handleImgError = () => {
+    if (baseSrc && !baseSrc.startsWith('data:') && retryCount < 2) {
+      const nextRetry = retryCount + 1;
+      const delayMs = nextRetry === 1 ? 700 : 1800;
+      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        setRetryCount(nextRetry);
+      }, delayMs);
+      return;
+    }
+    setImgFailed(true);
+  };
 
   const content = (
     <span className={cn('relative inline-flex shrink-0 select-none', className)}>
@@ -133,7 +169,7 @@ export function HubAvatar({
             src={src}
             alt={name || '头像'}
             className="h-full w-full object-cover"
-            onError={() => setImgFailed(true)}
+            onError={handleImgError}
           />
         ) : (
           <PresetPortraitSvg presetId={presetId} />

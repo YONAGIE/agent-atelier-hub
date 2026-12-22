@@ -308,11 +308,12 @@ export function responseAttachment(found, contents, download) {
   const sandbox = mime === 'text/html'
     ? "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; form-action 'none'"
     : "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:";
+  const isImmutableId = typeof found.record?.id === 'string' && found.record.id.startsWith('att_');
   const headers = {
     'Content-Type': previewable ? mime : 'application/octet-stream',
     'Content-Disposition': `${download || !previewable ? 'attachment' : 'inline'}; filename*=UTF-8''${safeName}`,
     'Content-Security-Policy': sandbox,
-    'Cache-Control': 'private, no-store',
+    'Cache-Control': isImmutableId ? 'private, max-age=86400, immutable' : 'private, no-store',
     'X-Content-Type-Options': 'nosniff',
   };
   return new Response(contents, { headers });
