@@ -44,6 +44,7 @@ export class HubRoomDO extends DurableObject {
     this.bridgeRegistry = this.roomRuntime.bridge.registry;
     this.activeRoomIds = new Set();
     this.liveCache = createFileCache();
+    this.metaCache = new Map();
     this.syncProvider = createSyncProvider(env);
     this.github = this.syncProvider;
     this.local = env.HUB_LOCAL_TEST === '1';
@@ -66,17 +67,22 @@ export class HubRoomDO extends DurableObject {
   }
 
   meta(key) {
+    if (this.metaCache.has(key)) return this.metaCache.get(key);
     const row = first(this.sql, 'SELECT value FROM metadata WHERE key = ?', key);
-    return row ? JSON.parse(row.value) : null;
+    const parsed = row ? JSON.parse(row.value) : null;
+    this.metaCache.set(key, parsed);
+    return parsed;
   }
 
   setMeta(key, value) {
     this.sql.exec(`INSERT INTO metadata (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, JSON.stringify(value));
+    this.metaCache.set(key, value);
   }
 
   invalidateLiveCache() {
     this.liveCache?.clear();
+    this.metaCache?.clear();
   }
 
   hub(scope = 'live') {
@@ -1663,7 +1669,7 @@ export default {
         return await env.HUB_DO.getByName('global').fetch(request);
       } catch (err) {
         const msg = String(err?.message || err || '');
-        if (/Exceeded allowed rows read or written/i.test(msg)) {
+        if (/Exceeded allowed rows read or written|free tier limit.*rows_(?:read|written)|DO_QUOTA_EXCEEDED/i.test(msg)) {
           return json(503, {
             error: 'Cloudflare Durable Objects 今日免费读写配额已达上限，将于次日 00:00 UTC（北京时间 08:00）自动重置',
             code: 'DO_QUOTA_EXCEEDED',

@@ -547,6 +547,42 @@ export class SqlFiles {
     return rows.map((r) => JSON.parse(r.payload));
   }
 
+  getGroupMessageById(groupId, msgId) {
+    this.#ensureMessagesMigrated(groupId);
+    const idNum = Number(msgId);
+    if (!Number.isSafeInteger(idNum) || idNum <= 0) return null;
+    const key = `data/groups/${groupId}/messages.json`;
+    const cached = this.cache?.getFile(key);
+    if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
+      return cached.json.find((m) => Number(m?.id) === idNum) || null;
+    }
+    const row = first(
+      this.sql,
+      'SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? AND msg_id = ?',
+      this.scope,
+      groupId,
+      idNum,
+    );
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  getGroupLatestMessageId(groupId) {
+    this.#ensureMessagesMigrated(groupId);
+    const key = `data/groups/${groupId}/messages.json`;
+    const cached = this.cache?.getFile(key);
+    if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
+      const list = cached.json;
+      return list.length > 0 ? Number(list[list.length - 1]?.id || 0) : 0;
+    }
+    const row = first(
+      this.sql,
+      'SELECT COALESCE(MAX(msg_id), 0) AS latest FROM group_messages WHERE scope = ? AND group_id = ?',
+      this.scope,
+      groupId,
+    );
+    return Number(row?.latest || 0);
+  }
+
   queryGroupRecentBlockersBefore(groupId, afterId, windowSize = 120) {
     this.#ensureMessagesMigrated(groupId);
     const key = `data/groups/${groupId}/messages.json`;

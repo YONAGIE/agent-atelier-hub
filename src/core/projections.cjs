@@ -7,6 +7,27 @@ const DELIVERABLE_KINDS = Object.freeze({
   final: { id: 'final', label: '结果交付件' },
 });
 
+function formatLastMessagePreview(raw) {
+  if (!raw) return null;
+  return {
+    id: raw.id,
+    memberId: raw.memberId,
+    senderName: raw.senderName,
+    type: raw.type,
+    content: String(raw.content || '').slice(0, 180),
+    createdAt: raw.createdAt,
+    ...(Array.isArray(raw.attachments) && raw.attachments.length > 0
+      ? {
+          attachments: raw.attachments.slice(0, 2).map((a) => ({
+            id: a.id,
+            name: a.name,
+            isImage: Boolean(a.isImage),
+          })),
+        }
+      : {}),
+  };
+}
+
 function buildMessageStatsFromList(allMessages) {
   const list = Array.isArray(allMessages) ? allMessages : [];
   const openBlockers = list.filter((m) => m && m.type === 'blocker' && m.blockerStatus === 'open');
@@ -16,25 +37,27 @@ function buildMessageStatsFromList(allMessages) {
     latestMessageId: lastRaw ? Number(lastRaw.id || 0) : 0,
     openBlockerCount: openBlockers.length,
     latestBlocker: openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null,
-    lastMessage: lastRaw
-      ? {
-          id: lastRaw.id,
-          memberId: lastRaw.memberId,
-          senderName: lastRaw.senderName,
-          type: lastRaw.type,
-          content: String(lastRaw.content || '').slice(0, 180),
-          createdAt: lastRaw.createdAt,
-          ...(Array.isArray(lastRaw.attachments) && lastRaw.attachments.length > 0
-            ? {
-                attachments: lastRaw.attachments.slice(0, 2).map((a) => ({
-                  id: a.id,
-                  name: a.name,
-                  isImage: Boolean(a.isImage),
-                })),
-              }
-            : {}),
-        }
-      : null,
+    lastMessage: formatLastMessagePreview(lastRaw),
+  };
+}
+
+function updateMessageStatsOnAppend(prevStats, appendedMsgs, openBlockersAfter = null) {
+  const added = Array.isArray(appendedMsgs) ? appendedMsgs.filter(Boolean) : [];
+  if (added.length === 0) return prevStats || buildMessageStatsFromList([]);
+  const lastRaw = added[added.length - 1];
+  const prevCount = Number(prevStats?.messageCount || 0);
+  const prevLatest = Number(prevStats?.latestMessageId || 0);
+  const nextLatest = Math.max(prevLatest, Number(lastRaw.id || 0));
+  const openList = Array.isArray(openBlockersAfter) ? openBlockersAfter : null;
+  const addedOpen = added.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+  return {
+    messageCount: prevCount + added.length,
+    latestMessageId: nextLatest,
+    openBlockerCount: openList ? openList.length : (Number(prevStats?.openBlockerCount || 0) + addedOpen.length),
+    latestBlocker: openList
+      ? (openList.length > 0 ? openList[openList.length - 1] : null)
+      : (addedOpen.length > 0 ? addedOpen[addedOpen.length - 1] : (prevStats?.latestBlocker || null)),
+    lastMessage: formatLastMessagePreview(lastRaw),
   };
 }
 
@@ -264,6 +287,7 @@ function publicState(state) {
 module.exports = {
   DELIVERABLE_KINDS,
   buildMessageStatsFromList,
+  updateMessageStatsOnAppend,
   summarizeBriefText,
   buildTrackSummaryText,
   buildStateSummaryText,

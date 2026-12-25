@@ -44,6 +44,7 @@ const {
 const {
   DELIVERABLE_KINDS,
   buildMessageStatsFromList,
+  updateMessageStatsOnAppend,
   summarizeBriefText,
   buildTrackSummaryText,
   buildStateSummaryText: buildStateSummaryTextCore,
@@ -500,6 +501,25 @@ function createHub({
     const state = ensureState(groupId, meta);
     const defaultTrackId = state.tracks[0]?.id || null;
     const members = readJson(membersPath(groupId), []).map((m) => migrateMember(m, defaultTrackId));
+    if (
+      typeof fs.upsertGroupMessages === 'function'
+      && typeof fs.queryGroupOpenBlockers === 'function'
+      && typeof fs.getGroupLatestMessageId === 'function'
+      && typeof fs.getGroupMessageById === 'function'
+    ) {
+      const openBlockers = fs.queryGroupOpenBlockers(groupId);
+      const latestId = fs.getGroupLatestMessageId(groupId);
+      return {
+        meta,
+        state,
+        members,
+        messages: [...openBlockers],
+        _indexedAppend: true,
+        _prevLatestMessageId: latestId,
+        _latestMessageId: latestId,
+        _openBlockers: [...openBlockers],
+      };
+    }
     const rawMessages = readJsonRO(messagesPath(groupId), []);
     const messages = Array.isArray(rawMessages) ? [...rawMessages] : [];
     return { meta, state, members, messages };
@@ -1700,7 +1720,7 @@ function createHub({
     const trk = state.tracks.find((t) => t.id === trackId) || state.tracks[0];
     const ts = nowIso();
     const msg = {
-      id: messages.length > 0 ? messages[messages.length - 1].id + 1 : 1,
+      id: latestMessageId(g) + 1,
       memberId: 'system',
       senderName: '系统',
       senderRoles: ['system'],
@@ -1718,7 +1738,23 @@ function createHub({
       ...(metaExtra ? { eventMeta: metaExtra } : {}),
     };
     messages.push(msg);
-    state.messageStats = buildMessageStatsFromList(messages);
+    if (g._indexedAppend) {
+      g._latestMessageId = msg.id;
+      const prevStats = state.messageStats && Number(state.messageStats.latestMessageId || 0) === g._prevLatestMessageId
+        ? state.messageStats
+        : {
+            messageCount: typeof fs.queryGroupMessagesPage === 'function'
+              ? fs.queryGroupMessagesPage(groupId, { limit: 1, includeCount: true }).totalMessageCount
+              : g._prevLatestMessageId,
+            latestMessageId: g._prevLatestMessageId,
+            openBlockerCount: g._openBlockers?.length || 0,
+            latestBlocker: g._openBlockers?.length ? g._openBlockers[g._openBlockers.length - 1] : null,
+            lastMessage: null,
+          };
+      state.messageStats = updateMessageStatsOnAppend(prevStats, [msg], g._openBlockers);
+    } else {
+      state.messageStats = buildMessageStatsFromList(messages);
+    }
     state.updatedAt = ts;
     meta.updatedAt = ts;
     persistChangedMessages(groupId, messages, [msg]);
@@ -1742,9 +1778,11 @@ function createHub({
   }
 
   function addAttachment(groupId, { name, mimeType = 'application/octet-stream', base64Data, uploadedBy = '群主', isAvatar = false, trackId = null, memberId = null, turnId = null }) {
-    const g = getGroup(groupId);
-    if (!g) throw new Error(`群组不存在: ${groupId}`);
-    const { meta, state } = g;
+    const rawMeta = readJson(metaPath(groupId), null);
+    if (!rawMeta) throw new Error(`群组不存在: ${groupId}`);
+    const meta = migrateMeta(rawMeta);
+    const state = ensureState(groupId, meta);
+    const g = { meta, state };
     if (memberId && turnId) markTurnBusinessOutput(g, memberId, turnId);
 
     const cleanBase64 = String(base64Data || '').replace(/^data:[^;]+;base64,/, '');
@@ -2039,7 +2077,9 @@ function createHub({
     let resolvedReplyTo = null;
     const rawReplyId = replyToId != null && replyToId !== '' ? replyToId : (replyTo && typeof replyTo === 'object' ? replyTo.id : replyTo);
     if (rawReplyId != null && rawReplyId !== '') {
-      const orig = messages.find((m) => m.id === Number(rawReplyId));
+      const orig = g._indexedAppend
+        ? fs.getGroupMessageById(groupId, Number(rawReplyId))
+        : messages.find((m) => m.id === Number(rawReplyId));
       if (orig) {
         resolvedReplyTo = {
           id: orig.id,
@@ -2061,8 +2101,9 @@ function createHub({
       }
     }
 
+    const nextMsgId = latestMessageId(g) + 1;
     const msg = {
-      id: messages.length > 0 ? messages[messages.length - 1].id + 1 : 1,
+      id: nextMsgId,
       memberId: sender.memberId,
       senderName: sender.name,
       senderRemark: sender.remark || '',
@@ -2100,6 +2141,10 @@ function createHub({
     }
 
     messages.push(msg);
+    if (g._indexedAppend) {
+      g._latestMessageId = msg.id;
+      if (msgType === 'blocker' && Array.isArray(g._openBlockers)) g._openBlockers.push(msg);
+    }
 
     const evFiles = Array.isArray(evidenceFiles) ? evidenceFiles.map(String).filter(Boolean) : [];
     const prevStatus = targetTrack.status;
@@ -2157,10 +2202,26 @@ function createHub({
 
     if (targetTrack.timeline.length > 100) targetTrack.timeline = targetTrack.timeline.slice(-100);
     targetTrack.updatedAt = ts;
-    state.messageStats = buildMessageStatsFromList(messages);
+    const appendedMsgs = autoCheckpointBlocker ? [msg, autoCheckpointBlocker] : [msg];
+    if (g._indexedAppend) {
+      const prevStats = state.messageStats && Number(state.messageStats.latestMessageId || 0) === g._prevLatestMessageId
+        ? state.messageStats
+        : {
+            messageCount: typeof fs.queryGroupMessagesPage === 'function'
+              ? fs.queryGroupMessagesPage(groupId, { limit: 1, includeCount: true }).totalMessageCount
+              : g._prevLatestMessageId,
+            latestMessageId: g._prevLatestMessageId,
+            openBlockerCount: Math.max(0, (g._openBlockers?.length || 0) - appendedMsgs.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open').length),
+            latestBlocker: null,
+            lastMessage: null,
+          };
+      state.messageStats = updateMessageStatsOnAppend(prevStats, appendedMsgs, g._openBlockers);
+    } else {
+      state.messageStats = buildMessageStatsFromList(messages);
+    }
     state.updatedAt = ts;
     meta.updatedAt = ts;
-    persistChangedMessages(groupId, messages, autoCheckpointBlocker ? [msg, autoCheckpointBlocker] : [msg]);
+    persistChangedMessages(groupId, messages, appendedMsgs);
     writeJsonAtomic(statePath(groupId), state);
     writeJsonAtomic(metaPath(groupId), meta);
 
@@ -2282,11 +2343,47 @@ function createHub({
   }
 
   function getMessages(groupId, { sinceId = 0, beforeId = 0, limit = 100, trackId = null, viewerMemberId = null } = {}) {
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+    if (!trackId && typeof fs.queryGroupMessagesPage === 'function' && typeof fs.queryGroupOpenBlockers === 'function') {
+      const core = getGroupCoreReadOnly(groupId);
+      if (!core) throw new Error(`群组不存在: ${groupId}`);
+      const { meta, state, members } = core;
+      const page = getGroupMessagesPage(groupId, {
+        afterId: beforeId > 0 ? 0 : Number(sinceId || 0),
+        beforeId: Number(beforeId || 0),
+        limit: beforeId > 0 || !(sinceId > 0) ? safeLimit : 0,
+        includeCount: false,
+      });
+      const openBlockers = getGroupOpenBlockers(groupId);
+      const latestId = Math.max(
+        Number(page.latestMessageId || 0),
+        Number(state.messageStats?.latestMessageId || 0),
+        typeof fs.getGroupLatestMessageId === 'function' ? fs.getGroupLatestMessageId(groupId) : 0,
+      );
+      const totalMessageCount = Math.max(
+        Number(state.messageStats?.messageCount || 0),
+        page.messages.length,
+      );
+      const filtered = page.messages.map((m) => sanitizeLegacyPrefixMentions(m, members));
+      const liteGroup = { ...core, messages: openBlockers, _openBlockers: openBlockers, _latestMessageId: latestId };
+      return {
+        group: meta,
+        state: publicState(state),
+        members,
+        stateSummary: buildStateSummaryText(meta, state, members, openBlockers, null),
+        messages: filtered,
+        hasMoreMessages: Boolean(page.hasMoreMessages),
+        totalMessageCount,
+        openBlockers,
+        latestId,
+        ...(viewerMemberId && { agentContext: getAgentContext(liteGroup, viewerMemberId) }),
+      };
+    }
+
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members, messages } = g;
     const scoped = trackId ? messages.filter((m) => !m.trackId || m.trackId === trackId) : messages;
-    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
     let rawFiltered;
     let hasMoreMessages = false;
     if (beforeId > 0) {
@@ -2367,10 +2464,14 @@ function createHub({
     const memberIdx = metaAndMembers.members.findIndex((m) => m.memberId === memberId);
     if (memberIdx === -1) throw new Error(`成员不存在: ${memberId}`);
 
-    const rawMessages = readJsonRO(messagesPath(groupId), []);
-    const maxId = Array.isArray(rawMessages) && rawMessages.length > 0
-      ? Number(rawMessages[rawMessages.length - 1].id || 0)
-      : 0;
+    const maxId = typeof fs.getGroupLatestMessageId === 'function'
+      ? fs.getGroupLatestMessageId(groupId)
+      : (() => {
+          const rawMessages = readJsonRO(messagesPath(groupId), []);
+          return Array.isArray(rawMessages) && rawMessages.length > 0
+            ? Number(rawMessages[rawMessages.length - 1].id || 0)
+            : 0;
+        })();
     const requested = upToMessageId != null && upToMessageId !== '' ? Math.trunc(Number(upToMessageId)) : maxId;
     const targetId = Number.isFinite(requested) ? Math.min(maxId, Math.max(0, requested)) : maxId;
 

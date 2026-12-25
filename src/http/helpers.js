@@ -286,6 +286,12 @@ export function requireOwner(owner, operation) {
 }
 
 export function requireGroup(hub, groupId) {
+  const group = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(groupId) : hub.getGroup(groupId);
+  if (!group) throw new RouteError(404, '群组不存在');
+  return group;
+}
+
+export function requireGroupWithMessages(hub, groupId) {
   const group = hub.getGroup(groupId);
   if (!group) throw new RouteError(404, '群组不存在');
   return group;

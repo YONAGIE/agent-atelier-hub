@@ -17,6 +17,7 @@ const GATE_REASONS = {
 };
 
 function latestMessageId(group) {
+  if (Number.isSafeInteger(group?._latestMessageId)) return group._latestMessageId;
   return group.messages.at(-1)?.id || 0;
 }
 
@@ -39,7 +40,8 @@ function retireTurn(state, member) {
 }
 
 function trackBlockers(group, trackId) {
-  return group.messages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === trackId));
+  const src = Array.isArray(group?._openBlockers) ? group._openBlockers : (group.messages || []);
+  return src.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!m.trackId || m.trackId === trackId));
 }
 
 function turnGateReason(group, track, blockers) {
@@ -165,6 +167,8 @@ function addRoundCheckpoint(group, track, ts, { blockerNextStep }) {
     totalRound: track.currentTotalRound, totalRoundBudget: track.totalRoundBudget, createdAt: ts,
   };
   group.messages.push(checkpoint);
+  if (Number.isSafeInteger(group._latestMessageId)) group._latestMessageId = checkpoint.id;
+  if (Array.isArray(group._openBlockers)) group._openBlockers.push(checkpoint);
   track.status = 'blocked';
   track.nextStep = blockerNextStep(checkpoint.id);
   track.timeline.push({ ts, actor: '系统', action: 'progress_checkpoint', detail: `总轮次达到 ${track.currentTotalRound}/${track.totalRoundBudget}，自动触发进度审查卡点 #${checkpoint.id}` });

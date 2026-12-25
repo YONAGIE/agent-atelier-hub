@@ -21,6 +21,7 @@ import {
   readJson,
   rejectFields,
   requireGroup,
+  requireGroupWithMessages,
   requireMember,
   requireOwner,
   resolveAuthContext,
@@ -403,7 +404,7 @@ export function createGroupRoutes() {
   app.get('/api/groups/:groupId/overview', async (c) => {
     const { service, groupId } = await withGroupContext(c);
     return json(200, await service.run((hub) => {
-      const group = requireGroup(hub, groupId);
+      const group = requireGroupWithMessages(hub, groupId);
       const liveMembers = service.overlayHumanPresence(groupId, group.members);
       return hub.buildGroupOverview(group, liveMembers);
     }));
@@ -557,7 +558,9 @@ export function createGroupRoutes() {
         : await requireMember(request, service, groupId, requestedMemberId, auth.scopedSession));
 
     const executed = await service.run((hub) => {
-      const group = requireGroup(hub, groupId);
+      const group = toolName === 'hub_get_context'
+        ? requireGroupWithMessages(hub, groupId)
+        : requireGroup(hub, groupId);
       const actor = buildToolActor(hub, group, {
         memberId: actorMemberId,
         isOwner: access.isGroupOwner,

@@ -340,6 +340,14 @@ export class GroupRoomDO extends Server {
 
     this.roomCache.clear();
     this.roomCache.hydrated = true;
+    if (snapshot.metaJson) this.roomCache.metaJson = snapshot.metaJson;
+    if (snapshot.stateJson) this.roomCache.stateJson = snapshot.stateJson;
+    const hydratedMembers = snapshot.membersJson ? JSON.parse(snapshot.membersJson) : (snapshot.members || []);
+    this.roomCache.membersJson = JSON.stringify(hydratedMembers) + '\n';
+    const hydratedMsgs = (snapshot.messages || []).filter((m) => m && typeof m === 'object' && Number.isFinite(Number(m.id)));
+    if (hydratedMsgs.length <= 2000) {
+      this.roomCache.setMessagesFromRows(hydratedMsgs.map((m) => JSON.stringify(m)));
+    }
     this.roomVersion += 1;
 
     if (Array.isArray(snapshot.accounts)) {

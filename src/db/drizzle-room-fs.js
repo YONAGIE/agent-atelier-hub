@@ -846,6 +846,40 @@ export class DrizzleRoomFs {
   }
 
   /**
+   * Primary-key O(1) single-message lookup (1 row read on cold DO, 0 on warm RAM cache).
+   */
+  getGroupMessageById(groupId, msgId) {
+    if (groupId !== this.groupId) return null;
+    const idNum = Number(msgId);
+    if (!Number.isSafeInteger(idNum) || idNum <= 0) return null;
+    if (this.cache?.messagesLoaded) {
+      return this.cache.messages.find((m) => Number(m?.id) === idNum) || null;
+    }
+    const row = this.db
+      .select({ payload: roomMessages.payload })
+      .from(roomMessages)
+      .where(eq(roomMessages.msgId, idNum))
+      .get();
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  /**
+   * Rightmost B-tree leaf O(1) latest message ID lookup (1 row read on cold DO, 0 on warm RAM cache).
+   */
+  getGroupLatestMessageId(groupId) {
+    if (groupId !== this.groupId) return 0;
+    if (this.cache?.messagesLoaded) {
+      const all = this.cache.messages;
+      return all.length > 0 ? Number(all[all.length - 1]?.id || 0) : 0;
+    }
+    const row = this.db
+      .select({ latest: sql`COALESCE(MAX(${roomMessages.msgId}), 0)` })
+      .from(roomMessages)
+      .get();
+    return Number(row?.latest || 0);
+  }
+
+  /**
    * Indexed O(1) lookup via `idx_room_members_account` for human member lookup by accountId.
    */
   findMemberByAccountId(groupId, accountId) {
