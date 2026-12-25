@@ -4,7 +4,7 @@ const nodeFs = require('node:fs');
 const nodePath = require('node:path');
 const crypto = require('node:crypto');
 
-const BRIDGE_VERSION = '2.5.0';
+const BRIDGE_VERSION = '2.5.1';
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const BRIDGE_STALE_MS = 90_000;
 const BRIDGE_UPDATING_TTL_MS = 90_000;
@@ -2966,6 +2966,20 @@ function createHub({
     return { matched: false, kind: null };
   }
 
+  function sanitizeAttachmentName(rawName, maxLen = 120) {
+    const cleaned = String(rawName || 'file.bin').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'file.bin';
+    if (cleaned.length <= maxLen) return cleaned;
+    const dot = cleaned.lastIndexOf('.');
+    if (dot > 0 && dot < cleaned.length - 1) {
+      const ext = cleaned.slice(dot);
+      if (ext.length <= 16 && /^[.][A-Za-z0-9._-]+$/.test(ext)) {
+        const stemBudget = Math.max(8, maxLen - ext.length);
+        return cleaned.slice(0, stemBudget) + ext;
+      }
+    }
+    return cleaned.slice(0, maxLen);
+  }
+
   function addAttachment(groupId, { name, mimeType = 'application/octet-stream', base64Data, uploadedBy = '群主', isAvatar = false, trackId = null, memberId = null, turnId = null }) {
     const g = getGroup(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
@@ -2978,7 +2992,7 @@ function createHub({
     if (buf.length > 15 * 1024 * 1024) throw new Error('单个附件不能超过 15MB');
 
     const attId = `att_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
-    const safeFileName = String(name || 'file.bin').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 80);
+    const safeFileName = sanitizeAttachmentName(name, 120);
     const diskName = `${attId}_${safeFileName}`;
     const fullPath = path.join(attachmentsDir(groupId), diskName);
     ensureDir(attachmentsDir(groupId));

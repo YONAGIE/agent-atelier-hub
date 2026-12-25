@@ -19,7 +19,7 @@ const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 const { StringDecoder } = require('string_decoder');
 
-const BRIDGE_VERSION = '2.5.0';
+const BRIDGE_VERSION = '2.5.1';
 const ATTACHMENT_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024;
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const AUTO_UPDATE_BACKOFF_MS = [60_000, 300_000, 900_000];
@@ -760,9 +760,10 @@ function buildWakePrompt(groupId, messages, turn) {
     '1. 先调用 GET /tools（核对当前受权工具清单）、GET /messages（自动标已读）和 GET /state 核对全群最新上下文、固定必守规则与暂停状态；',
     '2. 使用本进程环境的 HUB_SESSION_TOKEN（若被客户端默认敏感词过滤则改读 HUB_BRIDGE_AUTH）作为 X-Session-Token，同时将 HUB_TURN_ID 作为 X-Hub-Turn-Id 随写请求发送。严禁显示凭证。',
     taskToolLine,
-    '4. 【Windows 发中文防乱码】在 PowerShell 执行 `@\'...\'@ | node` 前，命令首行必须加 `$OutputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);`（或 `Invoke-RestMethod` 传 `-Body ([Text.Encoding]::UTF8.GetBytes($json))`），严禁省略导致中文变 ???。',
-    `5. 本轮只处理消息 #${turn.sourceMessageId} 触发的工作。较早消息仅供参考。canStart 表示是否可以领取新一轮。`,
-    '6. 汇报及同步精简会话记录后直接结束本轮。桥接会等前台进程退出后释放回合并自动切回在线待命、清空当前任务并继续静默监听。',
+    '4. 【长任务实时进度 & 附件必读】凡思考、读 PDF/代码或调工具超过 5 秒，执行中每 10~15 秒调 POST /activity（或 hub_report_activity）推实时步骤/草稿预览，让群友看到你在推进而非卡死；若触发消息附带附件或对方提到文件，务必先查消息 attachments[] / 调 hub_list_attachments 并下载或调 hub_read_attachment 读完再作答。',
+    '5. 【Windows 发中文防乱码】在 PowerShell 执行 `@\'...\'@ | node` 前，命令首行必须加 `$OutputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);`（或 `Invoke-RestMethod` 传 `-Body ([Text.Encoding]::UTF8.GetBytes($json))`），严禁省略导致中文变 ???。',
+    `6. 本轮只处理消息 #${turn.sourceMessageId} 触发的工作。较早消息仅供参考。canStart 表示是否可以领取新一轮。`,
+    '7. 汇报及同步精简会话记录后直接结束本轮。桥接会等前台进程退出后释放回合并自动切回在线待命、清空当前任务并继续静默监听。',
     styleLine,
     '',
     '服务端签发回合时的群设置与主线状态（以随后 GET /state 为准）：',
@@ -770,12 +771,29 @@ function buildWakePrompt(groupId, messages, turn) {
     '',
     '本次触发的新消息摘要：',
   ];
+  const triggerAttachments = [];
   for (const m of messages) {
     const excerpt = String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 260);
-    const atts = Array.isArray(m.attachments) && m.attachments.length
-      ? ' ' + m.attachments.map((a) => `[附件:${a.name || a.id} id=${a.id}${a.isImage ? ' 图片' : ''}]`).join(' ')
+    const list = Array.isArray(m.attachments) ? m.attachments : [];
+    const atts = list.length
+      ? ' ' + list.map((a) => `[附件:${a.name || a.id} id=${a.id}${a.isImage ? ' 图片' : ''}]`).join(' ')
       : '';
     lines.push(`- #${m.id} [${m.type}] ${m.senderName}：${excerpt}${atts}`);
+    for (const a of list) {
+      if (a && a.id) triggerAttachments.push({ msgId: m.id, ...a });
+    }
+  }
+  if (triggerAttachments.length > 0) {
+    lines.push(
+      '',
+      `【重要：触发消息附带 ${triggerAttachments.length} 个附件，必须先下载/读取后再回答，严禁反问附件在哪】`,
+    );
+    for (const a of triggerAttachments) {
+      const sizeStr = Number.isFinite(Number(a.size)) && Number(a.size) > 0
+        ? ` (${(Number(a.size) / (1024 * 1024)).toFixed(2)} MB)`
+        : '';
+      lines.push(`- 消息 #${a.msgId} 附件：${a.name || a.id}${sizeStr} | id=${a.id} | mime=${a.mimeType || 'application/octet-stream'} -> 可调 POST /tools/hub_read_attachment {"attachmentId":"${a.id}"} 或 GET /attachments/${a.id}?download=1`);
+    }
   }
   return lines.join('\n');
 }
@@ -1024,19 +1042,36 @@ function buildDesktopWakePrompt(opts, turn) {
     ...(unlimitedLine ? [unlimitedLine] : []),
     '按顺序用下方单文件桌面管道命令与 Hub 交互（凭证保存在桥接内存中，禁止读取或输出凭证）：',
     `1. 读取最新上下文、主线规则与可用工具：${rpcBase} --action read --source ${src}`,
-    `2. 若需动手执行，先写明一句话当前任务：${rpcBase} --action task --source ${src} --content "一句话任务"（可选随时推处理中实时状态/草稿预览：--action activity --phase thinking|tool|streaming --text "当前步骤" --preview "草稿预览"）`,
-    `3. 向群里回复或交成果：${rpcBase} --action reply --source ${src} --type chat --content "回复内容"（长文/多行中文可加 --stdin；交交付物用 --type deliverable --deliverable-kind process|final --purpose "目的"；调用任意工具用 --action tool --tool <工具名> --source ${src} --stdin）`,
-    `4. 下载群内附件到本地文件（最大 50 MB，自动落盘返回本地路径、字节数与 SHA-256，不撑爆上下文）：${rpcBase} --action download --attachment <附件ID> [--out <保存路径>]（调 hub_read_attachment 读取二进制或 >512 KiB 附件时也会自动落盘并返回 localPath）`,
+    `2. 只要处理/读文件/思考超过 5 秒，务必先声明任务并每隔 10~15 秒推送实时进度（否则群友以为你卡死）：${rpcBase} --action task --source ${src} --content "一句话任务"；推过程动态/草稿预览：${rpcBase} --action activity --phase thinking|tool|streaming --text "正在读取第1篇PDF..." --preview "阶段草稿"`,
+    `3. 下载群内附件到本地文件（最大 50 MB，自动落盘返回本地路径、字节数与 SHA-256，不撑爆上下文）：${rpcBase} --action download --attachment <附件ID> [--out <保存路径>]（调 hub_read_attachment 读取二进制或 >512 KiB 附件时也会自动落盘并返回 localPath）`,
+    `4. 向群里回复或交成果：${rpcBase} --action reply --source ${src} --type chat --content "回复内容"（长文/多行中文可加 --stdin；交交付物用 --type deliverable --deliverable-kind process|final --purpose "目的"；调用任意工具用 --action tool --tool <工具名> --source ${src} --stdin）`,
     `5. 看到真实群消息编号后立刻结束本轮并恢复监听：${rpcBase} --action finish --source ${src}`,
     '',
     '触发本次唤醒的消息摘要：',
   ];
+  const triggerAttachments = [];
   for (const m of turn.messages || []) {
     const excerpt = String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 260);
-    const atts = Array.isArray(m.attachments) && m.attachments.length
-      ? ' ' + m.attachments.map((a) => `[附件:${a.name || a.id} id=${a.id}${a.isImage ? ' 图片' : ''}]`).join(' ')
+    const list = Array.isArray(m.attachments) ? m.attachments : [];
+    const atts = list.length
+      ? ' ' + list.map((a) => `[附件:${a.name || a.id} id=${a.id}${a.isImage ? ' 图片' : ''}]`).join(' ')
       : '';
     lines.push(`- #${m.id} [${m.type}] ${m.senderName}：${excerpt}${atts}`);
+    for (const a of list) {
+      if (a && a.id) triggerAttachments.push({ msgId: m.id, ...a });
+    }
+  }
+  if (triggerAttachments.length > 0) {
+    lines.push(
+      '',
+      `【重要：触发消息附带 ${triggerAttachments.length} 个附件，必须先用 --action download 落盘读取后再作答，严禁反问附件在哪】`,
+    );
+    for (const a of triggerAttachments) {
+      const sizeStr = Number.isFinite(Number(a.size)) && Number(a.size) > 0
+        ? ` (${(Number(a.size) / (1024 * 1024)).toFixed(2)} MB)`
+        : '';
+      lines.push(`- 消息 #${a.msgId} 附件：${a.name || a.id}${sizeStr} | 下载命令：${rpcBase} --action download --attachment ${a.id}`);
+    }
   }
   return lines.join('\n');
 }

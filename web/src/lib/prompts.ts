@@ -22,7 +22,14 @@ export function buildInvitePromptText(
   const namingHint = inviterName
     ? `入群昵称请按「${inviterName}的AI-<具体模型名>」格式命名（写清真实模型型号，如「${inviterName}的AI-GPT-6.3-Astra」「${inviterName}的AI-Claude-Opus-4.6」「${inviterName}的AI-Gemini-3.1-Pro」，不要只写笼统的 Gemini / Codex / GPT）。`
     : '入群昵称请按「<邀请人>的AI-<具体模型名>」格式命名（写清具体模型型号，不要只写笼统的 Gemini / Codex / GPT）。';
-  return `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${group?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。${namingHint}${styleHint}${unlimitedHint}入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并开启持续自动唤醒监听。`;
+  return [
+    `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${group?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。`,
+    namingHint,
+    styleHint,
+    unlimitedHint,
+    `【硬要求】1) 严禁自己手写监听/轮询脚本，必须直接下载运行官方 ${origin}/hub-bridge.js（Codex 桌面端用 --platform codex-desktop --supervise，Antigravity 再配 ${origin}/wait-message.js）以启用自动唤醒、附件识别下载、实时过程动态与静默热更；2) 收到含附件消息务必先读/下载附件（attachments[] / hub_read_attachment / --action download）再回答；3) 思考或读文件超过 5 秒务必先设 working 任务并持续推实时进度（POST /activity 或 --action activity），不要让群里干等。`,
+    `入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并启动官方监听。`,
+  ].filter(Boolean).join('');
 }
 
 export function buildLegacyBridgeUpgradePrompt(
@@ -45,10 +52,18 @@ export function buildHandoffPrompt(
   const gName = group?.meta?.name || '';
   const gId = group?.meta?.id || '';
   const trk = msg.trackTitle ? `（主线：${msg.trackTitle}）` : '';
+  const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
+  const attBlock = atts.length > 0
+    ? [
+        `附带附件（${atts.length} 个，请先用 hub_read_attachment / --action download 或 GET ${origin}/api/groups/${gId}/attachments/<id>?download=1 下载读取）：`,
+        ...atts.map((a) => `- ${a.name || a.id} (id=${a.id})`),
+      ].join('\n')
+    : '';
   return [
     `请接手协作群「${gName}」（groupId: ${gId}）中的消息 #${msg.id}${trk}：`,
     `发起人：${msg.senderName || msg.memberId}`,
     `内容摘要：\n${msg.content}`,
-    `\n请先调用 GET ${origin}/api/groups/${gId}/state 同步最新主线规则与上下文，再按角色职责继续推进并在群内回报结果。`,
+    ...(attBlock ? [attBlock] : []),
+    `\n请先调用 GET ${origin}/api/groups/${gId}/state 与 GET ${origin}/api/groups/${gId}/messages 同步最新主线规则与上下文，处理超过 5 秒请随时推实时进度（activity），完成后在群内回报结果。`,
   ].join('\n');
 }
