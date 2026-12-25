@@ -119,10 +119,10 @@ export function CommandPalette({
 
     for (const g of groups) {
       list.push({
-        id: `grp-${g.remoteHubId || 'local'}-${g.id}`,
+        id: `grp-${g.id}`,
         section: '切换协作群',
         label: g.name,
-        subtitle: g.remoteHubLabel || g.description,
+        subtitle: g.description,
         icon: <Hash className="h-4 w-4 text-[var(--accent)]" />,
         run: () => onSelectGroup(g),
       });

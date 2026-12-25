@@ -1,4 +1,3 @@
-import React from 'react';
 import { ArrowRight, AtSign, X } from 'lucide-react';
 import type { HubMessage } from '@/types/hub';
 import { mentionTagLabel, type MentionHitKind } from '@/lib/mentions';

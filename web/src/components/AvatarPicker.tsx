@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { Upload } from 'lucide-react';
 import type { AvatarValue } from '@/types/hub';
 import { AVATAR_PRESET_LIST } from '@/lib/avatars';
@@ -10,7 +10,6 @@ interface AvatarPickerProps {
   value: AvatarValue;
   onChange: (next: AvatarValue) => void;
   groupId?: string | null;
-  remoteHubId?: string | null;
   onError?: (msg: string) => void;
   compact?: boolean;
 }
@@ -19,7 +18,6 @@ export function AvatarPicker({
   value,
   onChange,
   groupId,
-  remoteHubId,
   onError,
   compact = false,
 }: AvatarPickerProps) {
@@ -35,7 +33,7 @@ export function AvatarPicker({
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-3.5">
-        <HubAvatar avatar={value} groupId={groupId} remoteHubId={remoteHubId} size={compact ? 'lg' : 'xl'} />
+        <HubAvatar avatar={value} groupId={groupId} size={compact ? 'lg' : 'xl'} />
         <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
             <input

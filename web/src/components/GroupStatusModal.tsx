@@ -11,223 +11,17 @@ import {
   Settings2,
   Trash2,
 } from 'lucide-react';
-import type { GroupDetail, GroupMember, HubMessage, TaskStateMeta, TrackItem } from '@/types/hub';
+import type { GroupDetail, TaskStateMeta, TrackItem } from '@/types/hub';
 import { api } from '@/api/client';
 import { cn } from '@/lib/utils';
 import { Modal } from '@/components/ui/Dialog';
 import { LiquidGlassSegmented } from '@/components/ui/LiquidGlassSegmented';
 import { Switch } from '@/components/ui/Switch';
 
-/* =========================================================================
-   1. Create Group Modal
-   ========================================================================= */
-export function CreateGroupModal({
-  open,
-  onOpenChange,
-  onCreated,
-  onToast,
-}: {
-  open: boolean;
-  onOpenChange: (o: boolean) => void;
-  onCreated: (group: GroupDetail) => void;
-  onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-}) {
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [chatStyle, setChatStyle] = useState<'work' | 'chat'>('work');
-  const [unlimitedMode, setUnlimitedMode] = useState(false);
-  const [groupMode, setGroupMode] = useState<'open' | 'collab'>('open');
-  const [trackTitle, setTrackTitle] = useState('主线一');
-  const [goal, setGoal] = useState('');
-  const [rulesText, setRulesText] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    setName('');
-    setDescription('');
-    setChatStyle('work');
-    setUnlimitedMode(false);
-    setGroupMode('open');
-    setTrackTitle('主线一');
-    setGoal('');
-    setRulesText('');
-  }, [open]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) return;
-    setBusy(true);
-    try {
-      const rules = rulesText
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const created = await api.createGroup({
-        name: name.trim(),
-        description: description.trim(),
-        chatStyle,
-        unlimitedMode,
-        groupMode,
-        trackTitle: trackTitle.trim() || '主线一',
-        goal: goal.trim(),
-        rules,
-      });
-      onToast(`已创建协作群「${created.meta.name}」`, 'success');
-      setName('');
-      setDescription('');
-      setChatStyle('work');
-      setUnlimitedMode(false);
-      setGoal('');
-      setRulesText('');
-      onOpenChange(false);
-      onCreated(created);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '建群失败', 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal open={open} onOpenChange={onOpenChange} title="新建多会话 AI 协作群" description="支持多条并行主线、角色互斥与 0-Token 自动唤醒。">
-      <form onSubmit={handleSubmit} className="space-y-4 p-5">
-        <label className="block">
-          <span className="text-[12px] font-medium text-[var(--text-secondary)]">群名称</span>
-          <input
-            type="text"
-            required
-            autoFocus
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="例如：支付系统重构协作群"
-            className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-[14px]"
-          />
-        </label>
-
-        <label className="block">
-          <span className="text-[12px] font-medium text-[var(--text-secondary)]">群目标说明（可选）</span>
-          <input
-            type="text"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="一句话概括这个协作群的目标"
-            className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-[13.5px]"
-          />
-        </label>
-
-        <div>
-          <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">对话风格</span>
-          <LiquidGlassSegmented
-            fullWidth
-            size="sm"
-            ariaLabel="对话风格"
-            value={chatStyle}
-            onChange={setChatStyle}
-            options={[
-              { id: 'work', label: '工作模式（原汁原味）' },
-              { id: 'chat', label: '闲聊模式（轻松大白话）' },
-            ]}
-          />
-          <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
-            {chatStyle === 'work'
-              ? '不限制 AI 输出格式与篇幅，原生编译 Markdown 标题/表格/代码高亮与 KaTeX 数学公式。'
-              : '像微信群随手打字，引导 AI 用 1～2 句大白话自然交流，避免官腔报告与长篇排版。'}
-          </p>
-        </div>
-
-        <div className="flex items-center justify-between gap-3 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-3.5 py-2.5">
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
-              <InfinityIcon className="h-3.5 w-3.5 shrink-0 text-violet-500" />
-              <span>无限制模式</span>
-            </div>
-            <p className="mt-0.5 text-[11.5px] leading-snug text-[var(--text-tertiary)]">
-              不管单议题与总轮次上限，也不接受发起拍板卡（AI 自主决策持续推进）。
-            </p>
-          </div>
-          <Switch checked={unlimitedMode} onCheckedChange={setUnlimitedMode} ariaLabel="无限制模式" />
-        </div>
-
-        <div>
-          <span className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">协作模式</span>
-          <LiquidGlassSegmented
-            fullWidth
-            size="sm"
-            ariaLabel="协作模式"
-            value={groupMode}
-            onChange={setGroupMode}
-            options={[
-              { id: 'open', label: '开放协作（本机多仓联动）' },
-              { id: 'collab', label: '多人合作（严格路径隔离）' },
-            ]}
-          />
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="block">
-            <span className="text-[12px] font-medium text-[var(--text-secondary)]">首条主线名称</span>
-            <input
-              type="text"
-              value={trackTitle}
-              onChange={(e) => setTrackTitle(e.target.value)}
-              placeholder="主线一"
-              className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px]"
-            />
-          </label>
-          <label className="block">
-            <span className="text-[12px] font-medium text-[var(--text-secondary)]">主线核心目标</span>
-            <input
-              type="text"
-              value={goal}
-              onChange={(e) => setGoal(e.target.value)}
-              placeholder="例如：完成接口迁移并通过全量测试"
-              className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px]"
-            />
-          </label>
-        </div>
-
-        <label className="block">
-          <span className="text-[12px] font-medium text-[var(--text-secondary)]">固定必守规则（每行一条，可选）</span>
-          <textarea
-            rows={3}
-            value={rulesText}
-            onChange={(e) => setRulesText(e.target.value)}
-            placeholder="每条规则占一行，AI 每次唤醒都会自动遵守"
-            className="mt-1 w-full rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-[13px]"
-          />
-        </label>
-
-        <div className="flex justify-end gap-2 pt-2">
-          <button
-            type="button"
-            onClick={() => onOpenChange(false)}
-            className="rounded-full px-4 py-2 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            disabled={busy || !name.trim()}
-            style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)', boxShadow: 'var(--cta-shadow)' }}
-            className="rounded-full px-5 py-2 text-[13px] font-medium cursor-pointer disabled:opacity-50"
-          >
-            {busy ? '创建中…' : '创建协作群'}
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
-/* =========================================================================
-   2. Group Status, Tracks & Settings Modal (#groupStatusBtn)
-   ========================================================================= */
 export function GroupStatusModal({
   open,
   onOpenChange,
   group,
-  remoteHubId,
   taskStates,
   onRefresh,
   onGroupDeleted,
@@ -236,7 +30,6 @@ export function GroupStatusModal({
   open: boolean;
   onOpenChange: (o: boolean) => void;
   group: GroupDetail | null;
-  remoteHubId?: string | null;
   taskStates: Record<string, TaskStateMeta>;
   onRefresh: () => Promise<void>;
   onGroupDeleted: () => void;
@@ -321,34 +114,25 @@ export function GroupStatusModal({
       const safeMaxTotal = Math.max(3, Math.min(500, Number(tMaxTotal) || 20));
       const safeBudget = Math.max(safeMaxTotal, Math.min(10000, Number(tRoundBudget) || safeMaxTotal));
       if (addingTrack) {
-        await api.createTrack(
-          group.meta.id,
-          {
-            title: tTitle.trim(),
-            goal: tGoal.trim(),
-            rules,
-            maxTopicRounds: safeTopic,
-            maxTotalRounds: safeMaxTotal,
-          },
-          remoteHubId,
-        );
+        await api.createTrack(group.meta.id, {
+          title: tTitle.trim(),
+          goal: tGoal.trim(),
+          rules,
+          maxTopicRounds: safeTopic,
+          maxTotalRounds: safeMaxTotal,
+        });
         onToast(`已新建主线「${tTitle.trim()}」`, 'success');
       } else if (editingTrack) {
-        await api.updateTrack(
-          group.meta.id,
-          editingTrack.id,
-          {
-            title: tTitle.trim(),
-            goal: tGoal.trim(),
-            nextStep: tNext.trim(),
-            status: tStatus,
-            rules,
-            maxTopicRounds: safeTopic,
-            maxTotalRounds: safeMaxTotal,
-            totalRoundBudget: safeBudget,
-          },
-          remoteHubId,
-        );
+        await api.updateTrack(group.meta.id, editingTrack.id, {
+          title: tTitle.trim(),
+          goal: tGoal.trim(),
+          nextStep: tNext.trim(),
+          status: tStatus,
+          rules,
+          maxTopicRounds: safeTopic,
+          maxTotalRounds: safeMaxTotal,
+          totalRoundBudget: safeBudget,
+        });
         onToast(`已更新主线「${tTitle.trim()}」`, 'success');
       }
       setEditingTrack(null);
@@ -368,7 +152,7 @@ export function GroupStatusModal({
     }
     setBusy(true);
     try {
-      await api.deleteTrack(group.meta.id, track.id, remoteHubId);
+      await api.deleteTrack(group.meta.id, track.id);
       onToast(`已删除主线「${track.title}」`, 'success');
       await onRefresh();
     } catch (err) {
@@ -381,12 +165,10 @@ export function GroupStatusModal({
   const resetTrackRounds = async (track: TrackItem) => {
     setBusy(true);
     try {
-      await api.updateTrack(
-        group.meta.id,
-        track.id,
-        { resetTopicRound: true, extendTotalRounds: true },
-        remoteHubId,
-      );
+      await api.updateTrack(group.meta.id, track.id, {
+        resetTopicRound: true,
+        extendTotalRounds: true,
+      });
       onToast(`已重置「${track.title}」议题轮次并续批总轮次`, 'success');
       await onRefresh();
     } catch (err) {
@@ -401,11 +183,12 @@ export function GroupStatusModal({
     if (!gName.trim()) return;
     setBusy(true);
     try {
-      await api.updateGroupMeta(
-        group.meta.id,
-        { name: gName.trim(), description: gDesc.trim(), chatStyle: gChatStyle, groupMode: gMode },
-        remoteHubId,
-      );
+      await api.updateGroupMeta(group.meta.id, {
+        name: gName.trim(),
+        description: gDesc.trim(),
+        chatStyle: gChatStyle,
+        groupMode: gMode,
+      });
       onToast('群设置已保存', 'success');
       await onRefresh();
     } catch (err) {
@@ -418,7 +201,7 @@ export function GroupStatusModal({
   const togglePause = async () => {
     setBusy(true);
     try {
-      await api.updateGroupMeta(group.meta.id, { paused: !group.meta.paused }, remoteHubId);
+      await api.updateGroupMeta(group.meta.id, { paused: !group.meta.paused });
       onToast(group.meta.paused ? '已恢复群协作' : '已暂停自动唤醒', 'success');
       await onRefresh();
     } catch (err) {
@@ -431,7 +214,7 @@ export function GroupStatusModal({
   const toggleUnlimitedMode = async (next: boolean) => {
     setBusy(true);
     try {
-      await api.updateGroupMeta(group.meta.id, { unlimitedMode: next }, remoteHubId);
+      await api.updateGroupMeta(group.meta.id, { unlimitedMode: next });
       onToast(
         next ? '已开启无限制模式（关闭轮次限制并禁用拍板卡）' : '已关闭无限制模式（恢复轮次限制与拍板卡）',
         'success',
@@ -447,7 +230,7 @@ export function GroupStatusModal({
   const dissolveGroup = async () => {
     setBusy(true);
     try {
-      await api.deleteGroup(group.meta.id, remoteHubId);
+      await api.deleteGroup(group.meta.id);
       onToast(`已解散协作群「${group.meta.name}」`, 'success');
       onOpenChange(false);
       onGroupDeleted();
@@ -869,118 +652,6 @@ export function GroupStatusModal({
           </div>
         )}
       </div>
-    </Modal>
-  );
-}
-
-/* =========================================================================
-   3. Redispatch Message Modal
-   ========================================================================= */
-export function RedispatchModal({
-  message,
-  members,
-  groupId,
-  remoteHubId,
-  onClose,
-  onDone,
-  onToast,
-}: {
-  message: HubMessage | null;
-  members: GroupMember[];
-  groupId: string;
-  remoteHubId?: string | null;
-  onClose: () => void;
-  onDone: () => Promise<void>;
-  onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-}) {
-  const aiMembers = members.filter((m) => m.status !== 'left' && !m.isHuman && m.memberId !== 'owner' && m.clientType !== 'human');
-  const [targetId, setTargetId] = useState<string>('');
-  const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    setTargetId('');
-    setNote('');
-  }, [message?.id]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!message) return;
-    setBusy(true);
-    try {
-      await api.redispatchMessage(
-        groupId,
-        message.id,
-        { targetMemberId: targetId || null, note: note.trim() },
-        remoteHubId,
-      );
-      onToast('已发起重新派发', 'success');
-      onClose();
-      await onDone();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '重新派发失败', 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal
-      open={Boolean(message)}
-      onOpenChange={(o) => {
-        if (!o) onClose();
-      }}
-      title={`重新派发 / 改派消息 #${message?.id || ''}`}
-      description="当目标 AI 唤醒失败或需要交由另一位 AI 接手时，可立即重新发起一轮派发。"
-      maxWidthClass="max-w-[460px]"
-    >
-      <form onSubmit={handleSubmit} className="space-y-4 p-5">
-        <div className="rounded-2xl bg-[var(--bg-subtle)] p-3 text-[12.5px] text-[var(--text-secondary)] line-clamp-3">
-          {message?.content}
-        </div>
-        <label className="block">
-          <span className="text-[12px] font-medium text-[var(--text-secondary)]">派发给（留空则按原 @ 成员重试）</span>
-          <select
-            value={targetId}
-            onChange={(e) => setTargetId(e.target.value)}
-            className="mt-1 w-full rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px]"
-          >
-            <option value="">按原消息点名重新唤醒</option>
-            {aiMembers.map((m) => (
-              <option key={m.memberId} value={m.memberId}>
-                {m.name} ({m.status})
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="block">
-          <span className="text-[12px] font-medium text-[var(--text-secondary)]">补充说明（可选）</span>
-          <input
-            type="text"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            placeholder="例如：请优先复核测试日志"
-            className="mt-1 w-full rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[13.5px]"
-          />
-        </label>
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full px-4 py-2 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            disabled={busy}
-            style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)' }}
-            className="rounded-full px-5 py-2 text-[13px] font-medium cursor-pointer disabled:opacity-50"
-          >
-            {busy ? '派发中…' : '确认派发'}
-          </button>
-        </div>
-      </form>
     </Modal>
   );
 }

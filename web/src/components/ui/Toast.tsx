@@ -1,4 +1,3 @@
-import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, ArrowRight, AtSign, CheckCircle2, Info } from 'lucide-react';
 import { APPLE_EASE, cn } from '@/lib/utils';

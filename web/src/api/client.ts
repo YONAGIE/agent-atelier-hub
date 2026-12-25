@@ -10,7 +10,6 @@ import type {
   HubMessage,
   HumanInviteCardRecord,
   MemberSessionHistory,
-  RemoteHubEntry,
   RoleMeta,
   SyncConflictSummary,
   SyncStatusData,
@@ -42,16 +41,12 @@ export function isAbortError(err: unknown): boolean {
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 
-export function apiPrefix(remoteHubId?: string | null): string {
-  return remoteHubId ? `/api/remotes/${encodeURIComponent(remoteHubId)}` : '';
-}
-
 export function attachmentUrl(
   groupId: string,
   attachmentId: string,
-  opts?: { download?: boolean; remoteHubId?: string | null },
+  opts?: { download?: boolean },
 ): string {
-  const base = `${apiPrefix(opts?.remoteHubId)}/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(attachmentId)}`;
+  const base = `/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(attachmentId)}`;
   return opts?.download ? `${base}?download=1` : base;
 }
 
@@ -60,7 +55,6 @@ async function requestJson<T>(
   opts: {
     method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     body?: unknown;
-    remoteHubId?: string | null;
     signal?: AbortSignal;
     timeoutMs?: number;
   } = {},
@@ -81,7 +75,6 @@ async function requestJson<T>(
     bodyStr = JSON.stringify(opts.body);
   }
 
-  const url = `${apiPrefix(opts.remoteHubId)}${path}`;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const controller = new AbortController();
   let timedOut = false;
@@ -104,7 +97,7 @@ async function requestJson<T>(
 
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetch(path, {
       method: fetchMethod,
       headers,
       body: bodyStr,
@@ -251,32 +244,28 @@ export const api = {
     ),
 
   // ===== Groups =====
-  listGroups: (remoteHubId?: string | null, opts?: { signal?: AbortSignal; timeoutMs?: number }) =>
+  listGroups: (opts?: { signal?: AbortSignal; timeoutMs?: number }) =>
     requestJson<{
       groups: GroupSummary[];
       roles?: Record<string, RoleMeta>;
       taskStates?: Record<string, TaskStateMeta>;
-    }>('/api/groups', { remoteHubId, signal: opts?.signal, timeoutMs: opts?.timeoutMs }),
+    }>('/api/groups', { signal: opts?.signal, timeoutMs: opts?.timeoutMs }),
 
-  createGroup: (
-    payload: {
-      name: string;
-      description?: string;
-      groupMode?: 'open' | 'collab';
-      chatStyle?: 'work' | 'chat';
-      unlimitedMode?: boolean;
-      trackTitle?: string;
-      goal?: string;
-      rules?: string[];
-      maxTopicRounds?: number;
-      maxTotalRounds?: number;
-    },
-    remoteHubId?: string | null,
-  ) => requestJson<GroupDetail>('/api/groups', { method: 'POST', body: payload, remoteHubId }),
+  createGroup: (payload: {
+    name: string;
+    description?: string;
+    groupMode?: 'open' | 'collab';
+    chatStyle?: 'work' | 'chat';
+    unlimitedMode?: boolean;
+    trackTitle?: string;
+    goal?: string;
+    rules?: string[];
+    maxTopicRounds?: number;
+    maxTotalRounds?: number;
+  }) => requestJson<GroupDetail>('/api/groups', { method: 'POST', body: payload }),
 
   getGroup: (
     groupId: string,
-    remoteHubId?: string | null,
     opts?: {
       limit?: number;
       afterId?: number;
@@ -293,7 +282,6 @@ export const api = {
     if (opts?.lite) qs.set('lite', '1');
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return requestJson<GroupDetail>(`/api/groups/${encodeURIComponent(groupId)}${suffix}`, {
-      remoteHubId,
       signal: opts?.signal,
       timeoutMs: opts?.timeoutMs,
     });
@@ -309,22 +297,19 @@ export const api = {
       chatStyle?: 'work' | 'chat';
       unlimitedMode?: boolean;
     },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ meta: GroupDetail['meta'] }>(`/api/groups/${encodeURIComponent(groupId)}`, {
       method: 'PATCH',
       body: payload,
-      remoteHubId,
     }),
 
-  deleteGroup: (groupId: string, remoteHubId?: string | null) =>
+  deleteGroup: (groupId: string) =>
     requestJson<{ dissolved: unknown }>(`/api/groups/${encodeURIComponent(groupId)}`, {
       method: 'DELETE',
-      remoteHubId,
     }),
 
-  getOverview: (groupId: string, remoteHubId?: string | null) =>
-    requestJson<GroupOverview>(`/api/groups/${encodeURIComponent(groupId)}/overview`, { remoteHubId }),
+  getOverview: (groupId: string) =>
+    requestJson<GroupOverview>(`/api/groups/${encodeURIComponent(groupId)}/overview`),
 
   // ===== Tracks =====
   createTrack: (
@@ -338,29 +323,26 @@ export const api = {
       maxTopicRounds?: number;
       maxTotalRounds?: number;
     },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ track: TrackItem }>(`/api/groups/${encodeURIComponent(groupId)}/tracks`, {
       method: 'POST',
       body: payload,
-      remoteHubId,
     }),
 
   updateTrack: (
     groupId: string,
     trackId: string,
     payload: Partial<TrackItem> & { resetTopicRound?: boolean; extendTotalRounds?: boolean },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ track: TrackItem }>(
       `/api/groups/${encodeURIComponent(groupId)}/tracks/${encodeURIComponent(trackId)}`,
-      { method: 'PATCH', body: payload, remoteHubId },
+      { method: 'PATCH', body: payload },
     ),
 
-  deleteTrack: (groupId: string, trackId: string, remoteHubId?: string | null) =>
+  deleteTrack: (groupId: string, trackId: string) =>
     requestJson<{ removed: unknown }>(
       `/api/groups/${encodeURIComponent(groupId)}/tracks/${encodeURIComponent(trackId)}`,
-      { method: 'DELETE', remoteHubId },
+      { method: 'DELETE' },
     ),
 
   // ===== Messages, Attachments, Blockers =====
@@ -374,29 +356,26 @@ export const api = {
       attachmentIds?: string[];
       clientMessageId?: string;
     },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ message: HubMessage; deduplicated?: boolean }>(
       `/api/groups/${encodeURIComponent(groupId)}/messages`,
-      { method: 'POST', body: payload, remoteHubId },
+      { method: 'POST', body: payload },
     ),
 
   redispatchMessage: (
     groupId: string,
     msgId: number,
     payload: { targetMemberId?: string | null; note?: string },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ message: HubMessage }>(
       `/api/groups/${encodeURIComponent(groupId)}/messages/${msgId}/redispatch`,
-      { method: 'POST', body: payload, remoteHubId },
+      { method: 'POST', body: payload },
     ),
 
-  markRead: (groupId: string, upToMessageId: number, remoteHubId?: string | null) =>
+  markRead: (groupId: string, upToMessageId: number) =>
     requestJson<{ receipt: unknown }>(`/api/groups/${encodeURIComponent(groupId)}/read`, {
       method: 'POST',
       body: { upToMessageId },
-      remoteHubId,
     }),
 
   resolveBlocker: (
@@ -409,22 +388,19 @@ export const api = {
       extendTotalRounds?: boolean;
       resetTopicRound?: boolean;
     },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ blocker: HubMessage; decisionMessage?: HubMessage | null }>(
       `/api/groups/${encodeURIComponent(groupId)}/blockers/${msgId}/resolve`,
-      { method: 'POST', body: payload, remoteHubId },
+      { method: 'POST', body: payload },
     ),
 
   uploadAttachment: (
     groupId: string,
     payload: { name: string; mimeType: string; base64Data: string; trackId?: string | null },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ attachment: AttachmentRecord }>(`/api/groups/${encodeURIComponent(groupId)}/attachments`, {
       method: 'POST',
       body: payload,
-      remoteHubId,
       timeoutMs: 60_000,
     }),
 
@@ -442,30 +418,28 @@ export const api = {
       replyMode?: string;
       avatar?: { type: 'preset' | 'image'; value: string } | null;
     },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ member: GroupMember }>(
       `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`,
-      { method: 'PATCH', body: payload, remoteHubId },
+      { method: 'PATCH', body: payload },
     ),
 
-  removeMember: (groupId: string, memberId: string, remoteHubId?: string | null) =>
+  removeMember: (groupId: string, memberId: string) =>
     requestJson<{ removed: unknown }>(
       `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`,
-      { method: 'DELETE', remoteHubId },
+      { method: 'DELETE' },
     ),
 
-  leaveGroup: (groupId: string, memberId: string, remoteHubId?: string | null) =>
+  leaveGroup: (groupId: string, memberId: string) =>
     requestJson<{ member: GroupMember }>(
       `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}/leave`,
-      { method: 'POST', body: {}, remoteHubId },
+      { method: 'POST', body: {} },
     ),
 
   createReconnectCode: (
     groupId: string,
     memberId: string,
     payload?: { expiresInMinutes?: number },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{
       reconnect: { code: string; expiresAt?: number; memberName: string };
@@ -475,10 +449,9 @@ export const api = {
     }>(`/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}/reconnect-code`, {
       method: 'POST',
       body: payload || {},
-      remoteHubId,
     }),
 
-  getMemberSession: (groupId: string, memberId: string, remoteHubId?: string | null) =>
+  getMemberSession: (groupId: string, memberId: string) =>
     requestJson<{
       member?: GroupMember;
       history?: MemberSessionHistory;
@@ -487,62 +460,56 @@ export const api = {
       turns?: MemberSessionHistory['turns'];
     }>(
       `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}/session`,
-      { remoteHubId },
     ),
 
   // ===== Invites =====
-  listInvites: (groupId: string, remoteHubId?: string | null) =>
+  listInvites: (groupId: string) =>
     requestJson<{ invites: AiInviteRecord[]; skillUrl: string }>(
       `/api/groups/${encodeURIComponent(groupId)}/invites`,
-      { remoteHubId },
     ),
 
   createInvite: (
     groupId: string,
     payload: { trackId?: string | null; roles?: string[]; maxUses?: number; expiresInMinutes?: number },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ invite: AiInviteRecord; skillUrl: string; redeemUrl: string }>(
       `/api/groups/${encodeURIComponent(groupId)}/invites`,
-      { method: 'POST', body: payload, remoteHubId },
+      { method: 'POST', body: payload },
     ),
 
-  revokeInvite: (groupId: string, code: string, remoteHubId?: string | null) =>
+  revokeInvite: (groupId: string, code: string) =>
     requestJson<{ ok: boolean }>(
       `/api/groups/${encodeURIComponent(groupId)}/invites/${encodeURIComponent(code)}`,
-      { method: 'DELETE', remoteHubId },
+      { method: 'DELETE' },
     ),
 
-  listHumanInviteCards: (groupId: string, remoteHubId?: string | null) =>
+  listHumanInviteCards: (groupId: string) =>
     requestJson<{ cards: HumanInviteCardRecord[] }>(
       `/api/groups/${encodeURIComponent(groupId)}/human-invite-cards`,
-      { remoteHubId },
     ),
 
   createHumanInviteCard: (
     groupId: string,
     payload: { isGroupAdmin?: boolean; maxUses?: number; expiresInMinutes?: number },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{ card: HumanInviteCardRecord; groupName: string; joinUrl: string }>(
       `/api/groups/${encodeURIComponent(groupId)}/human-invite-cards`,
-      { method: 'POST', body: payload, remoteHubId },
+      { method: 'POST', body: payload },
     ),
 
-  revokeHumanInviteCard: (groupId: string, code: string, remoteHubId?: string | null) =>
+  revokeHumanInviteCard: (groupId: string, code: string) =>
     requestJson<{ ok: boolean }>(
       `/api/groups/${encodeURIComponent(groupId)}/human-invite-cards/${encodeURIComponent(code)}`,
-      { method: 'DELETE', remoteHubId },
+      { method: 'DELETE' },
     ),
 
   // ===== Bridge (#471) =====
-  getBridgePanel: (groupId: string, remoteHubId?: string | null) =>
-    requestJson<BridgePanelData>(`/api/groups/${encodeURIComponent(groupId)}/bridge`, { remoteHubId }),
+  getBridgePanel: (groupId: string) =>
+    requestJson<BridgePanelData>(`/api/groups/${encodeURIComponent(groupId)}/bridge`),
 
   pushBulkBridgeUpdates: (
     groupId: string,
     payload: { mode?: 'outdated_or_failed' | 'all'; force?: boolean; memberIds?: string[] },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{
       ok: boolean;
@@ -552,14 +519,12 @@ export const api = {
     }>(`/api/groups/${encodeURIComponent(groupId)}/bridge-update`, {
       method: 'POST',
       body: payload,
-      remoteHubId,
     }),
 
   pushSingleBridgeUpdate: (
     groupId: string,
     memberId: string,
     payload?: { force?: boolean },
-    remoteHubId?: string | null,
   ) =>
     requestJson<{
       ok: boolean;
@@ -570,7 +535,6 @@ export const api = {
     }>(`/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}/bridge-update`, {
       method: 'POST',
       body: payload || { force: true },
-      remoteHubId,
     }),
 
   // ===== Sync Provider =====
@@ -610,16 +574,4 @@ export const api = {
       method: 'PATCH',
       body: { maxRetries },
     }),
-
-  // ===== Remote Hubs (Node Runtime Only) =====
-  listRemotes: () => requestJson<{ enabled: boolean; remotes: RemoteHubEntry[] }>('/api/remotes'),
-
-  connectRemote: (payload: { origin: string; username: string; password: string; label?: string }) =>
-    requestJson<{ ok: boolean; remote: RemoteHubEntry }>('/api/remotes/connect', {
-      method: 'POST',
-      body: payload,
-    }),
-
-  disconnectRemote: (remoteId: string) =>
-    requestJson<{ ok: boolean }>(`/api/remotes/${encodeURIComponent(remoteId)}`, { method: 'DELETE' }),
 };

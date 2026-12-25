@@ -27,7 +27,6 @@ import { Switch } from '@/components/ui/Switch';
 interface MemberDetailModalProps {
   member: GroupMember | null;
   group: GroupDetail | null;
-  remoteHubId?: string | null;
   roles: Record<string, RoleMeta>;
   personaPresets: PersonaPreset[];
   onClose: () => void;
@@ -39,7 +38,6 @@ interface MemberDetailModalProps {
 export function MemberDetailModal({
   member,
   group,
-  remoteHubId,
   roles,
   personaPresets,
   onClose,
@@ -90,7 +88,7 @@ export function MemberDetailModal({
     let active = true;
     setSessionLoading(true);
     api
-      .getMemberSession(group.meta.id, member.memberId, remoteHubId)
+      .getMemberSession(group.meta.id, member.memberId)
       .then((res) => {
         if (!active) return;
         const hist = res.history || {
@@ -110,7 +108,7 @@ export function MemberDetailModal({
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [member?.memberId, member?.lastSeenAt, group?.meta.id, tab, remoteHubId]);
+  }, [member?.memberId, member?.lastSeenAt, group?.meta.id, tab]);
 
   if (!member || !group) return null;
 
@@ -167,7 +165,7 @@ export function MemberDetailModal({
       if (canToggleAdmin) {
         payload.isGroupAdmin = isAdmin;
       }
-      await api.updateMember(group.meta.id, member.memberId, payload, remoteHubId);
+      await api.updateMember(group.meta.id, member.memberId, payload);
       onToast(`已更新「${name.trim() || member.name}」的资料`, 'success');
       await onUpdated();
       onClose();
@@ -181,7 +179,7 @@ export function MemberDetailModal({
   const handleReconnectCode = async () => {
     setBusy(true);
     try {
-      const res = await api.createReconnectCode(group.meta.id, member.memberId, {}, remoteHubId);
+      const res = await api.createReconnectCode(group.meta.id, member.memberId, {});
       setReconnectResult({
         code: res.reconnect.code,
         prompt: res.prompt,
@@ -214,7 +212,7 @@ export function MemberDetailModal({
   const handleKick = async () => {
     setBusy(true);
     try {
-      await api.removeMember(group.meta.id, member.memberId, remoteHubId);
+      await api.removeMember(group.meta.id, member.memberId);
       onToast(`已将「${member.name}」移出群组`, 'success');
       await onUpdated();
       onClose();
@@ -228,7 +226,7 @@ export function MemberDetailModal({
   const handleLeave = async () => {
     setBusy(true);
     try {
-      await api.leaveGroup(group.meta.id, member.memberId, remoteHubId);
+      await api.leaveGroup(group.meta.id, member.memberId);
       onToast('已退出该协作群', 'success');
       await onUpdated();
       onClose();
@@ -345,7 +343,6 @@ export function MemberDetailModal({
                   value={avatar}
                   onChange={setAvatar}
                   groupId={group.meta.id}
-                  remoteHubId={remoteHubId}
                   compact
                   onError={(m) => onToast(m, 'error')}
                 />

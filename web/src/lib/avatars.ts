@@ -28,7 +28,6 @@ export const AVATAR_PRESET_LIST = Object.values(ORIGINAL_AVATAR_PRESETS);
 export function resolveAvatarImageSrc(
   avatar: AvatarValue | null | undefined,
   groupId?: string | null,
-  remoteHubId?: string | null,
 ): string | null {
   if (!avatar || avatar.type !== 'image' || !avatar.value) return null;
   const val = avatar.value.trim();
@@ -37,11 +36,10 @@ export function resolveAvatarImageSrc(
     return val;
   }
   if (val.startsWith('att_')) {
-    const prefix = remoteHubId ? `/api/remotes/${encodeURIComponent(remoteHubId)}` : '';
     if (groupId) {
-      return `${prefix}/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(val)}`;
+      return `/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(val)}`;
     }
-    return `${prefix}/api/auth/avatar/${encodeURIComponent(val)}`;
+    return `/api/auth/avatar/${encodeURIComponent(val)}`;
   }
   return null;
 }

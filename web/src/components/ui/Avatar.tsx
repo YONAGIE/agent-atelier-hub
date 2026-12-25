@@ -84,7 +84,6 @@ interface HubAvatarProps {
   avatar?: AvatarValue | null;
   name?: string;
   groupId?: string | null;
-  remoteHubId?: string | null;
   status?: GroupMember['status'] | null;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
   className?: string;
@@ -110,7 +109,6 @@ export function HubAvatar({
   avatar,
   name,
   groupId,
-  remoteHubId,
   status,
   size = 'md',
   className,
@@ -119,7 +117,7 @@ export function HubAvatar({
   const [imgFailed, setImgFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const retryTimerRef = useRef<number | null>(null);
-  const baseSrc = resolveAvatarImageSrc(avatar, groupId, remoteHubId);
+  const baseSrc = resolveAvatarImageSrc(avatar, groupId);
   const presetId = avatar?.type === 'preset' ? avatar.value : 'moss-calm';
 
   useEffect(() => {

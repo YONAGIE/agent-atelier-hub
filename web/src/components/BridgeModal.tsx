@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,7 +18,6 @@ interface BridgeModalProps {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   group: GroupDetail | null;
-  remoteHubId?: string | null;
   activeOrigin: string;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -37,7 +36,6 @@ export function BridgeModal({
   open,
   onOpenChange,
   group,
-  remoteHubId,
   activeOrigin,
   onToast,
 }: BridgeModalProps) {
@@ -49,14 +47,14 @@ export function BridgeModal({
     if (!group) return;
     setLoading(true);
     try {
-      const res = await api.getBridgePanel(group.meta.id, remoteHubId);
+      const res = await api.getBridgePanel(group.meta.id);
       setData(res);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '加载桥接状态失败', 'error');
     } finally {
       setLoading(false);
     }
-  }, [group, remoteHubId, onToast]);
+  }, [group, onToast]);
 
   useEffect(() => {
     if (open && group) {
@@ -68,7 +66,7 @@ export function BridgeModal({
     if (!group) return;
     setPushingId('__bulk__');
     try {
-      const res = await api.pushBulkBridgeUpdates(group.meta.id, { mode, force: true }, remoteHubId);
+      const res = await api.pushBulkBridgeUpdates(group.meta.id, { mode, force: true });
       const count = res.pushed?.length || 0;
       const legacy = res.skippedLegacy?.length || 0;
       onToast(
@@ -91,7 +89,7 @@ export function BridgeModal({
     if (!group) return;
     setPushingId(memberId);
     try {
-      const res = await api.pushSingleBridgeUpdate(group.meta.id, memberId, { force: true }, remoteHubId);
+      const res = await api.pushSingleBridgeUpdate(group.meta.id, memberId, { force: true });
       if (res.legacy) {
         onToast(res.message || '旧版桥接请复制升级指令', 'info');
       } else {
@@ -184,7 +182,6 @@ export function BridgeModal({
                       avatar={memberAvatarMap[m.memberId]}
                       name={m.name}
                       groupId={group?.meta.id}
-                      remoteHubId={remoteHubId}
                       status={m.status}
                       size="sm"
                     />

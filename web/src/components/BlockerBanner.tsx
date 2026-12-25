@@ -1,4 +1,3 @@
-import React from 'react';
 import { ArrowRight, ShieldAlert } from 'lucide-react';
 import type { HubMessage } from '@/types/hub';
 

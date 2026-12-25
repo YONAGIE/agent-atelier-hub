@@ -24,7 +24,6 @@ import { LiquidGlassSegmented } from '@/components/ui/LiquidGlassSegmented';
 
 interface InspectorProps {
   group: GroupDetail;
-  remoteHubId?: string | null;
   activeOrigin: string;
   roles: Record<string, RoleMeta>;
   invites: AiInviteRecord[];
@@ -43,7 +42,6 @@ interface InspectorProps {
 
 export const Inspector = React.memo(function Inspector({
   group,
-  remoteHubId,
   activeOrigin,
   roles,
   invites,
@@ -115,7 +113,6 @@ export const Inspector = React.memo(function Inspector({
           avatar={m.avatar}
           name={m.name}
           groupId={group.meta.id}
-          remoteHubId={remoteHubId}
           status={m.status}
           size="sm"
         />

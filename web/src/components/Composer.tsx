@@ -48,7 +48,6 @@ export interface ComposerHandle {
 
 interface ComposerProps {
   groupId: string;
-  remoteHubId?: string | null;
   myMemberId?: string | null;
   onSend: (text: string) => void;
   sending?: boolean;
@@ -124,7 +123,6 @@ export const Composer = React.memo(
   forwardRef<ComposerHandle, ComposerProps>(function Composer(
     {
       groupId,
-      remoteHubId,
       myMemberId,
       onSend,
       sending = false,
@@ -156,21 +154,32 @@ export const Composer = React.memo(
     const [mentionQuery, setMentionQuery] = useState('');
     const [mentionIndex, setMentionIndex] = useState(0);
 
-    const draftStorageKey = `hub_draft:${remoteHubId || 'local'}:${groupId}`;
+    const draftStorageKey = `hub_draft:${groupId}`;
+    const legacyDraftStorageKey = `hub_draft:local:${groupId}`;
     const loadedDraftKeyRef = useRef<string>('');
 
-    // Restore per-group draft when opening or switching groups (never lose typed text on mobile app switches!)
+    // Restore per-group draft when opening or switching groups (with one-time fallback for legacy key)
     useEffect(() => {
       let restored = '';
       try {
-        restored = localStorage.getItem(draftStorageKey) || '';
+        const direct = localStorage.getItem(draftStorageKey);
+        if (direct !== null) {
+          restored = direct;
+        } else {
+          const legacy = localStorage.getItem(legacyDraftStorageKey) || '';
+          restored = legacy;
+          if (legacy) {
+            localStorage.setItem(draftStorageKey, legacy);
+            localStorage.removeItem(legacyDraftStorageKey);
+          }
+        }
       } catch {
         restored = '';
       }
       loadedDraftKeyRef.current = draftStorageKey;
       setValue(restored);
       setMentionOpen(false);
-    }, [draftStorageKey]);
+    }, [draftStorageKey, legacyDraftStorageKey]);
 
     // Persist per-group draft cleanly whenever text changes
     useEffect(() => {
@@ -481,7 +490,6 @@ export const Composer = React.memo(
                         avatar={cand.member.avatar}
                         name={cand.member.name}
                         groupId={groupId}
-                        remoteHubId={remoteHubId}
                         status={cand.member.status}
                         size="xs"
                       />

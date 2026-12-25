@@ -22,6 +22,7 @@ import { attachmentUrl } from '@/api/client';
 import { cn, formatBytes, formatTime } from '@/lib/utils';
 import { mentionTagLabel, type MentionHitKind } from '@/lib/mentions';
 import { HubAvatar } from '@/components/ui/Avatar';
+import { useLongPress } from '@/hooks/useLongPress';
 import { EMPTY_RECEIPTS, useHubStore } from '@/store/useHubStore';
 
 const RichMarkdownBody = lazy(() => import('@/components/RichMarkdownBody'));
@@ -261,60 +262,52 @@ export const ChatMessage = React.memo(function ChatMessage({
   onAvatarLongPress,
   onToast,
 }: ChatMessageProps) {
-  const avatarLongPressTimerRef = useRef<number | null>(null);
-  const avatarLongPressFiredRef = useRef(false);
-  const avatarPressOriginRef = useRef<{ x: number; y: number } | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (avatarLongPressTimerRef.current !== null) {
-        window.clearTimeout(avatarLongPressTimerRef.current);
-      }
-    };
-  }, []);
-
-  const clearAvatarLongPress = () => {
-    if (avatarLongPressTimerRef.current !== null) {
-      window.clearTimeout(avatarLongPressTimerRef.current);
-      avatarLongPressTimerRef.current = null;
-    }
-    avatarPressOriginRef.current = null;
-  };
   const bubbleRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [needsCollapse, setNeedsCollapse] = useState(false);
   const [customDecision, setCustomDecision] = useState('');
   const [resolving, setResolving] = useState(false);
-  const [touchPressing, setTouchPressing] = useState(false);
 
-  const longPressRef = useRef<{
-    timer: number | null;
-    startX: number;
-    startY: number;
-    triggered: boolean;
-  }>({ timer: null, startX: 0, startY: 0, triggered: false });
+  const canOpenMenu = !message._pending && !message._failed;
+  const canAvatarMention = !isMe && Boolean(senderMember && onAvatarLongPress);
 
-  const clearLongPress = () => {
-    if (longPressRef.current.timer !== null) {
-      window.clearTimeout(longPressRef.current.timer);
-      longPressRef.current.timer = null;
-    }
-    setTouchPressing(false);
-  };
+  const avatarLongPress = useLongPress({
+    enabled: canAvatarMention,
+    delayMs: 420,
+    moveThresholdPx: 8,
+    onLongPress: () => {
+      if (senderMember && onAvatarLongPress) {
+        onAvatarLongPress(senderMember);
+      }
+    },
+  });
+
+  const bubbleLongPress = useLongPress({
+    enabled: canOpenMenu,
+    delayMs: 420,
+    moveThresholdPx: 10,
+    onLongPress: ({ x, y }) => {
+      // Clear any accidental native selection before opening menu
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        // Ignore
+      }
+      onOpenContextMenu(message, x, y);
+    },
+  });
 
   useEffect(() => {
     const el = bubbleRef.current;
     if (!el) return;
     const onSelectStart = (e: Event) => {
-      if (longPressRef.current.timer !== null || longPressRef.current.triggered) {
+      if (bubbleLongPress.isActiveOrFired()) {
         e.preventDefault();
       }
     };
     el.addEventListener('selectstart', onSelectStart);
     return () => el.removeEventListener('selectstart', onSelectStart);
-  }, []);
-
-  useEffect(() => clearLongPress, []);
+  }, [bubbleLongPress.isActiveOrFired]);
 
   // Skip expensive DOM scrollHeight reflow on short messages; measure long candidates asynchronously and observe lazy Markdown/KaTeX height updates
   useEffect(() => {
@@ -382,7 +375,6 @@ export const ChatMessage = React.memo(function ChatMessage({
       : TYPE_META[message.type];
 
   const isClipped = needsCollapse && !expanded;
-  const canOpenMenu = !message._pending && !message._failed;
 
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!canOpenMenu) return;
@@ -402,44 +394,21 @@ export const ChatMessage = React.memo(function ChatMessage({
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, a, input, textarea')) return;
     const t = e.touches[0];
-    clearLongPress();
-    setTouchPressing(true);
-    longPressRef.current.startX = t.clientX;
-    longPressRef.current.startY = t.clientY;
-    longPressRef.current.triggered = false;
-    longPressRef.current.timer = window.setTimeout(() => {
-      longPressRef.current.timer = null;
-      longPressRef.current.triggered = true;
-      setTouchPressing(false);
-      // Clear any accidental native selection before opening menu
-      try {
-        window.getSelection()?.removeAllRanges();
-      } catch {}
-      try {
-        navigator.vibrate?.(12);
-      } catch {}
-      onOpenContextMenu(message, t.clientX, t.clientY);
-    }, 420);
+    bubbleLongPress.start(t.clientX, t.clientY);
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (longPressRef.current.timer === null || e.touches.length !== 1) return;
+    if (e.touches.length !== 1) return;
     const t = e.touches[0];
-    if (
-      Math.abs(t.clientX - longPressRef.current.startX) > 10 ||
-      Math.abs(t.clientY - longPressRef.current.startY) > 10
-    ) {
-      clearLongPress();
-    }
+    bubbleLongPress.move(t.clientX, t.clientY);
   };
 
   const handleTouchEndOrCancel = () => {
-    clearLongPress();
+    bubbleLongPress.cancel();
   };
 
   const handleClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (longPressRef.current.triggered) {
-      longPressRef.current.triggered = false;
+    if (bubbleLongPress.consumeFired()) {
       e.preventDefault();
       e.stopPropagation();
     }
@@ -493,40 +462,25 @@ export const ChatMessage = React.memo(function ChatMessage({
         className="pt-0.5 shrink-0 select-none"
         title={!isMe && senderMember ? '点击查看状态 · 长按 @对方' : undefined}
         onPointerDown={
-          !isMe && senderMember && onAvatarLongPress
+          canAvatarMention
             ? (e) => {
                 if (e.pointerType === 'mouse' && e.button !== 0) return;
-                clearAvatarLongPress();
-                avatarLongPressFiredRef.current = false;
-                avatarPressOriginRef.current = { x: e.clientX, y: e.clientY };
-                const targetMember = senderMember;
-                avatarLongPressTimerRef.current = window.setTimeout(() => {
-                  avatarLongPressTimerRef.current = null;
-                  avatarLongPressFiredRef.current = true;
-                  try {
-                    navigator.vibrate?.(12);
-                  } catch {}
-                  onAvatarLongPress(targetMember);
-                }, 420);
+                avatarLongPress.start(e.clientX, e.clientY);
               }
             : undefined
         }
         onPointerMove={
-          !isMe && senderMember && onAvatarLongPress
+          canAvatarMention
             ? (e) => {
-                const origin = avatarPressOriginRef.current;
-                if (!origin) return;
-                if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 8) {
-                  clearAvatarLongPress();
-                }
+                avatarLongPress.move(e.clientX, e.clientY);
               }
             : undefined
         }
-        onPointerUp={clearAvatarLongPress}
-        onPointerCancel={clearAvatarLongPress}
-        onPointerLeave={clearAvatarLongPress}
+        onPointerUp={avatarLongPress.cancel}
+        onPointerCancel={avatarLongPress.cancel}
+        onPointerLeave={avatarLongPress.cancel}
         onContextMenu={
-          !isMe && senderMember && onAvatarLongPress
+          canAvatarMention
             ? (e) => {
                 e.preventDefault();
               }
@@ -543,10 +497,7 @@ export const ChatMessage = React.memo(function ChatMessage({
             senderMember
               ? (e) => {
                   e.stopPropagation();
-                  if (avatarLongPressFiredRef.current) {
-                    avatarLongPressFiredRef.current = false;
-                    return;
-                  }
+                  if (avatarLongPress.consumeFired()) return;
                   onAvatarClick(senderMember, e.currentTarget);
                 }
               : undefined
@@ -648,7 +599,7 @@ export const ChatMessage = React.memo(function ChatMessage({
               isMe ? 'rounded-tr-[6px]' : 'rounded-tl-[6px]',
               !isMe && mentionKind === 'direct' && 'ring-1 ring-rose-500/20',
               !isMe && mentionKind && mentionKind !== 'direct' && 'ring-1 ring-amber-500/20',
-              touchPressing && 'is-touch-pressing scale-[0.985]',
+              bubbleLongPress.pressing && 'is-touch-pressing scale-[0.985]',
               message._pending && 'opacity-80',
               message._failed && 'ring-1 ring-rose-500/45',
             )}
@@ -963,19 +914,31 @@ export const ChatMessage = React.memo(function ChatMessage({
   const nm = next.message;
   if (
     pm.id !== nm.id ||
+    pm.type !== nm.type ||
     pm._pending !== nm._pending ||
     pm._failed !== nm._failed ||
     pm._errorText !== nm._errorText ||
     pm.content !== nm.content ||
     pm.contentFormat !== nm.contentFormat ||
+    pm.trackTitle !== nm.trackTitle ||
+    pm.purpose !== nm.purpose ||
+    pm.deliverableKind !== nm.deliverableKind ||
+    pm.replyTo?.id !== nm.replyTo?.id ||
+    pm.replyTo?.content !== nm.replyTo?.content ||
     pm.blockerStatus !== nm.blockerStatus ||
     pm.blockerKind !== nm.blockerKind ||
+    (pm.blockerOptions?.length || 0) !== (nm.blockerOptions?.length || 0) ||
     pm.heldAt !== nm.heldAt ||
     pm.resolutionNote !== nm.resolutionNote ||
     pm.dispatchWarning !== nm.dispatchWarning ||
     (pm.attachments?.length || 0) !== (nm.attachments?.length || 0)
   ) {
     return false;
+  }
+  if (pm.attachments && nm.attachments) {
+    for (let i = 0; i < pm.attachments.length; i += 1) {
+      if (pm.attachments[i]?.id !== nm.attachments[i]?.id) return false;
+    }
   }
   if (
     prev.senderMember?.name !== next.senderMember?.name ||
@@ -985,10 +948,11 @@ export const ChatMessage = React.memo(function ChatMessage({
     prev.senderMember?.lastSeenAt !== next.senderMember?.lastSeenAt ||
     prev.senderMember?.remark !== next.senderMember?.remark ||
     prev.senderMember?.trackId !== next.senderMember?.trackId ||
+    prev.senderMember?.avatar?.type !== next.senderMember?.avatar?.type ||
     prev.senderMember?.avatar?.value !== next.senderMember?.avatar?.value
   ) {
     return false;
   }
-  if (prev.members.length !== next.members.length) return false;
+  if (prev.members !== next.members) return false;
   return true;
 });

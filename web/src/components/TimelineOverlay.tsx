@@ -18,7 +18,6 @@ interface TimelineOverlayProps {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   group: GroupDetail | null;
-  remoteHubId?: string | null;
   onJumpToMessage: (msgId: number) => void;
 }
 
@@ -50,7 +49,7 @@ const KIND_STYLE: Record<TimelineItem['kind'], { label: string; tone: string; ic
   },
 };
 
-export function TimelineOverlay({ open, onOpenChange, group, remoteHubId, onJumpToMessage }: TimelineOverlayProps) {
+export function TimelineOverlay({ open, onOpenChange, group, onJumpToMessage }: TimelineOverlayProps) {
   const [kindFilter, setKindFilter] = useState<'all' | 'deliverable' | 'review' | 'blocker'>('all');
   const [trackFilter, setTrackFilter] = useState<string>('ALL');
   const [fetchedItems, setFetchedItems] = useState<TimelineItem[] | null>(null);
@@ -59,7 +58,7 @@ export function TimelineOverlay({ open, onOpenChange, group, remoteHubId, onJump
     if (!open || !group?.meta?.id) return;
     let active = true;
     api
-      .getOverview(group.meta.id, remoteHubId)
+      .getOverview(group.meta.id)
       .then((ov) => {
         if (active) setFetchedItems(ov.timeline || []);
       })
@@ -67,7 +66,7 @@ export function TimelineOverlay({ open, onOpenChange, group, remoteHubId, onJump
     return () => {
       active = false;
     };
-  }, [open, group?.meta?.id, group?.messages?.length, remoteHubId]);
+  }, [open, group?.meta?.id, group?.messages?.length]);
 
   const items = fetchedItems ?? group?.overview?.timeline ?? [];
   const tracks = group?.state?.tracks || [];

@@ -113,10 +113,6 @@ export interface GroupSummary {
   myMemberId?: string | null;
   isGroupOwner?: boolean;
   isGroupAdmin?: boolean;
-  // Client-augmented for Node hybrid remote hubs
-  remoteHubId?: string | null;
-  remoteHubLabel?: string | null;
-  remoteOrigin?: string | null;
 }
 
 export interface TrackItem {
@@ -451,16 +447,6 @@ export interface SyncConflictSummary {
     updatedAt?: string | null;
     groups?: Array<{ id: string; name: string; messageCount: number; memberCount: number }>;
   };
-}
-
-export interface RemoteHubEntry {
-  id: string;
-  label: string;
-  origin: string;
-  username?: string;
-  accountName?: string;
-  connectedAt?: string;
-  status?: string;
 }
 
 export interface SessionHistoryTurn {

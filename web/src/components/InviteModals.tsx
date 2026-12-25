@@ -14,7 +14,6 @@ export function AiInviteModal({
   open,
   onOpenChange,
   group,
-  remoteHubId,
   activeOrigin,
   roles,
   onCreated,
@@ -23,7 +22,6 @@ export function AiInviteModal({
   open: boolean;
   onOpenChange: (o: boolean) => void;
   group: GroupDetail | null;
-  remoteHubId?: string | null;
   activeOrigin: string;
   roles: Record<string, RoleMeta>;
   onCreated: () => Promise<void>;
@@ -68,7 +66,6 @@ export function AiInviteModal({
           maxUses,
           expiresInMinutes: expiresHours * 60,
         },
-        remoteHubId,
       );
       setCreatedInv(res.invite);
       const prompt = buildInvitePromptText(res.invite, group, roles, activeOrigin);
@@ -236,14 +233,12 @@ export function HumanInviteModal({
   open,
   onOpenChange,
   group,
-  remoteHubId,
   onCreated,
   onToast,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   group: GroupDetail | null;
-  remoteHubId?: string | null;
   onCreated: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
@@ -275,7 +270,6 @@ export function HumanInviteModal({
           maxUses,
           expiresInMinutes: expiresDays * 24 * 60,
         },
-        remoteHubId,
       );
       setCreatedCard({ card: res.card, joinUrl: res.joinUrl });
       await copyToClipboard(res.joinUrl);

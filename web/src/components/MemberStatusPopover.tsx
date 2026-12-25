@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { GroupMember, RoleMeta, SessionHistoryTurn, TrackItem } from '@/types/hub';
 import { api } from '@/api/client';
@@ -9,7 +9,6 @@ interface MemberStatusPopoverProps {
   member: GroupMember | null;
   anchorRect: DOMRect | null;
   groupId: string;
-  remoteHubId?: string | null;
   roles: Record<string, RoleMeta>;
   tracks: TrackItem[];
   onClose: () => void;
@@ -50,7 +49,6 @@ export function MemberStatusPopover({
   member,
   anchorRect,
   groupId,
-  remoteHubId,
   roles,
   tracks,
   onClose,
@@ -75,7 +73,7 @@ export function MemberStatusPopover({
     if (!member || isHumanMember || !groupId) return;
     let active = true;
     api
-      .getMemberSession(groupId, member.memberId, remoteHubId)
+      .getMemberSession(groupId, member.memberId)
       .then((res) => {
         if (!active) return;
         const turns = res.history?.turns || res.turns || [];
@@ -88,7 +86,7 @@ export function MemberStatusPopover({
     return () => {
       active = false;
     };
-  }, [member?.memberId, member?.status, member?.lastSeenAt, isHumanMember, groupId, remoteHubId]);
+  }, [member?.memberId, member?.status, member?.lastSeenAt, isHumanMember, groupId]);
 
   const vpW = window.visualViewport?.width || window.innerWidth;
   const vpH = window.visualViewport?.height || window.innerHeight;
@@ -143,7 +141,6 @@ export function MemberStatusPopover({
                 avatar={member.avatar}
                 name={member.name}
                 groupId={groupId}
-                remoteHubId={remoteHubId}
                 status={member.status}
                 size="lg"
               />
