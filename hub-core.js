@@ -1447,7 +1447,8 @@ function createHub({
     const latestMessages = readJson(messagesPath(groupId), []);
     const openBlockers = latestMessages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
     const stateSummary = buildStateSummaryText(meta, state, members, openBlockers, member.trackId);
-    const ownerInfo = !member.isHuman ? resolveMemberOwnerInfo({ meta, members }, member) : null;
+    const refreshed = getGroup(groupId) || { meta, state, members };
+    const ownerInfo = !member.isHuman ? resolveMemberOwnerInfo(refreshed, member) : null;
     const enrichedMember = ownerInfo ? { ...member, ...ownerInfo } : member;
 
     return {
@@ -1467,6 +1468,7 @@ function createHub({
       ].join('\n\n'),
       recentMessages: latestMessages.filter((m) => !member.trackId || !m.trackId || m.trackId === member.trackId).slice(-20),
       openBlockers: openBlockers.filter((b) => !member.trackId || !b.trackId || b.trackId === member.trackId),
+      agentContext: getAgentContext(refreshed, member.memberId),
     };
   }
 

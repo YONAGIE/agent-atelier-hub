@@ -4,7 +4,7 @@ import { posix } from 'node:path';
 import core from '../hub-core.js';
 import { createSyncProvider, listSyncDrivers, normalizeSyncRetries } from './sync-provider.js';
 import { createSchema, createFileCache, first, SqlFiles } from './storage.js';
-import { routeRequest, buildSkillMarkdown } from './routes.js';
+import { routeRequest, buildSkillMarkdown, buildPlatformSkillMarkdown } from './routes.js';
 import {
   authenticateRealtimeRequest,
   json,
@@ -1595,6 +1595,20 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/skill.md' && (request.method === 'GET' || request.method === 'HEAD')) {
       const body = buildSkillMarkdown(url.origin);
+      return new Response(request.method === 'HEAD' ? null : body, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+
+    if (url.pathname.startsWith('/skill/') && (request.method === 'GET' || request.method === 'HEAD')) {
+      const guide = url.pathname.slice('/skill/'.length);
+      const body = buildPlatformSkillMarkdown(guide, url.origin);
+      if (!body) return json(404, { error: '平台接入文档不存在' });
       return new Response(request.method === 'HEAD' ? null : body, {
         status: 200,
         headers: {

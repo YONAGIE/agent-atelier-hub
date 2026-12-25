@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { buildSkillMarkdown } from './http/skill-doc.js';
+import { buildSkillMarkdown, buildPlatformSkillMarkdown } from './http/skill-doc.js';
 import {
   checkOrigin,
   formatRouteError,
@@ -43,6 +43,20 @@ export function createHubApp() {
     });
   });
 
+  app.get('/skill/:guide', (c) => {
+    const url = new URL(c.req.url);
+    const body = buildPlatformSkillMarkdown(c.req.param('guide'), url.origin);
+    if (!body) return json(404, { error: '平台接入文档不存在' });
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  });
+
   app.get('/api/health', async (c) => {
     const { env, service } = c.env;
     const url = new URL(c.req.url);
@@ -64,7 +78,7 @@ export function createHubApp() {
       architecture: 'hono-partyserver-drizzle',
       perGroupDo: Boolean(env.GROUP_DO),
       attachmentBackend: env.ATTACHMENTS_R2 ? 'r2' : 'sqlite',
-      bridgeVersion: service.getLatestBridgeVersion?.() || '2.6.0',
+      bridgeVersion: service.getLatestBridgeVersion?.() || '2.7.0',
       ...(bridgeSha256 ? { bridgeSha256 } : {}),
       runtime: service.runtime || 'workers',
       configured: Boolean(env.OWNER_PASSCODE),

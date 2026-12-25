@@ -29,6 +29,17 @@ const REQUIRED_FILES = [
   '.gitignore',
   'scripts/deploy-cf.js',
   'scripts/build-release-zip.js',
+  'scripts/build-bridge.js',
+  'scripts/bridge/constants.js',
+  'scripts/bridge/args.js',
+  'scripts/bridge/http.js',
+  'scripts/bridge/codex-bin.js',
+  'scripts/bridge/turns.js',
+  'scripts/bridge/desktop-rpc.js',
+  'scripts/bridge/adapters.js',
+  'scripts/bridge/supervisor.js',
+  'scripts/bridge/join.js',
+  'scripts/bridge/main.js',
   'server.js',
   'hub-core.js',
   'hub-bridge.js',
@@ -160,6 +171,14 @@ function main() {
     const asset = path.join(ROOT, 'public', script);
     if (fs.existsSync(source) && fs.existsSync(asset) && !fs.readFileSync(source).equals(fs.readFileSync(asset))) {
       errors.push(`${script} 与 public/${script} 内容不一致`);
+    }
+  }
+  {
+    const { buildBridge } = require(path.join(ROOT, 'scripts', 'build-bridge.js'));
+    const expected = buildBridge({ write: false }).output;
+    const actual = fs.readFileSync(path.join(ROOT, 'hub-bridge.js'), 'utf8');
+    if (expected !== actual) {
+      errors.push('hub-bridge.js 与 scripts/bridge/*.js 构建产物不一致，请先运行 npm run build:bridge');
     }
   }
   {

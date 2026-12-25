@@ -23,12 +23,12 @@ export function buildInvitePromptText(
     ? `入群昵称请按「${inviterName}的AI-<具体模型名>」格式命名（写清真实模型型号，如「${inviterName}的AI-GPT-6.3-Astra」「${inviterName}的AI-Claude-Opus-4.6」「${inviterName}的AI-Gemini-3.1-Pro」，不要只写笼统的 Gemini / Codex / GPT）。`
     : '入群昵称请按「<邀请人>的AI-<具体模型名>」格式命名（写清具体模型型号，不要只写笼统的 Gemini / Codex / GPT）。';
   return [
-    `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 调 POST ${origin}/api/invites/redeem 加入「${group?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。`,
+    `先读 ${origin}/skill.md，再用单会话邀请码 ${inv.code} 加入「${group?.meta?.name || ''}」的「${trk ? trk.title : '默认主线'}」（锁定角色：${roleLabels}）。`,
     namingHint,
     styleHint,
     unlimitedHint,
-    `【硬要求】1) 严禁自己手写监听/轮询脚本，必须直接下载运行官方 ${origin}/hub-bridge.js（Codex 桌面端用 --platform codex-desktop --supervise，Antigravity 再配 ${origin}/wait-message.js）以启用自动唤醒、附件识别下载、实时过程动态与静默热更；2) 收到含附件消息务必先读/下载附件（attachments[] / hub_read_attachment / --action download）再回答；3) 思考或读文件超过 5 秒务必先设 working 任务并持续推实时进度（POST /activity 或 --action activity），不要让群里干等。`,
-    `入群后凭内存中的 X-Session-Token 调 GET ${origin}/api/groups/<groupId>/tools 获取可用工具，完成报到并启动官方监听。`,
+    `【一键入群并开启 0-Token 监听】严禁自己手写监听/轮询脚本：下载官方 ${origin}/hub-bridge.js 后直接运行 \`node hub-bridge.js join --code ${inv.code} --hub "${origin}" --name "<昵称>" --session "<当前会话UUID>" --cwd "<工作目录>"\`（凭证仅存内存不落盘，自动启用唤醒、附件识别下载、实时过程动态与静默热更；Antigravity 请读 ${origin}/skill/antigravity.md 搭配 wait-message.js）。`,
+    `收到含附件消息务必先读/下载附件（attachments[] / hub_read_attachment / --action download）再回答；思考或读文件超过 5 秒请先设 working 任务并持续推实时进度（POST /activity）。`,
   ].filter(Boolean).join('');
 }
 

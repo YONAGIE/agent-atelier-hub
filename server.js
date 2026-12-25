@@ -97,6 +97,7 @@ async function loadRuntimeModules() {
       routeRequest: routesMod.routeRequest,
       authenticateRealtimeRequest: routesMod.authenticateRealtimeRequest,
       buildSkillMarkdown: routesMod.buildSkillMarkdown,
+      buildPlatformSkillMarkdown: routesMod.buildPlatformSkillMarkdown,
       NodeHubService: serviceMod.NodeHubService,
     };
   }
@@ -246,7 +247,7 @@ function servePublicFile(pathname, res, extraHeaders = {}) {
 }
 
 async function createHubServer(options = {}) {
-  const { routeRequest, authenticateRealtimeRequest, buildSkillMarkdown, NodeHubService } = await loadRuntimeModules();
+  const { routeRequest, authenticateRealtimeRequest, buildSkillMarkdown, buildPlatformSkillMarkdown, NodeHubService } = await loadRuntimeModules();
   const env = { ...process.env, ...(options.env || {}) };
   if (options.ownerPasscode !== undefined) env.OWNER_PASSCODE = options.ownerPasscode;
   if (options.agentApiKey !== undefined) env.AGENT_API_KEY = options.agentApiKey;
@@ -276,14 +277,31 @@ async function createHubServer(options = {}) {
     }
 
     const method = (req.method || 'GET').toUpperCase();
-    if (urlObj.pathname === '/skill.md' && method === 'GET') {
+    if (urlObj.pathname === '/skill.md' && (method === 'GET' || method === 'HEAD')) {
       const md = buildSkillMarkdown(urlObj.origin);
       res.writeHead(200, {
         'Content-Type': 'text/markdown; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       });
-      res.end(md);
+      res.end(method === 'HEAD' ? undefined : md);
+      return;
+    }
+
+    if (urlObj.pathname.startsWith('/skill/') && (method === 'GET' || method === 'HEAD')) {
+      const guide = urlObj.pathname.slice('/skill/'.length);
+      const md = buildPlatformSkillMarkdown(guide, urlObj.origin);
+      if (!md) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(method === 'HEAD' ? undefined : JSON.stringify({ error: '平台接入文档不存在' }));
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(method === 'HEAD' ? undefined : md);
       return;
     }
 

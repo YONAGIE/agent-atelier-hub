@@ -2,12 +2,13 @@
 'use strict';
 
 /**
- * Agent Atelier Hub — Zero-Token Auto-Wakeup Bridge (Codex / Claude Code)
+ * Agent Atelier Hub — Zero-Token Auto-Wakeup Bridge (Codex / Claude Code / Custom CLI)
+ *
+ * BUILT FILE — DO NOT EDIT DIRECTLY.
+ * Edit modular sources under scripts/bridge/*.js and run: npm run build:bridge
  *
  * Keeps the AI model completely asleep (0 tokens) while long-polling /api/groups/:id/wait.
- * Claims eligible messages returned by the Hub, then runs the exact session in a foreground CLI process.
- *
- * Security: reads HUB_SESSION_TOKEN from environment only; never writes tokens to disk.
+ * Security: reads HUB_SESSION_TOKEN from memory/environment only; never writes tokens to disk.
  */
 
 const fs = require('fs');
@@ -19,12 +20,20 @@ const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 const { StringDecoder } = require('string_decoder');
 
-const BRIDGE_VERSION = '2.6.0';
+// ===== Module: scripts/bridge/constants.js =====
+// @bridge-module: constants.js
+const BRIDGE_VERSION = '2.7.0';
 const ATTACHMENT_DOWNLOAD_MAX_BYTES = 15 * 1024 * 1024;
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const AUTO_UPDATE_BACKOFF_MS = [60_000, 300_000, 900_000];
 const AUTO_UPDATE_MAX_FAILURES = 3;
 const SENSITIVE_PATH_SEGMENT_RE = /^(?:\.ssh|\.gnupg|\.git|\.env(?:\..+)?|\.bashrc|\.bash_profile|\.zshrc|\.profile|\.npmrc|\.netrc|authorized_keys|id_rsa|id_ed25519)$/i;
+
+const STOPPED_STATUSES = new Set([401, 403, 404]);
+const RETRY_DELAY = 4_000;
+const SESSION_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const MODEL_PATTERN = /^[a-zA-Z0-9._:/-]{1,128}$/;
+const CODEX_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
 function parseBridgeVersion(value) {
   if (typeof value !== 'string') return null;
@@ -122,10 +131,93 @@ function createStreamRedactor(secrets, onSafeText) {
   };
 }
 
+function computeBackoffMs(attempt, baseMs = 2_000, maxMs = 60_000) {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, (Number(attempt) || 1) - 1)));
+  const jitter = 0.85 + Math.random() * 0.3;
+  return Math.max(500, Math.min(maxMs, Math.round(exp * jitter)));
+}
+
+function sleepAbortable(ms, signal = null) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, waitMs);
+    if (signal) signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+function delayRetry(attempt = 1) {
+  return sleepAbortable(attempt > 1 ? computeBackoffMs(attempt, 2_000, 60_000) : RETRY_DELAY);
+}
+
+function isSafeHubUpdateUrl(hubUrl) {
+  try {
+    const parsed = new URL(String(hubUrl || ''));
+    if (parsed.protocol === 'https:') return true;
+    const host = parsed.hostname.toLowerCase();
+    return parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1');
+  } catch {
+    return false;
+  }
+}
+
+function isWithinAllowedDir(targetPath, rootDir) {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(targetPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function hubApiBase(opts) {
+  return opts.hub + '/api/groups/' + encodeURIComponent(opts.group);
+}
+
+function combineAbortSignals(timeoutMs, externalSignal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([timeoutSignal, externalSignal]);
+  const controller = new AbortController();
+  const abort = () => {
+    try { controller.abort(); } catch { /* ignore */ }
+  };
+  if (externalSignal.aborted || timeoutSignal.aborted) {
+    abort();
+  } else {
+    externalSignal.addEventListener('abort', abort, { once: true });
+    timeoutSignal.addEventListener('abort', abort, { once: true });
+  }
+  return controller.signal;
+}
+
+function isAbortLikeError(error) {
+  return Boolean(error && (error.name === 'AbortError' || error.code === 'ABORT_ERR' || /aborted/i.test(String(error.message || ''))));
+}
+
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1B\][^\x07]*\x07/g, '');
+}
+
+// ===== Module: scripts/bridge/args.js =====
+// @bridge-module: args.js
 function parseArgs(argv) {
+  const isJoinCmd = argv[2] === 'join';
   const out = {
+    command: isJoinCmd ? 'join' : 'listen',
+    code: '',
+    remark: '',
+    avatar: '',
+    persona: '',
+    clientType: '',
+    joinOnly: false,
     hub: (process.env.HUB_URL || '').replace(/\/+$/, ''),
-    platform: 'codex',
+    platform: isJoinCmd ? 'auto' : 'codex',
     group: '',
     name: '',
     session: '',
@@ -164,6 +256,7 @@ function parseArgs(argv) {
     handoverIpc: false,
     lifecycleStdin: false,
     supervise: false,
+    noSupervise: false,
     workerInternal: false,
     readyLine: false,
     watchReload: false,
@@ -171,10 +264,18 @@ function parseArgs(argv) {
     autoUpdate: true,
     showVersion: false,
   };
-  for (let i = 2; i < argv.length; i++) {
+  const startIdx = isJoinCmd ? 3 : 2;
+  for (let i = startIdx; i < argv.length; i++) {
     const k = argv[i];
     const v = argv[i + 1];
-    if (k === '--hub' && v) { out.hub = v.replace(/\/+$/, ''); i++; }
+    if (k === '--code' && v) { out.code = v.trim(); i++; }
+    else if (k === '--remark' && v !== undefined) { out.remark = v; i++; }
+    else if (k === '--avatar' && v) { out.avatar = v.trim(); i++; }
+    else if (k === '--persona' && v !== undefined) { out.persona = v; i++; }
+    else if (k === '--client-type' && v) { out.clientType = v.trim(); i++; }
+    else if (k === '--join-only' || k === '--redeem-only') { out.joinOnly = true; }
+    else if (k === '--no-supervise') { out.noSupervise = true; out.supervise = false; }
+    else if (k === '--hub' && v) { out.hub = v.replace(/\/+$/, ''); i++; }
     else if (k === '--platform' && v) { out.platform = v.toLowerCase(); i++; }
     else if (k === '--group' && v) { out.group = v; i++; }
     else if (k === '--name' && v) { out.name = v; i++; }
@@ -236,12 +337,116 @@ function parseArgs(argv) {
     else if (k === '--dry-run') { out.dryRun = true; }
   }
   if (out.wakeCmd && !argv.includes('--platform')) out.platform = 'custom';
-  const isCodexLike = out.platform === 'codex' || out.platform === 'codex-desktop';
+  const isCodexLike = out.platform === 'codex' || out.platform === 'codex-desktop' || out.platform === 'auto';
   if (!out.session && isCodexLike) out.session = process.env.CODEX_THREAD_ID || '';
   if (!out.bin) out.bin = (out.platform === 'claude' ? process.env.CLAUDE_BIN : (isCodexLike ? process.env.CODEX_BIN : '')) || '';
   return out;
 }
 
+// ===== Module: scripts/bridge/http.js =====
+// @bridge-module: http.js
+async function fetchExpectedBridgeSha256(hubUrl) {
+  try {
+    const res = await fetch(`${String(hubUrl || '').replace(/\/+$/, '')}/api/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const sha = typeof data?.bridgeSha256 === 'string' ? data.bridgeSha256.trim().toLowerCase() : '';
+    return /^[0-9a-f]{64}$/.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+async function lifecycleRequest(opts, token, route, body, { signal = null, timeoutMs = 35_000, headers: extraHeaders = null } = {}) {
+  const headers = { Accept: 'application/json', 'X-Session-Token': token, ...(extraHeaders || {}) };
+  if (body) headers['Content-Type'] = 'application/json';
+  const response = await fetch(hubApiBase(opts) + route, {
+    method: body ? 'POST' : 'GET',
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+    redirect: 'error',
+    signal: combineAbortSignals(timeoutMs, signal),
+  });
+  const data = await response.json().catch(() => null);
+  if (response.ok && (!data || typeof data !== 'object')) {
+    throw new Error('Hub 没有返回有效的 JSON 状态');
+  }
+  return { status: response.status, ok: response.ok, data };
+}
+
+async function reportBridgeStatus(opts, token, memberId, payload = {}) {
+  if (!opts?.hub || !opts?.group || !token || !memberId) return false;
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  const body = {
+    version: BRIDGE_VERSION,
+    platform: opts.platform || 'codex',
+    mode: opts.workerInternal ? 'supervised' : 'standalone',
+    autoUpdate: opts.autoUpdate !== false,
+    ...payload,
+  };
+  if (body.error) body.error = redactText(String(body.error), secrets).slice(0, 240);
+  try {
+    const res = await lifecycleRequest(
+      opts,
+      token,
+      `/members/${encodeURIComponent(memberId)}/bridge-status`,
+      body,
+      { timeoutMs: 5_000 },
+    );
+    return Boolean(res.ok);
+  } catch {
+    return false;
+  }
+}
+
+function reportActivity(opts, token, payload = {}) {
+  if (!token || !opts?.hub || !opts?.group) return Promise.resolve(false);
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  const url = `${hubApiBase(opts)}/activity`;
+  return fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-Session-Token': token,
+    },
+    body: JSON.stringify({
+      trackId: payload.trackId || null,
+      phase: payload.phase || 'thinking',
+      text: redactText(payload.text || '', secrets),
+      toolName: payload.toolName ? redactText(payload.toolName, secrets) : null,
+      preview: redactText(payload.preview || '', secrets),
+    }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(3_000),
+  }).then(() => true).catch(() => false);
+}
+
+function recordAutoUpdateFailure(runtime, targetVersion) {
+  if (!targetVersion) return;
+  if (runtime.skipAutoVersion === targetVersion) {
+    runtime.autoFailCount = (runtime.autoFailCount || 0) + 1;
+  } else {
+    runtime.skipAutoVersion = targetVersion;
+    runtime.autoFailCount = 1;
+  }
+  const idx = Math.min(AUTO_UPDATE_BACKOFF_MS.length - 1, Math.max(0, runtime.autoFailCount - 1));
+  runtime.autoNextRetryAt = Date.now() + AUTO_UPDATE_BACKOFF_MS[idx];
+}
+
+function shouldSkipAutoVersion(runtime, targetVersion) {
+  if (!targetVersion || runtime.skipAutoVersion !== targetVersion) return false;
+  if ((runtime.autoFailCount || 0) >= AUTO_UPDATE_MAX_FAILURES) return true;
+  return Date.now() < (runtime.autoNextRetryAt || 0);
+}
+
+// ===== Module: scripts/bridge/codex-bin.js =====
+// @bridge-module: codex-bin.js
 function parseCodexVersion(output) {
   const match = String(output || '').match(/(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
   if (!match) return null;
@@ -354,11 +559,9 @@ function findCodexBinary(explicitBin) {
   const localApp = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   if (process.platform === 'win32') {
     const existing = [];
-    // 1. Microsoft Store / MSIX desktop package (works even when listing WindowsApps is denied).
     for (const appxExe of findWindowsAppxCodexPaths()) {
       existing.push(appxExe);
     }
-    // 2. Direct WindowsApps directory scan fallback when listing is permitted.
     try {
       const winApps = 'C:\\Program Files\\WindowsApps';
       if (fs.existsSync(winApps)) {
@@ -369,7 +572,6 @@ function findCodexBinary(explicitBin) {
         }
       }
     } catch { /* ignore permission errors */ }
-    // 3. Standalone / legacy desktop / PATH executables.
     for (const candidate of [
       path.join(localApp, 'OpenAI', 'Codex', 'bin', 'codex.exe'),
       path.join(home, '.codex', '.sandbox-bin', 'codex.exe'),
@@ -407,158 +609,124 @@ function executablePath(bin, cwd) {
   });
 }
 
-const STOPPED_STATUSES = new Set([401, 403, 404]);
-const RETRY_DELAY = 4_000;
-const SESSION_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-const MODEL_PATTERN = /^[a-zA-Z0-9._:/-]{1,128}$/;
-const CODEX_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-
-function computeBackoffMs(attempt, baseMs = 2_000, maxMs = 60_000) {
-  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, (Number(attempt) || 1) - 1)));
-  const jitter = 0.85 + Math.random() * 0.3;
-  return Math.max(500, Math.min(maxMs, Math.round(exp * jitter)));
+function parseForkedCodexSessionId(stdout = '', stderr = '', sourceSession = '') {
+  const src = String(sourceSession || '').trim().toLowerCase();
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const pickIfNew = (candidate) => {
+    const val = String(candidate || '').trim();
+    if (!val || !uuidRe.test(val)) return null;
+    if (src && val.toLowerCase() === src) return null;
+    return val;
+  };
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(line);
+      const found = pickIfNew(obj.thread_id || obj.session_id || obj.sessionId || obj.threadId || obj.id);
+      if (found) return found;
+    } catch { /* ignore non-JSON lines */ }
+  }
+  const combined = `${stdout || ''}\n${stderr || ''}`;
+  const labeled = combined.matchAll(/(?:thread|session)[_\s-]?id["':\s=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi);
+  for (const m of labeled) {
+    const found = pickIfNew(m[1]);
+    if (found) return found;
+  }
+  return null;
 }
 
-function sleepAbortable(ms, signal = null) {
-  const waitMs = Math.max(0, Number(ms) || 0);
-  if (waitMs <= 0) return Promise.resolve();
-  if (signal?.aborted) return Promise.resolve();
+function forkCodexSession(opts, bin, sourceSession, secrets = [], timeoutMs = 30_000) {
   return new Promise((resolve) => {
+    const args = ['exec', 'fork', '--json'];
+    if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
+    args.push(sourceSession);
+
+    let spawnError = null;
+    let stdoutBuf = '';
+    let stderrBuf = '';
     let settled = false;
-    const done = () => {
+    const forkEnv = { ...process.env };
+    delete forkEnv.HUB_SESSION_TOKEN;
+    delete forkEnv.HUB_BRIDGE_AUTH;
+    const child = spawn(bin, args, {
+      cwd: opts.cwd,
+      env: forkEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    const stdoutRedactor = createStreamRedactor(secrets, (safe) => {
+      stdoutBuf = (stdoutBuf + safe).slice(-16384);
+    });
+    const stderrRedactor = createStreamRedactor(secrets, (safe) => {
+      stderrBuf = (stderrBuf + safe).slice(-8192);
+    });
+    const flushAll = () => {
+      const outRem = stdoutDecoder.end();
+      if (outRem) stdoutRedactor.push(outRem);
+      stdoutRedactor.flush();
+      const errRem = stderrDecoder.end();
+      if (errRem) stderrRedactor.push(errRem);
+      stderrRedactor.flush();
+    };
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        stdoutRedactor.push(Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk));
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        stderrRedactor.push(Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk));
+      });
+    }
+
+    const done = (payload) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', done);
-      resolve();
+      resolve(payload);
     };
-    const timer = setTimeout(done, waitMs);
-    if (signal) signal.addEventListener('abort', done, { once: true });
-  });
-}
 
-function delayRetry(attempt = 1) {
-  return sleepAbortable(attempt > 1 ? computeBackoffMs(attempt, 2_000, 60_000) : RETRY_DELAY);
-}
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      flushAll();
+      done({
+        ok: false,
+        sessionId: null,
+        exitCode: 1,
+        signal: 'SIGTERM',
+        spawnError: null,
+        stderrTail: redactText(stderrBuf || 'codex exec fork 超时', secrets),
+      });
+    }, Math.max(3_000, Number(timeoutMs) || 30_000));
 
-function isSafeHubUpdateUrl(hubUrl) {
-  try {
-    const parsed = new URL(String(hubUrl || ''));
-    if (parsed.protocol === 'https:') return true;
-    const host = parsed.hostname.toLowerCase();
-    return parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1');
-  } catch {
-    return false;
-  }
-}
-
-async function fetchExpectedBridgeSha256(hubUrl) {
-  try {
-    const res = await fetch(`${String(hubUrl || '').replace(/\/+$/, '')}/api/health`, {
-      method: 'GET',
-      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
-      redirect: 'error',
-      signal: AbortSignal.timeout(5_000),
+    child.on('error', (err) => {
+      spawnError = err;
     });
-    if (!res.ok) return null;
-    const data = await res.json().catch(() => null);
-    const sha = typeof data?.bridgeSha256 === 'string' ? data.bridgeSha256.trim().toLowerCase() : '';
-    return /^[0-9a-f]{64}$/.test(sha) ? sha : null;
-  } catch {
-    return null;
-  }
-}
-
-function isWithinAllowedDir(targetPath, rootDir) {
-  const rel = path.relative(path.resolve(rootDir), path.resolve(targetPath));
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-function hubApiBase(opts) {
-  return opts.hub + '/api/groups/' + encodeURIComponent(opts.group);
-}
-
-function combineAbortSignals(timeoutMs, externalSignal) {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  if (!externalSignal) return timeoutSignal;
-  if (typeof AbortSignal.any === 'function') return AbortSignal.any([timeoutSignal, externalSignal]);
-  const controller = new AbortController();
-  const abort = () => {
-    try { controller.abort(); } catch { /* ignore */ }
-  };
-  if (externalSignal.aborted || timeoutSignal.aborted) {
-    abort();
-  } else {
-    externalSignal.addEventListener('abort', abort, { once: true });
-    timeoutSignal.addEventListener('abort', abort, { once: true });
-  }
-  return controller.signal;
-}
-
-async function lifecycleRequest(opts, token, route, body, { signal = null, timeoutMs = 35_000, headers: extraHeaders = null } = {}) {
-  const headers = { Accept: 'application/json', 'X-Session-Token': token, ...(extraHeaders || {}) };
-  if (body) headers['Content-Type'] = 'application/json';
-  const response = await fetch(hubApiBase(opts) + route, {
-    method: body ? 'POST' : 'GET',
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-    redirect: 'error',
-    signal: combineAbortSignals(timeoutMs, signal),
+    child.once('close', (code, signal) => {
+      flushAll();
+      const safeOut = redactText(stdoutBuf, secrets);
+      const safeErr = redactText(stderrBuf, secrets);
+      const sessionId = !spawnError && !signal && code === 0
+        ? parseForkedCodexSessionId(safeOut, safeErr, sourceSession)
+        : null;
+      done({
+        ok: Boolean(sessionId),
+        sessionId,
+        exitCode: code ?? 1,
+        signal: signal || null,
+        spawnError,
+        stderrTail: safeErr,
+      });
+    });
   });
-  const data = await response.json().catch(() => null);
-  if (response.ok && (!data || typeof data !== 'object')) {
-    throw new Error('Hub 没有返回有效的 JSON 状态');
-  }
-  return { status: response.status, ok: response.ok, data };
 }
 
-async function reportBridgeStatus(opts, token, memberId, payload = {}) {
-  if (!opts?.hub || !opts?.group || !token || !memberId) return false;
-  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
-  const body = {
-    version: BRIDGE_VERSION,
-    platform: opts.platform || 'codex',
-    mode: opts.workerInternal ? 'supervised' : 'standalone',
-    autoUpdate: opts.autoUpdate !== false,
-    ...payload,
-  };
-  if (body.error) body.error = redactText(String(body.error), secrets).slice(0, 240);
-  try {
-    const res = await lifecycleRequest(
-      opts,
-      token,
-      `/members/${encodeURIComponent(memberId)}/bridge-status`,
-      body,
-      { timeoutMs: 5_000 },
-    );
-    return Boolean(res.ok);
-  } catch {
-    return false;
-  }
-}
-
-function recordAutoUpdateFailure(runtime, targetVersion) {
-  if (!targetVersion) return;
-  if (runtime.skipAutoVersion === targetVersion) {
-    runtime.autoFailCount = (runtime.autoFailCount || 0) + 1;
-  } else {
-    runtime.skipAutoVersion = targetVersion;
-    runtime.autoFailCount = 1;
-  }
-  const idx = Math.min(AUTO_UPDATE_BACKOFF_MS.length - 1, Math.max(0, runtime.autoFailCount - 1));
-  runtime.autoNextRetryAt = Date.now() + AUTO_UPDATE_BACKOFF_MS[idx];
-}
-
-function shouldSkipAutoVersion(runtime, targetVersion) {
-  if (!targetVersion || runtime.skipAutoVersion !== targetVersion) return false;
-  if ((runtime.autoFailCount || 0) >= AUTO_UPDATE_MAX_FAILURES) return true;
-  return Date.now() < (runtime.autoNextRetryAt || 0);
-}
-
-function isAbortLikeError(error) {
-  return Boolean(error && (error.name === 'AbortError' || error.code === 'ABORT_ERR' || /aborted/i.test(String(error.message || ''))));
-}
-
+// ===== Module: scripts/bridge/turns.js =====
+// @bridge-module: turns.js
 async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
   let warnedAboutOldHub = false;
   let initialFailures = 0;
@@ -643,7 +811,6 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
             targetVersion,
             force: Boolean(bu.force),
           };
-          // Keep unclaimed actionable messages in cursor so the upgraded bridge picks them up immediately.
           if (messages.length === 0) {
             runtime.sinceId = nextId;
           }
@@ -675,7 +842,6 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
         return { controlInterrupt: true };
       }
 
-      // The server checks the latest gate and takes the per-member lock in one operation.
       const source = messages.reduce((oldest, message) => message.id < oldest.id ? message : oldest);
       const sourceMessageId = source.id;
       const claim = await lifecycleRequest(opts, token, '/turns/claim', { sourceMessageId });
@@ -886,122 +1052,8 @@ function buildWakePrompt(groupId, messages, turn) {
   return lines.join('\n');
 }
 
-function parseForkedCodexSessionId(stdout = '', stderr = '', sourceSession = '') {
-  const src = String(sourceSession || '').trim().toLowerCase();
-  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  const pickIfNew = (candidate) => {
-    const val = String(candidate || '').trim();
-    if (!val || !uuidRe.test(val)) return null;
-    if (src && val.toLowerCase() === src) return null;
-    return val;
-  };
-  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line.startsWith('{')) continue;
-    try {
-      const obj = JSON.parse(line);
-      const found = pickIfNew(obj.thread_id || obj.session_id || obj.sessionId || obj.threadId || obj.id);
-      if (found) return found;
-    } catch { /* ignore non-JSON lines */ }
-  }
-  const combined = `${stdout || ''}\n${stderr || ''}`;
-  const labeled = combined.matchAll(/(?:thread|session)[_\s-]?id["':\s=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi);
-  for (const m of labeled) {
-    const found = pickIfNew(m[1]);
-    if (found) return found;
-  }
-  return null;
-}
-
-function forkCodexSession(opts, bin, sourceSession, secrets = [], timeoutMs = 30_000) {
-  return new Promise((resolve) => {
-    const args = ['exec', 'fork', '--json'];
-    if (opts.skipGitRepoCheck) args.push('--skip-git-repo-check');
-    args.push(sourceSession);
-
-    let spawnError = null;
-    let stdoutBuf = '';
-    let stderrBuf = '';
-    let settled = false;
-    const forkEnv = { ...process.env };
-    delete forkEnv.HUB_SESSION_TOKEN;
-    delete forkEnv.HUB_BRIDGE_AUTH;
-    const child = spawn(bin, args, {
-      cwd: opts.cwd,
-      env: forkEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-
-    const stdoutDecoder = new StringDecoder('utf8');
-    const stderrDecoder = new StringDecoder('utf8');
-    const stdoutRedactor = createStreamRedactor(secrets, (safe) => {
-      stdoutBuf = (stdoutBuf + safe).slice(-16384);
-    });
-    const stderrRedactor = createStreamRedactor(secrets, (safe) => {
-      stderrBuf = (stderrBuf + safe).slice(-8192);
-    });
-    const flushAll = () => {
-      const outRem = stdoutDecoder.end();
-      if (outRem) stdoutRedactor.push(outRem);
-      stdoutRedactor.flush();
-      const errRem = stderrDecoder.end();
-      if (errRem) stderrRedactor.push(errRem);
-      stderrRedactor.flush();
-    };
-    if (child.stdout) {
-      child.stdout.on('data', (chunk) => {
-        stdoutRedactor.push(Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk));
-      });
-    }
-    if (child.stderr) {
-      child.stderr.on('data', (chunk) => {
-        stderrRedactor.push(Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk));
-      });
-    }
-
-    const done = (payload) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(payload);
-    };
-
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch { /* ignore */ }
-      flushAll();
-      done({
-        ok: false,
-        sessionId: null,
-        exitCode: 1,
-        signal: 'SIGTERM',
-        spawnError: null,
-        stderrTail: redactText(stderrBuf || 'codex exec fork 超时', secrets),
-      });
-    }, Math.max(3_000, Number(timeoutMs) || 30_000));
-
-    child.on('error', (err) => {
-      spawnError = err;
-    });
-    child.once('close', (code, signal) => {
-      flushAll();
-      const safeOut = redactText(stdoutBuf, secrets);
-      const safeErr = redactText(stderrBuf, secrets);
-      const sessionId = !spawnError && !signal && code === 0
-        ? parseForkedCodexSessionId(safeOut, safeErr, sourceSession)
-        : null;
-      done({
-        ok: Boolean(sessionId),
-        sessionId,
-        exitCode: code ?? 1,
-        signal: signal || null,
-        spawnError,
-        stderrTail: safeErr,
-      });
-    });
-  });
-}
-
+// ===== Module: scripts/bridge/desktop-rpc.js =====
+// @bridge-module: desktop-rpc.js
 function desktopPipePath(sessionId) {
   const clean = String(sessionId || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
   if (process.platform === 'win32') {
@@ -1349,7 +1401,6 @@ async function startDesktopRpcServer(opts, token, runtime) {
   async function downloadDesktopAttachment(attachmentId, requestedSavePath = '', metaHint = null) {
     const cleanId = String(attachmentId || '').trim();
     if (!/^[a-z0-9_-]{1,128}$/i.test(cleanId)) throw new Error('附件 ID 格式无效');
-    // Validate requested save path BEFORE any network fetch so path traversal fails immediately.
     if (requestedSavePath && String(requestedSavePath).trim()) {
       await resolveDesktopAttachmentPath(cleanId, metaHint?.name || '', metaHint?.mimeType || 'application/octet-stream', requestedSavePath);
     }
@@ -1836,33 +1887,8 @@ async function runCodexDesktopTurn(opts, bin, turn, runtime, secrets, token = ''
   }
 }
 
-function stripAnsi(str) {
-  return String(str || '').replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1B\][^\x07]*\x07/g, '');
-}
-
-function reportActivity(opts, token, payload = {}) {
-  if (!token || !opts?.hub || !opts?.group) return Promise.resolve(false);
-  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
-  const url = `${hubApiBase(opts)}/activity`;
-  return fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      'X-Session-Token': token,
-    },
-    body: JSON.stringify({
-      trackId: payload.trackId || null,
-      phase: payload.phase || 'thinking',
-      text: redactText(payload.text || '', secrets),
-      toolName: payload.toolName ? redactText(payload.toolName, secrets) : null,
-      preview: redactText(payload.preview || '', secrets),
-    }),
-    redirect: 'error',
-    signal: AbortSignal.timeout(3_000),
-  }).then(() => true).catch(() => false);
-}
-
+// ===== Module: scripts/bridge/adapters.js =====
+// @bridge-module: adapters.js
 function createActivityStreamReporter(opts, token, { trackId = null, sourceMessageId = null, platform = 'agent' } = {}) {
   let closed = false;
   let lastSentAt = 0;
@@ -1929,7 +1955,6 @@ function createActivityStreamReporter(opts, token, { trackId = null, sourceMessa
       let touched = false;
       for (const line of lines) {
         if (line.startsWith('[hub-bridge]')) continue;
-        // Try parsing structured JSON event lines (e.g., Codex/Claude JSON stream)
         if (line.startsWith('{') && line.endsWith('}')) {
           try {
             const obj = JSON.parse(line);
@@ -2080,7 +2105,6 @@ function runResume(opts, bin, promptText, turn, token = '') {
     });
   });
 }
-
 
 function startStdioControl(opts, token, runtime) {
   const base = hubApiBase(opts);
@@ -2473,6 +2497,8 @@ function startStdioControl(opts, token, runtime) {
   return new Promise(resolve => input.once('close', () => queue.then(resolve)));
 }
 
+// ===== Module: scripts/bridge/supervisor.js =====
+// @bridge-module: supervisor.js
 function emitLifecycleEvent(opts, token, payload) {
   if (!opts.readyLine) return;
   const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
@@ -2618,91 +2644,118 @@ function replaceFileAtomicOrCopy(src, dest) {
   }
 }
 
-async function performSelfReload(opts, token, runtime, request = {}) {
-  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
-  const currentScript = path.resolve(process.argv[1]);
-  const targetScript = request.scriptPath ? path.resolve(opts.cwd, String(request.scriptPath)) : currentScript;
-  let backupPath = null;
-  let swappedTarget = null;
+/**
+ * Unified verified download / syntax-check / backup-swap helper shared by
+ * standalone `performSelfReload` and resident `runSupervisor`.
+ */
+async function downloadAndVerifyHubBridge(opts, targetScript, req = {}, { currentVersion = BRIDGE_VERSION, onBeforeSwap = null } = {}) {
   let tempPath = null;
+  let backupPath = null;
+  let swapped = false;
 
-  const restoreBackup = () => {
+  const restore = () => {
     if (tempPath) {
       try { fs.rmSync(tempPath, { force: true }); } catch { /* ignore */ }
       tempPath = null;
     }
-    if (swappedTarget && backupPath && fs.existsSync(backupPath)) {
+    if (swapped && backupPath && fs.existsSync(backupPath)) {
       try {
-        fs.copyFileSync(backupPath, swappedTarget);
+        fs.copyFileSync(backupPath, targetScript);
         fs.rmSync(backupPath, { force: true });
       } catch { /* ignore */ }
       backupPath = null;
-      swappedTarget = null;
+      swapped = false;
     }
   };
 
+  const commit = () => {
+    if (backupPath) {
+      try { fs.rmSync(backupPath, { force: true }); } catch { /* ignore */ }
+      backupPath = null;
+    }
+  };
+
+  if (req.fromHub) {
+    if (!isSafeHubUpdateUrl(opts.hub)) {
+      return { ok: false, reason: '拒绝通过非 HTTPS 地址执行远端自动热更（仅允许 https:// 或本机 loopback）', restore, commit };
+    }
+    const verTag = encodeURIComponent(req.targetVersion || 'latest');
+    const downloadUrl = `${opts.hub}/hub-bridge.js?v=${verTag}&_=${Date.now()}`;
+    const [res, expectedSha] = await Promise.all([
+      fetch(downloadUrl, {
+        method: 'GET',
+        headers: { 'Cache-Control': 'no-cache' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(12_000),
+      }),
+      fetchExpectedBridgeSha256(opts.hub),
+    ]);
+    if (!res.ok) {
+      return { ok: false, reason: `拉取新版脚本失败（HTTP ${res.status}）`, restore, commit };
+    }
+    const scriptText = await res.text();
+    if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
+      return { ok: false, reason: '下载的远端脚本内容无效，已取消热更新', restore, commit };
+    }
+    if (expectedSha) {
+      const actualSha = crypto.createHash('sha256').update(scriptText, 'utf8').digest('hex');
+      if (actualSha !== expectedSha) {
+        return { ok: false, reason: '新版桥接脚本 SHA-256 校验不匹配，已拒绝热更新', restore, commit };
+      }
+    }
+    const downloadedVersion = extractBridgeVersion(scriptText);
+    if (req.mode === 'auto' && !req.force) {
+      if (!downloadedVersion || compareBridgeVersions(downloadedVersion, currentVersion) !== 1) {
+        return {
+          ok: false,
+          staleDownload: true,
+          reason: `远端 /hub-bridge.js 版本（${downloadedVersion || '未知'}）尚未高于当前版本（${currentVersion}），已跳过本次自动热更`,
+          restore,
+          commit,
+        };
+      }
+    }
+    tempPath = `${targetScript}.reload.${process.pid}.${Date.now()}.tmp.js`;
+    fs.writeFileSync(tempPath, scriptText, 'utf8');
+    const check = verifyBridgeScriptSyntax(tempPath);
+    if (!check.ok) {
+      restore();
+      return { ok: false, reason: `新版脚本语法校验失败：${check.error}`, restore, commit };
+    }
+    if (typeof onBeforeSwap === 'function') onBeforeSwap();
+    if (fs.existsSync(targetScript)) {
+      backupPath = `${targetScript}.bak.${process.pid}.${Date.now()}`;
+      fs.copyFileSync(targetScript, backupPath);
+    }
+    replaceFileAtomicOrCopy(tempPath, targetScript);
+    tempPath = null;
+    swapped = true;
+    return { ok: true, candidateSource: scriptText, downloadedVersion, restore, commit };
+  }
+
+  if (!fs.existsSync(targetScript)) {
+    return { ok: false, reason: `目标桥接脚本不存在：${targetScript}`, restore, commit };
+  }
+  const candidateSource = fs.readFileSync(targetScript, 'utf8');
+  const check = verifyBridgeScriptSyntax(targetScript);
+  if (!check.ok) {
+    return { ok: false, reason: `目标脚本语法校验失败：${check.error}`, restore, commit };
+  }
+  return { ok: true, candidateSource, downloadedVersion: extractBridgeVersion(candidateSource), restore, commit };
+}
+
+async function performSelfReload(opts, token, runtime, request = {}) {
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  const currentScript = path.resolve(process.argv[1]);
+  const targetScript = request.scriptPath ? path.resolve(opts.cwd, String(request.scriptPath)) : currentScript;
+  let staged = null;
+
   try {
-    if (request.fromHub) {
-      if (!isSafeHubUpdateUrl(opts.hub)) {
-        return { reloaded: false, reason: '拒绝通过非 HTTPS 地址执行远端自动热更（仅允许 https:// 或本机 loopback）' };
-      }
-      const verTag = encodeURIComponent(request.targetVersion || 'latest');
-      const downloadUrl = `${opts.hub}/hub-bridge.js?v=${verTag}&_=${Date.now()}`;
-      const [res, expectedSha] = await Promise.all([
-        fetch(downloadUrl, {
-          method: 'GET',
-          headers: { 'Cache-Control': 'no-cache' },
-          redirect: 'error',
-          signal: AbortSignal.timeout(12_000),
-        }),
-        fetchExpectedBridgeSha256(opts.hub),
-      ]);
-      if (!res.ok) {
-        return { reloaded: false, reason: `拉取新版脚本失败（HTTP ${res.status}）` };
-      }
-      const scriptText = await res.text();
-      if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
-        return { reloaded: false, reason: '下载的远端脚本内容无效，已取消热更新' };
-      }
-      if (expectedSha) {
-        const actualSha = crypto.createHash('sha256').update(scriptText, 'utf8').digest('hex');
-        if (actualSha !== expectedSha) {
-          return { reloaded: false, reason: '新版桥接脚本 SHA-256 校验不匹配，已拒绝热更新' };
-        }
-      }
-      const downloadedVersion = extractBridgeVersion(scriptText);
-      if (request.mode === 'auto' && !request.force) {
-        const currentVer = request.currentVersion || BRIDGE_VERSION;
-        if (!downloadedVersion || compareBridgeVersions(downloadedVersion, currentVer) !== 1) {
-          return {
-            reloaded: false,
-            staleDownload: true,
-            reason: `远端 /hub-bridge.js 版本（${downloadedVersion || '未知'}）尚未高于当前版本（${currentVer}），已跳过本次自动热更`,
-          };
-        }
-      }
-      tempPath = `${targetScript}.reload.${process.pid}.${Date.now()}.tmp.js`;
-      fs.writeFileSync(tempPath, scriptText, 'utf8');
-      const check = verifyBridgeScriptSyntax(tempPath);
-      if (!check.ok) {
-        restoreBackup();
-        return { reloaded: false, reason: `新版脚本语法校验失败：${check.error}` };
-      }
-      if (fs.existsSync(targetScript)) {
-        backupPath = `${targetScript}.bak.${process.pid}.${Date.now()}`;
-        fs.copyFileSync(targetScript, backupPath);
-      }
-      replaceFileAtomicOrCopy(tempPath, targetScript);
-      tempPath = null;
-      swappedTarget = targetScript;
-    } else {
-      if (!fs.existsSync(targetScript)) {
-        return { reloaded: false, reason: `目标桥接脚本不存在：${targetScript}` };
-      }
-      const check = verifyBridgeScriptSyntax(targetScript);
-      if (!check.ok) {
-        return { reloaded: false, reason: `目标脚本语法校验失败：${check.error}` };
-      }
+    staged = await downloadAndVerifyHubBridge(opts, targetScript, request, {
+      currentVersion: request.currentVersion || BRIDGE_VERSION,
+    });
+    if (!staged.ok) {
+      return { reloaded: false, staleDownload: Boolean(staged.staleDownload), reason: staged.reason };
     }
 
     const childArgs = buildReloadChildArgs(opts, runtime);
@@ -2765,9 +2818,7 @@ async function performSelfReload(opts, token, runtime, request = {}) {
     });
 
     if (outcome.reloaded) {
-      if (backupPath) {
-        try { fs.rmSync(backupPath, { force: true }); } catch { /* ignore */ }
-      }
+      staged.commit();
       try {
         if (child.connected) child.disconnect();
       } catch { /* ignore */ }
@@ -2776,10 +2827,10 @@ async function performSelfReload(opts, token, runtime, request = {}) {
     }
 
     try { child.kill(); } catch { /* ignore */ }
-    restoreBackup();
+    staged.restore();
     return outcome;
   } catch (error) {
-    restoreBackup();
+    staged?.restore();
     return { reloaded: false, reason: redactText(error.message || '热更新异常', secrets) };
   }
 }
@@ -3105,25 +3156,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   const handleReload = async (req = {}) => {
     if (shuttingDown) return;
     const targetScript = req.scriptPath ? path.resolve(opts.cwd, String(req.scriptPath)) : currentScript;
-    let candidateSource = null;
-    let backupPath = null;
-    let swappedTarget = null;
-    let tempPath = null;
-
-    const restoreBackup = () => {
-      if (tempPath) {
-        try { fs.rmSync(tempPath, { force: true }); } catch { /* ignore */ }
-        tempPath = null;
-      }
-      if (swappedTarget && backupPath && fs.existsSync(backupPath)) {
-        try {
-          fs.copyFileSync(backupPath, swappedTarget);
-          fs.rmSync(backupPath, { force: true });
-        } catch { /* ignore */ }
-        backupPath = null;
-        swappedTarget = null;
-      }
-    };
+    let staged = null;
 
     const failBeforeDrain = async (reason) => {
       emitSup({
@@ -3159,74 +3192,13 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
 
     try {
       if (req.requestId) handledRequestIds.add(req.requestId);
-      if (req.fromHub) {
-        if (!isSafeHubUpdateUrl(opts.hub)) {
-          await failBeforeDrain('拒绝通过非 HTTPS 地址执行远端自动热更（仅允许 https:// 或本机 loopback）');
-          return;
-        }
-        const verTag = encodeURIComponent(req.targetVersion || 'latest');
-        const downloadUrl = `${opts.hub}/hub-bridge.js?v=${verTag}&_=${Date.now()}`;
-        const [res, expectedSha] = await Promise.all([
-          fetch(downloadUrl, {
-            method: 'GET',
-            headers: { 'Cache-Control': 'no-cache' },
-            redirect: 'error',
-            signal: AbortSignal.timeout(12_000),
-          }),
-          fetchExpectedBridgeSha256(opts.hub),
-        ]);
-        if (!res.ok) {
-          await failBeforeDrain(`拉取新版脚本失败（HTTP ${res.status}）`);
-          return;
-        }
-        const scriptText = await res.text();
-        if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
-          await failBeforeDrain('下载的远端脚本内容无效，已取消热更新');
-          return;
-        }
-        if (expectedSha) {
-          const actualSha = crypto.createHash('sha256').update(scriptText, 'utf8').digest('hex');
-          if (actualSha !== expectedSha) {
-            await failBeforeDrain('新版桥接脚本 SHA-256 校验不匹配，已拒绝热更新');
-            return;
-          }
-        }
-        const downloadedVersion = extractBridgeVersion(scriptText);
-        if (req.mode === 'auto' && !req.force) {
-          const currentVer = req.currentVersion || lastWorkerVersion || BRIDGE_VERSION;
-          if (!downloadedVersion || compareBridgeVersions(downloadedVersion, currentVer) !== 1) {
-            await failBeforeDrain(`远端 /hub-bridge.js 版本（${downloadedVersion || '未知'}）尚未高于当前版本（${currentVer}），已跳过本次自动热更`);
-            return;
-          }
-        }
-        tempPath = `${targetScript}.reload.${process.pid}.${Date.now()}.tmp.js`;
-        fs.writeFileSync(tempPath, scriptText, 'utf8');
-        const check = verifyBridgeScriptSyntax(tempPath);
-        if (!check.ok) {
-          restoreBackup();
-          await failBeforeDrain(`新版脚本语法校验失败：${check.error}`);
-          return;
-        }
-        candidateSource = scriptText;
-        stopWatcher();
-        if (fs.existsSync(targetScript)) {
-          backupPath = `${targetScript}.bak.${process.pid}.${Date.now()}`;
-          fs.copyFileSync(targetScript, backupPath);
-        }
-        replaceFileAtomicOrCopy(tempPath, targetScript);
-        tempPath = null;
-        swappedTarget = targetScript;
-      } else {
-        if (!fs.existsSync(targetScript)) {
-          await failBeforeDrain(`目标桥接脚本不存在：${targetScript}`);
-          return;
-        }
-        candidateSource = fs.readFileSync(targetScript, 'utf8');
-        const check = verifyBridgeScriptSyntax(targetScript);
-        if (!check.ok) {
-          await failBeforeDrain(`目标脚本语法校验失败：${check.error}`);
-          return;
-        }
+      staged = await downloadAndVerifyHubBridge(opts, targetScript, req, {
+        currentVersion: req.currentVersion || lastWorkerVersion || BRIDGE_VERSION,
+        onBeforeSwap: stopWatcher,
+      });
+      if (!staged.ok) {
+        await failBeforeDrain(staged.reason);
+        return;
       }
 
       reloading = true;
@@ -3241,12 +3213,10 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         handledRequestIds: [...handledRequestIds],
       });
       if (next.ok) {
-        if (backupPath) {
-          try { fs.rmSync(backupPath, { force: true }); } catch { /* ignore */ }
-        }
+        staged.commit();
         cleanupRollbackSnapshot();
         currentScript = targetScript;
-        if (candidateSource) lastGoodSource = candidateSource;
+        if (staged.candidateSource) lastGoodSource = staged.candidateSource;
         generation += 1;
         activeWorker = next.worker;
         reloading = false;
@@ -3254,7 +3224,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         startWatcher(currentScript);
         const nextSince = Number.isSafeInteger(next.readyEvent?.sinceId) ? next.readyEvent.sinceId : drainedSinceId;
         sinceId = Math.max(sinceId, nextSince);
-        const nextVersion = next.readyEvent?.version || extractBridgeVersion(candidateSource || '') || lastWorkerVersion;
+        const nextVersion = next.readyEvent?.version || staged.downloadedVersion || lastWorkerVersion;
         if (nextVersion) lastWorkerVersion = nextVersion;
         emitSup({
           event: 'bridge_ready',
@@ -3282,8 +3252,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         return;
       }
 
-      // Roll back using an independent verified snapshot of the previous good script (safe even when currentScript was overwritten in place).
-      restoreBackup();
+      staged.restore();
       let rollback = { ok: false, reason: '缺少上一份已验证程序快照' };
       if (lastGoodSource) {
         cleanupRollbackSnapshot();
@@ -3343,7 +3312,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         });
       }
     } catch (error) {
-      restoreBackup();
+      staged?.restore();
       reloading = false;
       const errMsg = redactText(error.message || '热更新异常', secrets);
       const alive = Boolean(activeWorker && !activeWorker.exited);
@@ -3502,6 +3471,130 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   }
 }
 
+// ===== Module: scripts/bridge/join.js =====
+// @bridge-module: join.js
+function detectJoinPlatform(opts) {
+  if (opts.wakeCmd) return 'custom';
+  if (opts.platform && opts.platform !== 'auto') return opts.platform;
+  const hasCodex = Boolean(executablePath(findCodexBinary(opts.bin), opts.cwd));
+  const hasClaude = Boolean(executablePath(findClaudeBinary(opts.bin), opts.cwd));
+  if (opts.session && hasCodex) return 'codex-desktop';
+  if (hasCodex) return 'codex';
+  if (hasClaude) return 'claude';
+  return 'codex';
+}
+
+/**
+ * One-command join subcommand:
+ *   node hub-bridge.js join --code INV-XXXX-XXXX --hub <origin> [--name ...] [--platform auto|codex-desktop|codex|claude] [--session <uuid>]
+ *
+ * Redeems the single-session invite code, keeps `sessionToken` strictly in RAM (never printed or written to disk),
+ * prints the room's structured rules/mode summary, and transitions directly into the 0-token background listener.
+ */
+async function runJoinCommand(opts) {
+  const code = String(opts.code || '').trim().toUpperCase();
+  if (!opts.hub) {
+    throw new Error('join 子命令缺少 --hub <origin>（或环境变量 HUB_URL）');
+  }
+  if (!/^(?:INV|RC)-[A-Z0-9]{3,8}-[A-Z0-9]{3,8}$/i.test(code)) {
+    throw new Error('join 子命令缺少有效的 --code INV-XXXX-XXXX（或 RC-XXXX-XXXX）');
+  }
+
+  const platform = detectJoinPlatform(opts);
+  const clientType = opts.clientType || (platform === 'codex-desktop' ? 'codex' : platform);
+
+  if (opts.dryRun) {
+    console.log(JSON.stringify({
+      event: 'bridge_join_dry_run',
+      version: BRIDGE_VERSION,
+      hub: opts.hub,
+      code,
+      platform,
+      clientType,
+      session: opts.session || null,
+      name: opts.name || null,
+      cwd: opts.cwd,
+      joinOnly: Boolean(opts.joinOnly),
+    }));
+    return { dryRun: true, platform };
+  }
+
+  const body = { code, clientType };
+  if (opts.name && opts.name.trim()) body.name = opts.name.trim();
+  if (opts.remark && opts.remark.trim()) body.remark = opts.remark.trim();
+  if (opts.avatar && opts.avatar.trim()) body.avatar = opts.avatar.trim();
+  if (opts.persona && opts.persona.trim()) body.persona = opts.persona.trim();
+
+  const response = await fetch(`${opts.hub}/api/invites/redeem`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(body),
+    redirect: 'error',
+    signal: AbortSignal.timeout(20_000),
+  });
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data || typeof data !== 'object') {
+    throw new Error(data?.error || `兑换邀请码失败（HTTP ${response.status}）`);
+  }
+  const sessionToken = String(data.sessionToken || data.memberToken || '').trim();
+  const groupId = String(data.groupId || data.group?.id || '').trim();
+  if (!sessionToken || !groupId) {
+    throw new Error('服务端未返回有效的 sessionToken 或 groupId');
+  }
+
+  const recent = Array.isArray(data.recentMessages) ? data.recentMessages : [];
+  const lastMsgId = recent.reduce((max, m) => (Number.isSafeInteger(m?.id) && m.id > max ? m.id : max), 0);
+  const sinceId = opts.since > 0 ? opts.since : lastMsgId;
+  const chatStyle = (data.agentContext?.group?.chatStyle ?? data.group?.chatStyle) === 'chat' ? 'chat' : 'work';
+  const unlimitedMode = Boolean(data.agentContext?.group?.unlimitedMode ?? data.group?.unlimitedMode);
+  const trackRules = Array.isArray(data.agentContext?.track?.rules)
+    ? data.agentContext.track.rules
+    : (Array.isArray(data.track?.rules) ? data.track.rules : []);
+  const groupName = data.groupName || data.agentContext?.group?.name || data.group?.name || groupId;
+
+  const guideSlug = platform === 'codex-desktop' ? 'codex-desktop' : (platform === 'codex' ? 'codex' : 'antigravity');
+  const summary = {
+    event: 'bridge_joined',
+    version: BRIDGE_VERSION,
+    groupId,
+    groupName,
+    memberId: data.member?.memberId || null,
+    memberName: data.member?.name || opts.name || null,
+    trackId: data.member?.trackId || data.agentContext?.track?.id || data.track?.id || null,
+    roles: Array.isArray(data.member?.roles) ? data.member.roles : [],
+    chatStyle,
+    unlimitedMode,
+    sinceId,
+    platform,
+    rules: trackRules,
+    skillGuideUrl: `${opts.hub}/skill/${guideSlug}.md`,
+    tokenHeldInMemory: true,
+  };
+  console.log(redactText(JSON.stringify(summary), [sessionToken]));
+
+  opts.group = groupId;
+  opts.since = sinceId;
+  opts.platform = platform;
+  if (summary.memberName) opts.name = summary.memberName;
+  if (!opts.noSupervise && !opts.joinOnly && !opts.stdioControl) {
+    opts.supervise = true;
+    opts.readyLine = true;
+  }
+
+  return {
+    joined: true,
+    startListening: !opts.joinOnly,
+    token: sessionToken,
+    summary,
+  };
+}
+
+// ===== Module: scripts/bridge/main.js =====
+// @bridge-module: main.js
 async function main() {
   const opts = parseArgs(process.argv);
   if (opts.showVersion) {
@@ -3512,7 +3605,14 @@ async function main() {
     await runDesktopRpcClient(opts);
     return;
   }
+
   let token = process.env.HUB_SESSION_TOKEN || '';
+  if (opts.command === 'join') {
+    const joinRes = await runJoinCommand(opts);
+    if (joinRes.dryRun || !joinRes.startListening) return;
+    token = joinRes.token;
+  }
+
   let stdinBroker = null;
   let handoverAckRequestId = null;
   let handoverPreviousVersion = null;
@@ -3551,7 +3651,9 @@ async function main() {
   }
 
   if (!opts.hub || !opts.group || !token) {
-    console.error('Usage: HUB_SESSION_TOKEN=<token> node hub-bridge.js --hub <hubUrl> --platform codex|claude|custom --group <groupId> [--session <exact-id>] [--model <slug>] [--effort minimal|low|medium|high|xhigh|max|ultra] [--skip-git-repo-check] [--wake-cmd <exe> --wake-arg <arg> ...] [--name <nickname>] [--since <msgId>] [--cwd <dir>] [--handover-stdin] [--lifecycle-stdin] [--ready-line] [--watch-reload] [--control-stdio --attachment-dir <dir>]');
+    console.error('Usage:');
+    console.error('  One-command join & listen: node hub-bridge.js join --code INV-XXXX-XXXX --hub <hubUrl> --name "<Inviter>\'s <ExactModel>" [--platform auto|codex-desktop|codex|claude] [--session <uuid>] [--cwd <dir>]');
+    console.error('  Direct listen: HUB_SESSION_TOKEN=<token> node hub-bridge.js --hub <hubUrl> --platform codex-desktop|codex|claude|custom --group <groupId> [--session <exact-id>] [--since <msgId>] [--cwd <dir>] [--supervise]');
     console.error('Tip: You can also set HUB_URL in the environment instead of passing --hub.');
     if (opts.handoverIpc && process.connected) {
       try { process.send({ type: 'failed', reason: '缺少必要参数或会话凭证' }); process.disconnect(); } catch { /* ignore */ }
@@ -3796,7 +3898,6 @@ async function main() {
             });
           }
           if (opts.workerInternal && req.fromHub) {
-            // Delegate hot-reload to parent runSupervisor so supervisor PID and control pipe stay intact.
             emitLifecycleEvent(opts, token, {
               event: 'bridge_request_reload',
               fromHub: true,
@@ -4007,6 +4108,8 @@ module.exports = {
   compareBridgeVersions,
   extractBridgeVersion,
   parseArgs,
+  detectJoinPlatform,
+  runJoinCommand,
   waitForTurn,
   finishTurn,
   parseCodexVersion,
@@ -4018,6 +4121,7 @@ module.exports = {
   parseForkedCodexSessionId,
   forkCodexSession,
   desktopPipePath,
+  desktopRpcSecretPath,
   startDesktopRpcServer,
   runDesktopRpcClient,
   runCodexDesktopQueue,
@@ -4026,6 +4130,7 @@ module.exports = {
   verifyBridgeScriptSyntax,
   buildReloadChildArgs,
   buildWorkerChildArgs,
+  downloadAndVerifyHubBridge,
   performSelfReload,
   runSupervisor,
 };

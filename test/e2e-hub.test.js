@@ -122,6 +122,7 @@ test('Agent Atelier Hub unified Node E2E workflow', async (t) => {
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
   t.after(async () => {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -649,6 +650,7 @@ test('Work turns stop new launches and keep an already authorised round usable',
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     if (path.dirname(fs.realpathSync(dataDir)) === tempRoot) fs.rmSync(dataDir, { recursive: true, force: true });
   });
@@ -900,6 +902,7 @@ test('Phase 1 wake failure classification, finishTurn rollback, redispatch, and 
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     if (path.dirname(fs.realpathSync(dataDir)) === tempRoot) fs.rmSync(dataDir, { recursive: true, force: true });
   });
@@ -1131,6 +1134,7 @@ test('Security & edge-case regressions: anonymous /api/health privacy, split-chu
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     if (path.dirname(fs.realpathSync(dataDir)) === tempRoot) fs.rmSync(dataDir, { recursive: true, force: true });
   });
