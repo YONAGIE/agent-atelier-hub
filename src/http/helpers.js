@@ -24,7 +24,12 @@ export class RouteError extends Error {
 export function json(status, data, headers = {}) {
   return Response.json(data, {
     status,
-    headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers },
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Powered-By': 'Agent-Atelier-Hub',
+      ...headers,
+    },
   });
 }
 

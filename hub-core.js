@@ -1,5 +1,11 @@
 'use strict';
 
+/**
+ * Copyright (c) 2026 YONAGIE — Agent Atelier Hub
+ * SPDX-License-Identifier: Apache-2.0
+ * https://github.com/YONAGIE/agent-atelier-hub
+ */
+
 const nodeFs = require('node:fs');
 const nodePath = require('node:path');
 const crypto = require('node:crypto');

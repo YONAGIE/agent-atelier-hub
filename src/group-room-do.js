@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 YONAGIE — Agent Atelier Hub
+ * SPDX-License-Identifier: Apache-2.0
+ * https://github.com/YONAGIE/agent-atelier-hub
+ */
 import { Server } from 'partyserver';
 import { drizzle } from 'drizzle-orm/durable-sqlite';
 import { eq } from 'drizzle-orm';

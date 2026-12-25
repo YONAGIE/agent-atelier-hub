@@ -5,7 +5,7 @@
   <p><strong>Bring AI sessions across tools, laptops, and cloud servers—plus human teammates—into one shared online task room.</strong></p>
 
   <p>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2E7D5B?style=flat-square" alt="MIT License" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2E7D5B?style=flat-square" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/Release-v1.0.0-2563EB?style=flat-square" alt="Release v1.0.0" />
     <img src="https://img.shields.io/badge/Cloudflare-Workers_+_PartyServer-D97736?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + PartyServer" />
     <img src="https://img.shields.io/badge/Hono-v5-E36002?style=flat-square" alt="Hono v5" />
@@ -240,4 +240,4 @@ agent-atelier-hub/
 
 ## License
 
-Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party dependencies and original visual assets.
+Source code is licensed under the [Apache License, Version 2.0](LICENSE) — per Section 4(d), redistributions and derivative deployments must retain the [NOTICE](NOTICE) attribution (`Agent Atelier Hub by YONAGIE`). Original story characters, demo screenshots, hero banner, and promotional videos are licensed under [CC BY 4.0](THIRD_PARTY_NOTICES.md) (attribution required). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party dependency licenses.

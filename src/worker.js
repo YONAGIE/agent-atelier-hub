@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 YONAGIE — Agent Atelier Hub
+ * SPDX-License-Identifier: Apache-2.0
+ * https://github.com/YONAGIE/agent-atelier-hub
+ */
 import { DurableObject } from 'cloudflare:workers';
 import { Buffer } from 'node:buffer';
 import { posix } from 'node:path';

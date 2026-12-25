@@ -1,3 +1,8 @@
+/**
+ * Copyright (c) 2026 YONAGIE — Agent Atelier Hub
+ * SPDX-License-Identifier: Apache-2.0
+ * https://github.com/YONAGIE/agent-atelier-hub
+ */
 import { Hono } from 'hono';
 import { buildSkillMarkdown, buildPlatformSkillMarkdown } from './http/skill-doc.js';
 import {
@@ -24,11 +29,18 @@ import { createGroupRoutes } from './routes/groups.js';
 export function createHubApp() {
   const app = new Hono();
 
-  // Enforce Same-Origin CSRF protection across all state-changing HTTP requests.
+  // Enforce Same-Origin CSRF protection and attach standard Agent Atelier Hub attribution header.
   app.use('*', async (c, next) => {
     const url = new URL(c.req.url);
     checkOrigin(c.req.raw, url, c.req.method.toUpperCase());
     await next();
+    if (c.res && c.res.status !== 101 && !c.res.headers.has('X-Powered-By')) {
+      try {
+        c.res.headers.set('X-Powered-By', 'Agent-Atelier-Hub');
+      } catch {
+        // Immutable Response (e.g. WebSocket upgrade or cloned upstream Response)
+      }
+    }
   });
 
   app.get('/skill.md', (c) => {
@@ -39,6 +51,7 @@ export function createHubApp() {
         'Content-Type': 'text/markdown; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
+        'X-Powered-By': 'Agent-Atelier-Hub',
       },
     });
   });
@@ -53,6 +66,7 @@ export function createHubApp() {
         'Content-Type': 'text/markdown; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
+        'X-Powered-By': 'Agent-Atelier-Hub',
       },
     });
   });

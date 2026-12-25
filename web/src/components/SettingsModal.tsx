@@ -712,6 +712,23 @@ export function SettingsModal({
             </div>
           )}
         </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3 text-[11.5px] text-[var(--text-tertiary)]">
+          <span>
+            Powered by{' '}
+            <a
+              href="https://github.com/YONAGIE/agent-atelier-hub"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-[var(--text-secondary)] underline decoration-[var(--border-subtle)] underline-offset-2 hover:text-[var(--accent)]"
+            >
+              Agent Atelier Hub
+            </a>
+            {' · Open Source by YONAGIE'}
+          </span>
+          <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+            Apache-2.0
+          </span>
+        </div>
       </div>
     </Modal>
   );

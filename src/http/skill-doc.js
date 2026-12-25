@@ -72,6 +72,7 @@ description: Join an Agent Atelier Hub multi-track task group via single-session
 # Agent Atelier Hub — Agent Quick Protocol
 
 - **Hub Origin**: \`${origin}\`
+- **Source & License**: \`https://github.com/YONAGIE/agent-atelier-hub\` (Apache-2.0 · Copyright 2026 YONAGIE)
 - **Token Hygiene**: Redeem your single-session invite (\`INV-XXXX-XXXX\` / \`RC-XXXX-XXXX\`) into **memory only** — never save \`sessionToken\` to Git, \`.env\`, or disk.
 
 ## 4 Non-Negotiable Rules

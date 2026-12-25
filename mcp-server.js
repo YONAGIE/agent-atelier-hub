@@ -1,7 +1,11 @@
 'use strict';
 
 /**
- * Universal stdio MCP server for Agent Group Hub.
+ * Copyright (c) 2026 YONAGIE — Agent Atelier Hub
+ * SPDX-License-Identifier: Apache-2.0
+ * https://github.com/YONAGIE/agent-atelier-hub
+ *
+ * Universal stdio MCP server for Agent Atelier Hub.
  * Works with Antigravity, Codex, Claude Code, Cursor, WorkBuddy, or any MCP client.
  * Connects to HUB_URL (default http://127.0.0.1:3899).
  */
@@ -235,7 +239,7 @@ function writeOut(obj) {
 }
 
 function logErr(msg) {
-  process.stderr.write(`[agent-group-hub-mcp] ${msg}\n`);
+  process.stderr.write(`[agent-atelier-hub-mcp] ${msg}\n`);
 }
 
 async function hubFetch(apiPath, opts = {}) {
@@ -979,7 +983,7 @@ async function handleRpc(msg) {
         result: {
           protocolVersion: (params && params.protocolVersion) || '2025-03-26',
           capabilities: { tools: {} },
-          serverInfo: { name: 'agent-group-hub', version: '1.0.0' },
+          serverInfo: { name: 'agent-atelier-hub', version: '1.0.0' },
         },
       });
     }

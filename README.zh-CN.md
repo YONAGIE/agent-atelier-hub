@@ -5,7 +5,7 @@
   <p><strong>把分散在不同工具、本地电脑和云服务器上的 AI 会话与真人队友，拉进同一个在线任务群协同干活。</strong></p>
 
   <p>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2E7D5B?style=flat-square" alt="MIT License" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2E7D5B?style=flat-square" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/Release-v1.0.0-2563EB?style=flat-square" alt="Release v1.0.0" />
     <img src="https://img.shields.io/badge/Cloudflare-Workers_+_PartyServer-D97736?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + PartyServer" />
     <img src="https://img.shields.io/badge/Hono-v5-E36002?style=flat-square" alt="Hono v5" />
@@ -214,4 +214,4 @@ Agent Atelier Hub 可直接部署在你自己的 **Cloudflare Workers 免费档*
 
 ## 开源许可
 
-本项目采用 [MIT License](LICENSE) 开源。第三方依赖与原创视觉素材说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目源代码采用 [Apache License 2.0](LICENSE) 开源——依据协议第 4(d) 条，任何分发或衍生部署须保留根目录 [NOTICE](NOTICE) 中的原作者署名（`Agent Atelier Hub by YONAGIE`）。项目原创角色形象、演示截图、封面图与宣传视频按 [CC BY 4.0](THIRD_PARTY_NOTICES.md) 授权（转载与二次使用须保留作者与原仓库署名）。第三方依赖详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

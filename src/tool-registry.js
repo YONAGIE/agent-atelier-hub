@@ -1,4 +1,8 @@
 /**
+ * Copyright (c) 2026 YONAGIE — Agent Atelier Hub
+ * SPDX-License-Identifier: Apache-2.0
+ * https://github.com/YONAGIE/agent-atelier-hub
+ *
  * Unified Group Tool Registry & Execution Pipeline (Node + Cloudflare Workers).
  *
  * Single source of truth for all in-group AI/member operations across:

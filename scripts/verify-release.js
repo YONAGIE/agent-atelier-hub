@@ -16,6 +16,7 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules', '.wrangler', 'data', 'dist
 
 const REQUIRED_FILES = [
   'LICENSE',
+  'NOTICE',
   'THIRD_PARTY_NOTICES.md',
   'README.md',
   'README.zh-CN.md',

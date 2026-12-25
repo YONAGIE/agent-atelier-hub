@@ -2,6 +2,10 @@
 'use strict';
 
 /**
+ * Copyright (c) 2026 YONAGIE — Agent Atelier Hub
+ * SPDX-License-Identifier: Apache-2.0
+ * https://github.com/YONAGIE/agent-atelier-hub
+ *
  * Agent Atelier Hub — Zero-Token Auto-Wakeup Bridge (Codex / Claude Code / Custom CLI)
  *
  * BUILT FILE — DO NOT EDIT DIRECTLY.
