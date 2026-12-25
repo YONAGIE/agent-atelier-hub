@@ -167,6 +167,8 @@ export function createSchema(sql) {
     );
     CREATE INDEX IF NOT EXISTS idx_group_messages_blockers
       ON group_messages(scope, group_id, type, blocker_status);
+    CREATE INDEX IF NOT EXISTS idx_member_tokens_token
+      ON member_tokens(token);
   `);
   try {
     sql.exec("ALTER TABLE invites ADD COLUMN created_by TEXT NOT NULL DEFAULT 'owner'");
@@ -423,6 +425,37 @@ export class SqlFiles {
 
   queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0 } = {}) {
     this.#ensureMessagesMigrated(groupId);
+    const key = `data/groups/${groupId}/messages.json`;
+    const cached = this.cache?.getFile(key);
+    if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
+      const all = cached.json;
+      const totalMessageCount = all.length;
+      const latestMessageId = totalMessageCount > 0 ? Number(all[totalMessageCount - 1].id || 0) : 0;
+      let messages = [];
+      let hasMoreMessages = false;
+      if (afterId > 0) {
+        const afterNum = Number(afterId);
+        if (afterNum < latestMessageId) messages = all.filter((m) => Number(m.id) > afterNum);
+      } else if (beforeId > 0) {
+        const lim = Math.max(1, Math.min(500, Number(limit) || 60));
+        const older = all.filter((m) => Number(m.id) < Number(beforeId));
+        hasMoreMessages = older.length > lim;
+        messages = older.slice(-lim);
+      } else if (limit > 0) {
+        const lim = Math.max(1, Math.min(500, Number(limit)));
+        hasMoreMessages = all.length > lim;
+        messages = all.slice(-lim);
+      } else {
+        messages = all.slice();
+      }
+      return {
+        messages,
+        hasMoreMessages,
+        totalMessageCount,
+        latestMessageId,
+        oldestMessageId: messages.length > 0 ? messages[0].id : null,
+      };
+    }
     const totalRow = first(
       this.sql,
       'SELECT COUNT(*) AS count, COALESCE(MAX(msg_id), 0) AS latest FROM group_messages WHERE scope = ? AND group_id = ?',
@@ -482,6 +515,11 @@ export class SqlFiles {
 
   queryGroupOpenBlockers(groupId) {
     this.#ensureMessagesMigrated(groupId);
+    const key = `data/groups/${groupId}/messages.json`;
+    const cached = this.cache?.getFile(key);
+    if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
+      return cached.json.filter((m) => m && m.type === 'blocker' && m.blockerStatus === 'open');
+    }
     const rows = this.sql.exec(
       "SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? AND type = 'blocker' AND blocker_status = 'open' ORDER BY msg_id ASC",
       this.scope,
@@ -492,6 +530,15 @@ export class SqlFiles {
 
   queryGroupRecentBlockersBefore(groupId, afterId, windowSize = 120) {
     this.#ensureMessagesMigrated(groupId);
+    const key = `data/groups/${groupId}/messages.json`;
+    const cached = this.cache?.getFile(key);
+    if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
+      const all = cached.json;
+      const latest = all.length > 0 ? Number(all[all.length - 1].id || 0) : 0;
+      const floorId = Math.max(0, latest - windowSize);
+      const afterNum = Number(afterId);
+      return all.filter((m) => m && m.type === 'blocker' && Number(m.id) <= afterNum && Number(m.id) > floorId);
+    }
     const minIdRow = first(
       this.sql,
       'SELECT COALESCE(MAX(msg_id), 0) AS latest FROM group_messages WHERE scope = ? AND group_id = ?',

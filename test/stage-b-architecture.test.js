@@ -700,3 +700,110 @@ test('Production regression: Chinese group ID + 3.5MB legacy & uploaded attachme
   assert.equal(dlFresh.status, 200);
   assert.deepEqual(Buffer.from(await dlFresh.arrayBuffer()), bigFresh);
 });
+
+test('GroupRoomDO RAM cache: warm /wait, GET /messages, GET /state, and paging execute 0 SQLite SELECT rows_read', async () => {
+  const workerMod = await importEsm('src/worker.js');
+  const { HubRoomDO, GroupRoomDO } = workerMod;
+  const worker = workerMod.default;
+
+  let env;
+  const hubNs = createNamespace(HubRoomDO, () => env);
+  const groupNs = createNamespace(GroupRoomDO, () => env);
+  env = {
+    HUB_SERVICE_NAME: 'agent-group-hub',
+    OWNER_PASSCODE: 'cache-reg-secret',
+    HUB_LOCAL_TEST: '1',
+    HUB_DO: hubNs,
+    GROUP_DO: groupNs,
+    ASSETS: { fetch: async () => new Response('static', { status: 200 }) },
+  };
+
+  const ORIGIN = 'https://cache.example.test';
+  const callWorker = (reqPath, init = {}) => worker.fetch(new Request(`${ORIGIN}${reqPath}`, init), env);
+
+  const login = await (await callWorker('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode: env.OWNER_PASSCODE }),
+  })).json();
+  const authHeaders = { Authorization: `Bearer ${login.token}` };
+
+  const groupId = 'zero_rows_read_room';
+  await hubNs.getByName('global').run((hub) => {
+    hub.createGroup({ id: groupId, name: 'Zero Rows Read Room', tracks: [{ title: '主线一' }] });
+    for (let i = 1; i <= 150; i++) {
+      hub.sendMessage(groupId, { memberId: 'owner', type: 'chat', content: `seed message #${i}` });
+    }
+  });
+
+  // 1. Warm up GroupRoomDO (cold hydration + initial load)
+  const warmRes = await callWorker(`/api/groups/${groupId}/messages?sinceId=145&limit=20`, { headers: authHeaders });
+  assert.equal(warmRes.status, 200);
+  const warmData = await warmRes.json();
+  assert.equal(warmData.messages.length, 6);
+  const latestId = warmData.latestId;
+
+  // 2. Instrument GroupRoomDO rawSql.exec to count every SELECT query after warm-up
+  const roomDo = groupNs.getByName(groupId);
+  let selectCalls = 0;
+  const origExec = roomDo.rawSql.exec.bind(roomDo.rawSql);
+  roomDo.rawSql.exec = (query, ...params) => {
+    if (/^\s*select\b/i.test(String(query || ''))) {
+      selectCalls += 1;
+    }
+    return origExec(query, ...params);
+  };
+
+  // 3. Fire 20 hot reads across GET /messages, GET /state, GET /groups/:id?limit=30, and /wait (immediate & timeout)
+  for (let i = 0; i < 6; i++) {
+    const r1 = await callWorker(`/api/groups/${groupId}/messages?sinceId=${latestId}&limit=50`, { headers: authHeaders });
+    assert.equal(r1.status, 200);
+    const r2 = await callWorker(`/api/groups/${groupId}/state`, { headers: authHeaders });
+    assert.equal(r2.status, 200);
+    const r3 = await callWorker(`/api/groups/${groupId}?limit=30`, { headers: authHeaders });
+    assert.equal(r3.status, 200);
+    const d3 = await r3.json();
+    assert.equal(d3.messages.length, 30);
+    assert.equal(d3.totalMessageCount, 151);
+  }
+  const waitRes = await callWorker(`/api/groups/${groupId}/wait?sinceId=${latestId}&timeout=1`, { headers: authHeaders });
+  assert.equal(waitRes.status, 200);
+  const waitData = await waitRes.json();
+  assert.equal(waitData.hasNew, false);
+  assert.equal(waitData.lastMessageId, latestId);
+
+  assert.equal(selectCalls, 0, `expected 0 SQLite SELECTs on warm GroupRoomDO hot path, got ${selectCalls}`);
+
+  // 4. Write a new message -> write-through updates RAM cache with 0 SELECTs and is immediately readable
+  const postRes = await callWorker(`/api/groups/${groupId}/messages`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'chat', content: 'after-cache message #151' }),
+  });
+  assert.equal(postRes.status, 201);
+  const posted = await postRes.json();
+  assert.equal(posted.message.id, latestId + 1);
+
+  const afterRes = await callWorker(`/api/groups/${groupId}/messages?sinceId=${latestId}&limit=10`, { headers: authHeaders });
+  assert.equal(afterRes.status, 200);
+  const afterData = await afterRes.json();
+  assert.equal(afterData.messages.length, 1);
+  assert.equal(afterData.messages[0].content, 'after-cache message #151');
+  assert.equal(selectCalls, 0, `expected 0 SQLite SELECTs even across write-through + read, got ${selectCalls}`);
+
+  // 5. Verify long academic PDF filenames preserve their .pdf extension!
+  const longPdfName = 'Requirement-Driven_Adaptive_Differential_Evolution_for_Many-Task_Optimization_Very_Long_Paper_Title_2026_IEEE_TEVC.pdf';
+  const upPdf = await callWorker(`/api/groups/${groupId}/attachments`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: longPdfName,
+      mimeType: 'application/pdf',
+      base64Data: Buffer.from('%PDF-1.4 sample').toString('base64'),
+    }),
+  });
+  assert.equal(upPdf.status, 201);
+  const { attachment: pdfAtt } = await upPdf.json();
+  assert.ok(pdfAtt.name.endsWith('.pdf'), `expected truncated PDF name to keep .pdf extension, got ${pdfAtt.name}`);
+  assert.ok(pdfAtt.name.length <= 120);
+});

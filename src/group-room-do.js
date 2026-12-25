@@ -14,12 +14,12 @@ import {
   roomSchema,
   roomSessions,
 } from './db/room-schema.js';
-import { DrizzleRoomFs } from './db/drizzle-room-fs.js';
+import { DrizzleRoomFs, createRoomRamCache } from './db/drizzle-room-fs.js';
 import { RoomAttachmentStore } from './storage/attachments.js';
 import { routeRequest } from './app.js';
 import { digest, hex, verifyRoomAuth } from './http/helpers.js';
 
-const AUTH_CACHE_TTL_MS = 60_000;
+const AUTH_CACHE_TTL_MS = 5 * 60_000;
 const AUTH_CACHE_MAX_ENTRIES = 256;
 
 const WAKE_KINDS = new Set([
@@ -53,6 +53,8 @@ export class GroupRoomDO extends Server {
     this.bridgeRegistry = new core.BridgeTelemetryRegistry();
     this.authCache = new Map();
     this.accountsSnapshot = [];
+    this.roomCache = createRoomRamCache();
+    this.roomVersion = 0;
     this._fallbackGroupId = ctx.id?.name || '';
     this._hydratingPromise = null;
     this.attachments = new RoomAttachmentStore({
@@ -132,8 +134,13 @@ export class GroupRoomDO extends Server {
     this._fallbackGroupId = gid;
     this.attachments.groupId = gid;
 
+    if (this.roomCache.hydrated) {
+      return true;
+    }
+
     if (this.#getMetaRow('hydrated') === '1') {
       if (this.accountsSnapshot.length === 0) this.#loadAccountsFromMeta();
+      this.roomCache.hydrated = true;
       return true;
     }
 
@@ -285,6 +292,10 @@ export class GroupRoomDO extends Server {
       this.#setMetaRow('hydrated', '1');
     });
 
+    this.roomCache.clear();
+    this.roomCache.hydrated = true;
+    this.roomVersion += 1;
+
     if (Array.isArray(snapshot.accounts)) {
       this.accountsSnapshot = snapshot.accounts;
     }
@@ -303,14 +314,16 @@ export class GroupRoomDO extends Server {
    * without touching `room_messages`, `room_sessions`, or `room_attachments`.
    */
   async applyGlobalSync({ membersJson = null, metaJson = null, accounts = null, event = null } = {}) {
-    const isHydrated = this.#getMetaRow('hydrated') === '1';
+    const isHydrated = this.roomCache.hydrated || this.#getMetaRow('hydrated') === '1';
     if (Array.isArray(accounts)) {
       this.accountsSnapshot = accounts;
     }
     if (!isHydrated) {
       return { ok: true, skipped: 'not_hydrated' };
     }
+    this.roomCache.hydrated = true;
     const now = new Date().toISOString();
+    let normalizedMembersJson = null;
     this.ctx.storage.transactionSync(() => {
       if (Array.isArray(accounts)) {
         this.#setMetaRow('accounts_snapshot', JSON.stringify(accounts));
@@ -321,6 +334,7 @@ export class GroupRoomDO extends Server {
       if (membersJson) {
         const members = JSON.parse(membersJson);
         if (Array.isArray(members)) {
+          normalizedMembersJson = JSON.stringify(members) + '\n';
           this.db.delete(roomMembers).run();
           for (const m of members) {
             if (!m || !m.memberId) continue;
@@ -355,6 +369,9 @@ export class GroupRoomDO extends Server {
         }
       }
     });
+    if (metaJson) this.roomCache.metaJson = metaJson;
+    if (normalizedMembersJson !== null) this.roomCache.membersJson = normalizedMembersJson;
+    this.roomVersion += 1;
     if (event) this.emitRoomEvent(event);
     return { ok: true };
   }
@@ -364,6 +381,8 @@ export class GroupRoomDO extends Server {
    */
   async invalidateForRehydration() {
     this.authCache.clear();
+    this.roomCache.clear();
+    this.roomVersion += 1;
     this.ctx.storage.transactionSync(() => {
       this.db.delete(roomMeta).where(eq(roomMeta.key, 'hydrated')).run();
     });
@@ -373,6 +392,8 @@ export class GroupRoomDO extends Server {
 
   async dissolveRoom() {
     const gid = this.getGroupId();
+    this.roomCache.clear();
+    this.roomVersion += 1;
     this.emitRoomEvent({ groupId: gid, kind: 'group_dissolved' });
     for (const conn of this.getConnections()) {
       try { conn.close(4004, 'group_dissolved'); } catch { /* ignore */ }
@@ -568,14 +589,26 @@ export class GroupRoomDO extends Server {
       db: this.db,
       groupId: gid,
       accountsSnapshot: this.accountsSnapshot,
+      cache: this.roomCache,
     });
     const hub = core.createHub({ fs: roomFs, path: posix, dataDir: '/data' });
 
     let result;
-    this.ctx.storage.transactionSync(() => {
-      result = operation(hub);
-    });
+    try {
+      this.ctx.storage.transactionSync(() => {
+        result = operation(hub);
+      });
+    } catch (err) {
+      // If transactionSync aborted/rolled back after partial mutations, clear RAM cache to guarantee SQLite truth.
+      if (roomFs.changedPaths.size > 0) {
+        this.roomCache.clear();
+      }
+      throw err;
+    }
     this.accountsSnapshot = roomFs.accountsSnapshot;
+    if (roomFs.changedPaths.size > 0) {
+      this.roomVersion += 1;
+    }
 
     // Capture any newly written attachment bytes from chunked SQLite BEFORE R2 offload deletes chunks.
     const mirrorAttachments = [];
@@ -615,18 +648,26 @@ export class GroupRoomDO extends Server {
     const delta = {};
     const prefix = `data/groups/${groupId}/`;
     if (roomFs.changedPaths.has(`${prefix}meta.json`)) {
-      delta.metaJson = this.#getMetaRow('meta');
+      delta.metaJson = this.roomCache.metaJson !== undefined ? this.roomCache.metaJson : this.#getMetaRow('meta');
     }
     if (roomFs.changedPaths.has(`${prefix}state.json`)) {
-      delta.stateJson = this.#getMetaRow('state');
+      delta.stateJson = this.roomCache.stateJson !== undefined ? this.roomCache.stateJson : this.#getMetaRow('state');
     }
     if (roomFs.changedPaths.has(`${prefix}members.json`)) {
-      const rows = this.db.select({ payload: roomMembers.payload }).from(roomMembers).all();
-      delta.membersJson = JSON.stringify(rows.map((r) => JSON.parse(r.payload)), null, 2) + '\n';
+      if (typeof this.roomCache.membersJson === 'string') {
+        delta.membersJson = this.roomCache.membersJson;
+      } else {
+        const rows = this.db.select({ payload: roomMembers.payload }).from(roomMembers).all();
+        delta.membersJson = JSON.stringify(rows.map((r) => JSON.parse(r.payload)), null, 2) + '\n';
+      }
     }
     if (roomFs.fullMessagesRewritten) {
-      const rows = this.db.select({ payload: roomMessages.payload }).from(roomMessages).all();
-      delta.fullMessagesJson = '[' + rows.map((r) => r.payload).join(',') + ']\n';
+      if (this.roomCache.messagesLoaded) {
+        delta.fullMessagesJson = '[' + this.roomCache.messagePayloads.join(',') + ']\n';
+      } else {
+        const rows = this.db.select({ payload: roomMessages.payload }).from(roomMessages).all();
+        delta.fullMessagesJson = '[' + rows.map((r) => r.payload).join(',') + ']\n';
+      }
     } else if (roomFs.upsertedMessages.length > 0) {
       delta.upsertedMessages = roomFs.upsertedMessages;
     }
@@ -634,8 +675,13 @@ export class GroupRoomDO extends Server {
     for (const key of roomFs.changedPaths) {
       if (key.startsWith(`${prefix}sessions/`) && key.endsWith('.json')) {
         const mid = key.slice(`${prefix}sessions/`.length, -'.json'.length);
-        const row = this.db.select({ payload: roomSessions.payload }).from(roomSessions).where(eq(roomSessions.memberId, mid)).get();
-        if (row) sessions[mid] = row.payload;
+        const cachedSess = this.roomCache.sessions.get(mid);
+        if (typeof cachedSess === 'string') {
+          sessions[mid] = cachedSess;
+        } else {
+          const row = this.db.select({ payload: roomSessions.payload }).from(roomSessions).where(eq(roomSessions.memberId, mid)).get();
+          if (row) sessions[mid] = row.payload;
+        }
       }
     }
     if (Object.keys(sessions).length > 0) delta.sessions = sessions;
@@ -928,29 +974,42 @@ export class GroupRoomDO extends Server {
       };
     });
 
+    const startVersion = this.roomVersion;
     const firstCheck = await readNew();
     if (firstCheck.hasNew || firstCheck.revoked || Boolean(firstCheck.bridgeUpdate)) return firstCheck;
     cursor = firstCheck.lastMessageId;
 
     const clamped = Math.max(1000, Math.min(25_000, Number(timeoutMs) || 25_000));
+    let wokenByEvent = false;
     await new Promise((resolve) => {
       let done = false;
-      const finish = () => {
+      const finish = (wakeKind) => {
         if (done) return;
         done = true;
+        if (wakeKind) wokenByEvent = true;
         clearTimeout(timer);
         this.waiters.delete(waiter);
-        request?.signal?.removeEventListener('abort', finish);
+        request?.signal?.removeEventListener('abort', onAbort);
         resolve();
       };
-      const waiter = { groupId, wake: finish };
-      const timer = setTimeout(finish, clamped);
+      const onAbort = () => finish(null);
+      const waiter = { groupId, wake: (kind) => finish(kind || 'event') };
+      const timer = setTimeout(() => finish(null), clamped);
       this.waiters.add(waiter);
-      request?.signal?.addEventListener('abort', finish, { once: true });
+      request?.signal?.addEventListener('abort', onAbort, { once: true });
     });
 
     if (request?.signal?.aborted) {
       return { revoked: false, hasNew: false, messages: [], lastMessageId: sinceId };
+    }
+    if (!wokenByEvent && this.roomVersion === startVersion) {
+      return {
+        ...firstCheck,
+        hasNew: false,
+        messages: [],
+        lastMessageId: cursor,
+        latestId: cursor,
+      };
     }
     return readNew();
   }
