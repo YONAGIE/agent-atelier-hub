@@ -50,8 +50,8 @@ export function createGroupRoutes() {
         filtered = hub.listGroups()
           .filter((g) => g.id === auth.humanSession.groupId)
           .map((g) => {
-            const full = hub.getGroup(g.id);
-            const me = full?.members?.find((m) => m.memberId === auth.humanSession.memberId);
+            const lite = hub.getGroupMetaAndMembers(g.id);
+            const me = lite?.members?.find((m) => m.memberId === auth.humanSession.memberId);
             return { ...g, myMemberId: auth.humanSession.memberId, isGroupOwner: false, isGroupAdmin: Boolean(me?.isGroupAdmin) };
           });
       }
@@ -67,27 +67,35 @@ export function createGroupRoutes() {
         let latestUnreadMention = null;
         if (viewerId && coreGroup) {
           const lastReadId = Number(coreGroup.state?.readReceipts?.[viewerId]?.lastReadId || 0);
-          const viewerMember = liveMembers.find((m) => m.memberId === viewerId) || { memberId: viewerId, name: '' };
-          const isViewerOwner = Boolean(g.isGroupOwner || viewerId === 'owner');
-          const msgs = hub.getGroupMessagesPage
-            ? hub.getGroupMessagesPage(g.id, lastReadId > 0 ? { afterId: lastReadId } : {}).messages
-            : (coreGroup.messages || []);
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            const m = msgs[i];
-            if (m.id <= lastReadId) break;
-            if (m.memberId === viewerId || m.type === 'system') continue;
-            unreadCount += 1;
-            const hit = hub.isMessageMentioningMember(m, viewerMember, { isOwner: isViewerOwner });
-            if (hit.matched) {
-              unreadMentionCount += 1;
-              if (!latestUnreadMention) {
-                latestUnreadMention = {
-                  id: m.id,
-                  senderName: m.senderName || m.memberId || '',
-                  content: String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
-                  createdAt: m.createdAt || '',
-                  kind: hit.kind,
-                };
+          const latestKnownId = Number(coreGroup.state?.messageStats?.latestMessageId || g.lastMessage?.id || 0);
+          if (latestKnownId > lastReadId) {
+            const viewerMember = liveMembers.find((m) => m.memberId === viewerId) || { memberId: viewerId, name: '' };
+            const isViewerOwner = Boolean(g.isGroupOwner || viewerId === 'owner');
+            const msgs = hub.getGroupMessagesPage
+              ? hub.getGroupMessagesPage(
+                  g.id,
+                  lastReadId > 0
+                    ? { afterId: lastReadId, includeCount: false }
+                    : { limit: 100, includeCount: false },
+                ).messages
+              : (coreGroup.messages || []);
+            for (let i = msgs.length - 1; i >= 0; i--) {
+              const m = msgs[i];
+              if (m.id <= lastReadId) break;
+              if (m.memberId === viewerId || m.type === 'system') continue;
+              unreadCount += 1;
+              const hit = hub.isMessageMentioningMember(m, viewerMember, { isOwner: isViewerOwner });
+              if (hit.matched) {
+                unreadMentionCount += 1;
+                if (!latestUnreadMention) {
+                  latestUnreadMention = {
+                    id: m.id,
+                    senderName: m.senderName || m.memberId || '',
+                    content: String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+                    createdAt: m.createdAt || '',
+                    kind: hit.kind,
+                  };
+                }
               }
             }
           }
@@ -371,9 +379,12 @@ export function createGroupRoutes() {
   app.get('/api/groups/:groupId/state', async (c) => {
     const { service, groupId, auth, searchParams } = await withGroupContext(c);
     return json(200, await service.run((hub) => {
-      const group = hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId);
-      if (!group) throw new RouteError(404, `群组不存在: ${groupId}`);
-      const openBlockers = group.messages.filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
+      const coreGroup = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(groupId) : hub.getGroup(groupId);
+      if (!coreGroup) throw new RouteError(404, `群组不存在: ${groupId}`);
+      const openBlockers = hub.getGroupOpenBlockers
+        ? hub.getGroupOpenBlockers(groupId)
+        : (coreGroup.messages || []).filter((message) => message.type === 'blocker' && message.blockerStatus === 'open');
+      const group = { ...coreGroup, messages: openBlockers };
       const trackId = searchParams.get('trackId') || null;
       const ownTurn = auth.scopedSession ? group.state.agentTurns?.[auth.scopedSession.memberId] : null;
       return {

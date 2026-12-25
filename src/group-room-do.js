@@ -19,7 +19,7 @@ import { RoomAttachmentStore } from './storage/attachments.js';
 import { routeRequest } from './app.js';
 import { digest, hex, verifyRoomAuth } from './http/helpers.js';
 
-const AUTH_CACHE_TTL_MS = 5 * 60_000;
+const AUTH_CACHE_TTL_MS = 60_000;
 const AUTH_CACHE_MAX_ENTRIES = 256;
 
 const WAKE_KINDS = new Set([
@@ -600,7 +600,7 @@ export class GroupRoomDO extends Server {
       });
     } catch (err) {
       // If transactionSync aborted/rolled back after partial mutations, clear RAM cache to guarantee SQLite truth.
-      if (roomFs.changedPaths.size > 0) {
+      if (roomFs.changedPaths.size > 0 || roomFs.cacheTouched) {
         this.roomCache.clear();
       }
       throw err;
@@ -663,7 +663,7 @@ export class GroupRoomDO extends Server {
     }
     if (roomFs.fullMessagesRewritten) {
       if (this.roomCache.messagesLoaded) {
-        delta.fullMessagesJson = '[' + this.roomCache.messagePayloads.join(',') + ']\n';
+        delta.fullMessagesJson = JSON.stringify(this.roomCache.messages) + '\n';
       } else {
         const rows = this.db.select({ payload: roomMessages.payload }).from(roomMessages).all();
         delta.fullMessagesJson = '[' + rows.map((r) => r.payload).join(',') + ']\n';
@@ -920,11 +920,12 @@ export class GroupRoomDO extends Server {
     ]);
     let recordedBridgeWait = false;
     const readNew = async () => this.run((hub) => {
-      const g = hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId);
-      if (!g) {
+      // Cold-wake O(1) indexed path: NEVER pull full room_messages on idle /wait after hibernation!
+      const coreGroup = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(groupId) : hub.getGroup(groupId);
+      if (!coreGroup) {
         return { revoked: true, dissolved: true, hasNew: false, reason: '群主已解散该群组，请停止监听并退出后台进程', messages: [], lastMessageId: sinceId };
       }
-      const self = memberId ? g.members.find((m) => m.memberId === memberId) : null;
+      const self = memberId ? coreGroup.members.find((m) => m.memberId === memberId) : null;
       if (memberId && memberId !== 'owner' && !self) {
         return { revoked: true, hasNew: false, messages: [], lastMessageId: sinceId };
       }
@@ -939,12 +940,30 @@ export class GroupRoomDO extends Server {
           latestVersion: this.getLatestBridgeVersion(),
         });
       }
-      const agentContext = isAgent ? hub.getAgentContext(g, memberId) : null;
-      const wakeAfter = isAgent ? hub.getWakeCutoff(g, memberId) : 0;
-      const available = cursor > 0 ? g.messages : g.messages.slice(-50);
+      const openBlockers = hub.getGroupOpenBlockers ? hub.getGroupOpenBlockers(groupId) : [];
+      const wakeAfter = isAgent ? hub.getWakeCutoff(coreGroup, memberId) : 0;
+      const effectiveAfter = Math.max(cursor, wakeAfter);
+      const page = hub.getGroupMessagesPage
+        ? hub.getGroupMessagesPage(
+            groupId,
+            effectiveAfter > 0
+              ? { afterId: effectiveAfter, includeCount: false }
+              : { limit: 50, includeCount: false },
+          )
+        : { messages: coreGroup.messages || [], latestMessageId: Number(coreGroup.messages?.at(-1)?.id || 0) };
+      const gForCtx = { ...coreGroup, messages: openBlockers };
+      const agentContext = isAgent ? hub.getAgentContext(gForCtx, memberId) : null;
+      const available = page.messages || [];
+      // Only load full messages on the rare case a new decision/legacy-reply needs its parent blockerKind lookup.
+      const needsParentLookup = isAgent && agentContext?.canStart !== false && available.some(
+        (m) => m.type === 'decision' || (m.replyTo?.id && !m.replyTo?.memberId),
+      );
+      const gForClaim = needsParentLookup
+        ? (hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : gForCtx)
+        : gForCtx;
       const actionable = agentContext?.canStart === false ? [] : available.filter((m) => {
-        if (m.id <= Math.max(cursor, wakeAfter) || (trackId && m.trackId && m.trackId !== trackId)) return false;
-        if (isAgent) return hub.canClaimFromMessage(g, memberId, m);
+        if (m.id <= effectiveAfter || (trackId && m.trackId && m.trackId !== trackId)) return false;
+        if (isAgent) return hub.canClaimFromMessage(gForClaim, memberId, m);
         if (m.type === 'system') {
           const kind = m.eventMeta?.eventKind;
           if (!kind || !GLOBAL_SYSTEM_EVENTS.has(kind)) return false;
@@ -953,7 +972,8 @@ export class GroupRoomDO extends Server {
         }
         return !memberId || m.memberId !== memberId;
       });
-      const latest = Math.max(cursor, Number(g.messages.at(-1)?.id) || 0);
+      const statsLatest = Number(coreGroup.state?.messageStats?.latestMessageId || 0);
+      const latest = Math.max(cursor, statsLatest, Number(page.latestMessageId) || 0, Number(available.at(-1)?.id) || 0);
       return {
         revoked: false,
         hasNew: actionable.length > 0,

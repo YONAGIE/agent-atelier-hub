@@ -416,14 +416,14 @@ export class SqlFiles {
         cached.buf = undefined;
         cached.utf8 = undefined;
         cached.digest = markerDigest;
-        cached.size = Math.min(MAX_CACHE_FILE_BYTES, approxSize);
+        this.cache.setFile(key, { ...cached, size: Math.min(MAX_CACHE_FILE_BYTES, approxSize) });
       } else {
         this.cache.deleteFile(key);
       }
     }
   }
 
-  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0 } = {}) {
+  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true } = {}) {
     this.#ensureMessagesMigrated(groupId);
     const key = `data/groups/${groupId}/messages.json`;
     const cached = this.cache?.getFile(key);
@@ -456,14 +456,26 @@ export class SqlFiles {
         oldestMessageId: messages.length > 0 ? messages[0].id : null,
       };
     }
-    const totalRow = first(
-      this.sql,
-      'SELECT COUNT(*) AS count, COALESCE(MAX(msg_id), 0) AS latest FROM group_messages WHERE scope = ? AND group_id = ?',
-      this.scope,
-      groupId,
-    );
-    const totalMessageCount = Number(totalRow?.count || 0);
-    const latestMessageId = Number(totalRow?.latest || 0);
+    let totalMessageCount = 0;
+    let latestMessageId = 0;
+    if (includeCount) {
+      const totalRow = first(
+        this.sql,
+        'SELECT COUNT(*) AS count, COALESCE(MAX(msg_id), 0) AS latest FROM group_messages WHERE scope = ? AND group_id = ?',
+        this.scope,
+        groupId,
+      );
+      totalMessageCount = Number(totalRow?.count || 0);
+      latestMessageId = Number(totalRow?.latest || 0);
+    } else if (afterId <= 0) {
+      const maxRow = first(
+        this.sql,
+        'SELECT COALESCE(MAX(msg_id), 0) AS latest FROM group_messages WHERE scope = ? AND group_id = ?',
+        this.scope,
+        groupId,
+      );
+      latestMessageId = Number(maxRow?.latest || 0);
+    }
     let messages = [];
     let hasMoreMessages = false;
 
@@ -475,6 +487,9 @@ export class SqlFiles {
         Number(afterId),
       ).toArray();
       messages = rows.map((r) => JSON.parse(r.payload));
+      if (!includeCount) {
+        latestMessageId = messages.length > 0 ? Number(messages[messages.length - 1].id || afterId) : Number(afterId);
+      }
     } else if (beforeId > 0) {
       const lim = Math.max(1, Math.min(500, Number(limit) || 60));
       const rows = this.sql.exec(
@@ -503,6 +518,10 @@ export class SqlFiles {
         groupId,
       ).toArray();
       messages = rows.map((r) => JSON.parse(r.payload));
+      if (!includeCount) {
+        totalMessageCount = messages.length;
+        latestMessageId = messages.length > 0 ? Number(messages[messages.length - 1].id || 0) : 0;
+      }
     }
     return {
       messages,

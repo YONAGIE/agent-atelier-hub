@@ -12,15 +12,17 @@ import {
 import { ATTACHMENT_CHUNK_BYTES } from '../storage/attachments.js';
 
 const GROUP_PREFIX_RE = /^data\/groups\/([^/]+)(?:\/(.*))?$/;
+const MAX_CACHED_MESSAGES = 1200;
+const MAX_CACHE_BYTES = 4 * 1024 * 1024;
 
 /**
- * Persistent in-memory write-through cache held by a warm `GroupRoomDO` instance.
+ * Bounded in-memory write-through cache held by a warm `GroupRoomDO` instance.
  *
- * Eliminates repeated SQLite full-table scans (`room_messages`, `room_members`, `COUNT(*)`)
- * across high-frequency `/wait`, `GET /messages`, `GET /state`, and `POST /read` calls:
- * - Warm reads cost **0 SQLite `rows_read`** (down from ~670+ rows/call on active rooms).
- * - Every mutation writes through to SQLite first and updates RAM synchronously; on any
- *   rolled-back transaction or control-plane rehydration, `clear()` resets to SQLite truth.
+ * - Warm rooms within `MAX_CACHED_MESSAGES` / `MAX_CACHE_BYTES` serve hot reads at 0 SQLite `rows_read`.
+ * - Cold rooms (e.g. immediately after DO hibernation) NEVER trigger full-table scans for indexed
+ *   queries (`afterId`, `limit`, `openBlockers`): they execute direct O(1)/O(k) SQLite queries.
+ * - Stores parsed objects ONLY (no duplicate raw-string copy) and self-evicts if a room grows beyond
+ *   the memory budget, preventing DO 128 MB OOM restart loops.
  */
 export function createRoomRamCache() {
   return {
@@ -29,8 +31,9 @@ export function createRoomRamCache() {
     stateJson: undefined,      // undefined = uncached, null = missing, string = JSON
     membersJson: undefined,    // undefined = uncached, string = JSON array + '\n'
     messagesLoaded: false,
-    messages: [],              // parsed message objects ordered by id ASC
-    messagePayloads: [],       // raw JSON strings parallel to `messages`
+    messagesOverBudget: false,
+    messagesApproxBytes: 0,
+    messages: [],              // parsed message objects ordered by id ASC (single copy!)
     msgIndexById: new Map(),   // msgId -> index in `messages`
     openBlockers: [],          // parsed open blocker objects ordered by id ASC
     sessions: new Map(),       // memberId -> JSON string | null
@@ -40,13 +43,17 @@ export function createRoomRamCache() {
       this.metaJson = undefined;
       this.stateJson = undefined;
       this.membersJson = undefined;
-      this.messagesLoaded = false;
-      this.messages = [];
-      this.messagePayloads = [];
-      this.msgIndexById.clear();
-      this.openBlockers = [];
+      this.clearMessages();
       this.sessions.clear();
       this.attachmentNames = undefined;
+    },
+    clearMessages() {
+      this.messagesLoaded = false;
+      this.messagesOverBudget = false;
+      this.messagesApproxBytes = 0;
+      this.messages = [];
+      this.msgIndexById.clear();
+      this.openBlockers = [];
     },
     rebuildOpenBlockers() {
       this.openBlockers = this.messages.filter(
@@ -54,22 +61,31 @@ export function createRoomRamCache() {
       );
     },
     setMessagesFromRows(rows) {
-      this.messages = [];
-      this.messagePayloads = [];
-      this.msgIndexById.clear();
-      this.openBlockers = [];
+      this.clearMessages();
+      if (rows.length > MAX_CACHED_MESSAGES) {
+        this.messagesOverBudget = true;
+        return false;
+      }
+      let bytes = 0;
       for (const row of rows) {
         const payload = typeof row === 'string' ? row : row.payload;
+        bytes += payload.length * 2;
+        if (bytes > MAX_CACHE_BYTES) {
+          this.clearMessages();
+          this.messagesOverBudget = true;
+          return false;
+        }
         const obj = JSON.parse(payload);
         const idx = this.messages.length;
         this.messages.push(obj);
-        this.messagePayloads.push(payload);
         this.msgIndexById.set(Number(obj.id), idx);
         if (obj.type === 'blocker' && obj.blockerStatus === 'open') {
           this.openBlockers.push(obj);
         }
       }
+      this.messagesApproxBytes = bytes;
       this.messagesLoaded = true;
+      return true;
     },
     upsertMessages(msgs) {
       if (!this.messagesLoaded || !Array.isArray(msgs) || msgs.length === 0) return;
@@ -86,27 +102,26 @@ export function createRoomRamCache() {
           const prev = this.messages[existingIdx];
           if (prev?.type === 'blocker' || copy.type === 'blocker') blockerTouched = true;
           this.messages[existingIdx] = copy;
-          this.messagePayloads[existingIdx] = payload;
         } else {
+          if (this.messages.length + 1 > MAX_CACHED_MESSAGES || this.messagesApproxBytes + payload.length * 2 > MAX_CACHE_BYTES) {
+            this.clearMessages();
+            this.messagesOverBudget = true;
+            return;
+          }
           const last = this.messages.length > 0 ? this.messages[this.messages.length - 1] : null;
           const idx = this.messages.length;
           this.messages.push(copy);
-          this.messagePayloads.push(payload);
+          this.messagesApproxBytes += payload.length * 2;
           this.msgIndexById.set(msgId, idx);
           if (last && msgId < Number(last.id)) needsSort = true;
           if (copy.type === 'blocker') blockerTouched = true;
         }
       }
       if (needsSort) {
-        const zipped = this.messages.map((m, i) => ({ m, p: this.messagePayloads[i] }));
-        zipped.sort((a, b) => Number(a.m.id) - Number(b.m.id));
-        this.messages = [];
-        this.messagePayloads = [];
+        this.messages.sort((a, b) => Number(a.id) - Number(b.id));
         this.msgIndexById.clear();
-        for (let i = 0; i < zipped.length; i++) {
-          this.messages.push(zipped[i].m);
-          this.messagePayloads.push(zipped[i].p);
-          this.msgIndexById.set(Number(zipped[i].m.id), i);
+        for (let i = 0; i < this.messages.length; i++) {
+          this.msgIndexById.set(Number(this.messages[i].id), i);
         }
         blockerTouched = true;
       }
@@ -138,6 +153,7 @@ export class DrizzleRoomFs {
     this.stagedR2ByName = stagedR2ByName || new Map();
     this.onMutation = onMutation;
     this.cache = cache || null;
+    this.cacheTouched = false;
     this.changedPaths = new Set();
     this.upsertedMessages = [];
     this.fullMessagesRewritten = false;
@@ -207,6 +223,7 @@ export class DrizzleRoomFs {
       })
       .run();
     if (this.cache) {
+      this.cacheTouched = true;
       if (metaKey === 'meta') this.cache.metaJson = jsonText;
       else if (metaKey === 'state') this.cache.stateJson = jsonText;
     }
@@ -257,20 +274,20 @@ export class DrizzleRoomFs {
         .run();
     }
     if (this.cache) {
+      this.cacheTouched = true;
       this.cache.membersJson = JSON.stringify(list) + '\n';
     }
   }
 
   #ensureMessagesCached() {
-    if (!this.cache) return false;
+    if (!this.cache || this.cache.messagesOverBudget) return false;
     if (this.cache.messagesLoaded) return true;
     const rows = this.db
       .select({ payload: roomMessages.payload })
       .from(roomMessages)
       .orderBy(asc(roomMessages.msgId))
       .all();
-    this.cache.setMessagesFromRows(rows);
-    return true;
+    return this.cache.setMessagesFromRows(rows);
   }
 
   #ensureAttachmentNamesCached() {
@@ -364,7 +381,7 @@ export class DrizzleRoomFs {
     } else if (r.kind === 'messages') {
       if (this.#getMetaRow('meta') === null) throw new Error('存储文件不存在');
       if (this.#ensureMessagesCached()) {
-        str = '[' + this.cache.messagePayloads.join(',') + ']\n';
+        str = JSON.stringify(this.cache.messages) + '\n';
       } else {
         const rows = this.db
           .select({ payload: roomMessages.payload })
@@ -422,11 +439,11 @@ export class DrizzleRoomFs {
   readJsonReadOnly(name, fallback) {
     try {
       const r = this.#parseRoute(name);
-      if (r.kind === 'messages' && this.cache) {
+      if (r.kind === 'messages' && this.cache && !this.cache.messagesOverBudget) {
         if (this.#getMetaRow('meta') === null) return fallback;
-        this.#ensureMessagesCached();
-        // Shallow copy array so callers can slice/filter safely at 0 SQLite rows_read & 0 JSON.parse cost.
-        return this.cache.messages.slice();
+        if (this.#ensureMessagesCached()) {
+          return this.cache.messages.slice();
+        }
       }
       const raw = this.readFileSync(name, 'utf8');
       if (!raw || !raw.trim()) return fallback;
@@ -492,6 +509,7 @@ export class DrizzleRoomFs {
         cachedRows.push(payload);
       }
       if (this.cache) {
+        this.cacheTouched = true;
         this.cache.setMessagesFromRows(cachedRows);
       }
       this.fullMessagesRewritten = true;
@@ -639,17 +657,19 @@ export class DrizzleRoomFs {
         .run();
     }
     if (this.cache && this.cache.messagesLoaded) {
+      this.cacheTouched = true;
       this.cache.upsertMessages(msgs);
     }
     this.upsertedMessages.push(...msgs);
     this.#markChanged(`data/groups/${groupId}/messages.json`);
   }
 
-  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0 } = {}) {
+  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true } = {}) {
     if (groupId !== this.groupId) {
       return { messages: [], hasMoreMessages: false, totalMessageCount: 0, latestMessageId: 0, oldestMessageId: null };
     }
-    if (this.#ensureMessagesCached()) {
+    // Warm-cache fast path ONLY when messages are ALREADY in RAM (never force full-table scan on cold wake!).
+    if (this.cache?.messagesLoaded) {
       const all = this.cache.messages;
       const totalMessageCount = all.length;
       const latestMessageId = totalMessageCount > 0 ? Number(all[totalMessageCount - 1].id || 0) : 0;
@@ -657,7 +677,6 @@ export class DrizzleRoomFs {
       let hasMoreMessages = false;
       if (afterId > 0) {
         const afterNum = Number(afterId);
-        // Fast path: most /wait & incremental polls have afterId >= latestMessageId
         if (afterNum < latestMessageId) {
           messages = all.filter((m) => Number(m.id) > afterNum);
         }
@@ -683,15 +702,25 @@ export class DrizzleRoomFs {
       };
     }
 
-    const stats = this.db
-      .select({
-        count: sql`COUNT(*)`,
-        latest: sql`COALESCE(MAX(${roomMessages.msgId}), 0)`,
-      })
-      .from(roomMessages)
-      .get();
-    const totalMessageCount = Number(stats?.count || 0);
-    const latestMessageId = Number(stats?.latest || 0);
+    let totalMessageCount = 0;
+    let latestMessageId = 0;
+    if (includeCount) {
+      const stats = this.db
+        .select({
+          count: sql`COUNT(*)`,
+          latest: sql`COALESCE(MAX(${roomMessages.msgId}), 0)`,
+        })
+        .from(roomMessages)
+        .get();
+      totalMessageCount = Number(stats?.count || 0);
+      latestMessageId = Number(stats?.latest || 0);
+    } else if (afterId <= 0) {
+      const stats = this.db
+        .select({ latest: sql`COALESCE(MAX(${roomMessages.msgId}), 0)` })
+        .from(roomMessages)
+        .get();
+      latestMessageId = Number(stats?.latest || 0);
+    }
 
     let messages = [];
     let hasMoreMessages = false;
@@ -704,6 +733,9 @@ export class DrizzleRoomFs {
         .orderBy(asc(roomMessages.msgId))
         .all();
       messages = rows.map((r) => JSON.parse(r.payload));
+      if (!includeCount) {
+        latestMessageId = messages.length > 0 ? Number(messages[messages.length - 1].id || afterId) : Number(afterId);
+      }
     } else if (beforeId > 0) {
       const lim = Math.max(1, Math.min(500, Number(limit) || 60));
       const rows = this.db
@@ -732,6 +764,10 @@ export class DrizzleRoomFs {
         .orderBy(asc(roomMessages.msgId))
         .all();
       messages = rows.map((r) => JSON.parse(r.payload));
+      if (!includeCount) {
+        totalMessageCount = messages.length;
+        latestMessageId = messages.length > 0 ? Number(messages[messages.length - 1].id || 0) : 0;
+      }
     }
 
     return {
@@ -745,7 +781,8 @@ export class DrizzleRoomFs {
 
   queryGroupOpenBlockers(groupId) {
     if (groupId !== this.groupId) return [];
-    if (this.#ensureMessagesCached()) {
+    // Use RAM only if already warm; on cold wake use idx_room_messages_blockers directly (0 full-table scans!).
+    if (this.cache?.messagesLoaded) {
       return this.cache.openBlockers.slice();
     }
     const rows = this.db
@@ -759,7 +796,7 @@ export class DrizzleRoomFs {
 
   queryGroupRecentBlockersBefore(groupId, afterId, windowSize = 120) {
     if (groupId !== this.groupId) return [];
-    if (this.#ensureMessagesCached()) {
+    if (this.cache?.messagesLoaded) {
       const all = this.cache.messages;
       const latest = all.length > 0 ? Number(all[all.length - 1].id || 0) : 0;
       const floorId = Math.max(0, latest - windowSize);

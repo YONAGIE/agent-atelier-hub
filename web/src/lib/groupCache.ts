@@ -123,10 +123,19 @@ class HubGroupCache {
     this.idbPut(this.nsKey(`group:${key}`), payload);
   }
 
-  patchGroupMem(key: string, updater: (prev: GroupDetail) => GroupDetail): GroupDetail | null {
+  patchGroupMem(
+    key: string,
+    updater: (prev: GroupDetail) => GroupDetail,
+    opts?: { persist?: boolean },
+  ): GroupDetail | null {
     const prev = this.getGroupMem(key);
     if (!prev) return null;
     const next = updater(prev);
+    if (opts?.persist === false) {
+      this.memGroups.delete(key);
+      this.memGroups.set(key, next);
+      return next;
+    }
     this.setGroup(key, next);
     return next;
   }

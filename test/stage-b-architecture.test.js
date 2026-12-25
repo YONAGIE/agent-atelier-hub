@@ -806,4 +806,54 @@ test('GroupRoomDO RAM cache: warm /wait, GET /messages, GET /state, and paging e
   const { attachment: pdfAtt } = await upPdf.json();
   assert.ok(pdfAtt.name.endsWith('.pdf'), `expected truncated PDF name to keep .pdf extension, got ${pdfAtt.name}`);
   assert.ok(pdfAtt.name.length <= 120);
+
+  // 6. Simulate DO hibernation (wipe BOTH HubRoomDO.liveCache and GroupRoomDO.roomCache!)
+  // Prove cold GET /api/groups and cold /wait NEVER execute SELECT COUNT(*) or full room_messages scans!
+  await callWorker(`/api/groups/${groupId}/read`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ upToMessageId: latestId + 1 }),
+  });
+  const hubDo = hubNs.getByName('global');
+  hubDo.invalidateLiveCache();
+  roomDo.roomCache.clear();
+  roomDo.roomCache.hydrated = true;
+
+  let hubMessageQueries = 0;
+  let hubCountQueries = 0;
+  const origHubExec = hubDo.sql.exec.bind(hubDo.sql);
+  hubDo.sql.exec = (q, ...params) => {
+    const s = String(q || '');
+    if (/group_messages/i.test(s)) hubMessageQueries += 1;
+    if (/count\s*\(\s*\*\s*\)/i.test(s) && /group_messages/i.test(s)) hubCountQueries += 1;
+    return origHubExec(q, ...params);
+  };
+
+  let roomFullScans = 0;
+  let roomCountQueries = 0;
+  roomDo.rawSql.exec = (q, ...params) => {
+    const s = String(q || '');
+    if (/from\s+["`]?room_messages["`]?/i.test(s) && !/where/i.test(s) && !/limit/i.test(s)) {
+      roomFullScans += 1;
+    }
+    if (/count\s*\(\s*\*\s*\)/i.test(s) && /room_messages/i.test(s)) {
+      roomCountQueries += 1;
+    }
+    return origExec(q, ...params);
+  };
+
+  const coldListRes = await callWorker('/api/groups', { headers: authHeaders });
+  assert.equal(coldListRes.status, 200);
+  const coldListData = await coldListRes.json();
+  const coldItem = coldListData.groups.find((g) => g.id === groupId);
+  assert.ok(coldItem);
+  assert.equal(coldItem.messageCount, 152);
+  assert.equal(hubCountQueries, 0, 'cold GET /api/groups must NEVER run SELECT COUNT(*) on group_messages');
+  assert.equal(hubMessageQueries, 0, 'cold GET /api/groups with materialized stats & caught-up viewer must execute 0 group_messages queries');
+
+  const coldWaitRes = await callWorker(`/api/groups/${groupId}/wait?sinceId=${latestId + 1}&timeout=1`, { headers: authHeaders });
+  assert.equal(coldWaitRes.status, 200);
+  assert.equal(roomFullScans, 0, 'cold post-hibernation /wait must NEVER full-scan room_messages');
+  assert.equal(roomCountQueries, 0, 'cold post-hibernation /wait must NEVER run SELECT COUNT(*) on room_messages');
+  assert.equal(roomDo.roomCache.messagesLoaded, false, 'cold /wait should stay indexed and NOT bulk-load all messages into RAM');
 });

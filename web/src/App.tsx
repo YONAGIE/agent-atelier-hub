@@ -302,6 +302,8 @@ export function App() {
   authMetaRef.current = authMeta;
   const uiPrefsRef = useRef(uiPrefs);
   uiPrefsRef.current = uiPrefs;
+  const invitePanelOpenRef = useRef(false);
+  invitePanelOpenRef.current = Boolean(inspectorOpen || aiInviteOpen || humanInviteOpen);
   const activeMentionTrackRef = useRef<{ groupKey: string; maxMsgId: number }>({ groupKey: '', maxMsgId: 0 });
   const seenGroupMentionsRef = useRef<Record<string, number> | null>(null);
   const selectGroupRef = useRef<(g: GroupSummary) => Promise<void>>(async () => {});
@@ -514,14 +516,16 @@ export function App() {
 
   const loadGroupInvites = useCallback(
     async (groupId: string, canManage = false, force = false) => {
-      if (!force && invitesLoadedKeyRef.current === groupId) return;
-      invitesLoadedKeyRef.current = groupId;
+      const targetKey = `${groupId}:${canManage ? '1' : '0'}`;
+      if (!force && invitesLoadedKeyRef.current === targetKey) return;
+      let ok = true;
       try {
         const aiRes = await api.listInvites(groupId, null);
         if (activeGroupIdRef.current === groupId) {
           setInvites(aiRes.invites || []);
         }
       } catch {
+        ok = false;
         if (activeGroupIdRef.current === groupId) setInvites([]);
       }
       if (canManage) {
@@ -531,10 +535,14 @@ export function App() {
             setHumanInviteCards(cardRes.cards || []);
           }
         } catch {
+          ok = false;
           if (activeGroupIdRef.current === groupId) setHumanInviteCards([]);
         }
       } else if (activeGroupIdRef.current === groupId) {
         setHumanInviteCards([]);
+      }
+      if (ok) {
+        invitesLoadedKeyRef.current = targetKey;
       }
     },
     [],
@@ -667,8 +675,8 @@ export function App() {
           }
         }
 
-        // Only refresh invites when caller explicitly asks AND invite UI is open
-        if (!opts?.skipInvites && (inspectorOpen || aiInviteOpen || humanInviteOpen)) {
+        // Only refresh invites when caller explicitly asks AND invite UI is open (via ref so UI toggles never reconnect WS!)
+        if (!opts?.skipInvites && invitePanelOpenRef.current) {
           void loadGroupInvites(groupId, Boolean(detail.viewer?.canManageGroup), true);
         }
 
@@ -763,7 +771,7 @@ export function App() {
         }
       }
     },
-    [pushToast, inspectorOpen, aiInviteOpen, humanInviteOpen, loadGroupInvites, flashMentionMessageIds],
+    [pushToast, loadGroupInvites, flashMentionMessageIds],
   );
 
   // Direct zero-RTT merge of WS/SSE-pushed messages (and optimistic sends) into active group + sidebar + cache
@@ -863,6 +871,11 @@ export function App() {
       }
 
       // Update sidebar preview immediately without waiting for GET /api/groups
+      const activeTrack = selectedTrackIdRef.current;
+      const viewerSeeingNewMsg =
+        !document.hidden &&
+        isNearBottomRef.current &&
+        (activeTrack === 'ALL' || added.some((m) => !m.trackId || m.trackId === activeTrack));
       if (newestMsg) {
         setGroups((prev) =>
           prev.map((g) =>
@@ -872,7 +885,7 @@ export function App() {
                   lastMessage: newestMsg,
                   updatedAt: newestMsg.createdAt || g.updatedAt,
                   openBlockerCount: nextOpenBlockers.length,
-                  unreadCount: 0,
+                  unreadCount: viewerSeeingNewMsg ? 0 : g.unreadCount || 0,
                 }
               : g,
           ),
@@ -927,6 +940,7 @@ export function App() {
         }
       }
       if (
+        viewerSeeingNewMsg &&
         maxId > 0 &&
         (lastMarkedReadRef.current.key !== groupId || maxId > lastMarkedReadRef.current.msgId)
       ) {
@@ -1213,16 +1227,20 @@ export function App() {
           lastReadId: payload.lastReadId,
           readAt: payload.lastReadAt || new Date().toISOString(),
         };
-        groupCache.patchGroupMem(`local::${payload.groupId}`, (prev) => ({
-          ...prev,
-          state: {
-            ...prev.state,
-            readReceipts: {
-              ...(prev.state?.readReceipts || {}),
-              [payload.readerId!]: receiptPatch,
+        groupCache.patchGroupMem(
+          `local::${payload.groupId}`,
+          (prev) => ({
+            ...prev,
+            state: {
+              ...prev.state,
+              readReceipts: {
+                ...(prev.state?.readReceipts || {}),
+                [payload.readerId!]: receiptPatch,
+              },
             },
-          },
-        }));
+          }),
+          { persist: false },
+        );
         queryClient.setQueryData<GroupDetail>(hubQueryKeys.group(payload.groupId), (prev) =>
           prev
             ? {
@@ -1284,16 +1302,18 @@ export function App() {
             prev ? mergeIntoDetail(prev) : prev,
           );
           setGroups((prev) =>
-            prev.map((g) =>
-              g.id === payload.groupId
-                ? {
-                    ...g,
-                    lastMessage: newest,
-                    updatedAt: newest.createdAt || g.updatedAt,
-                    unreadCount: (g.unreadCount || 0) + (newest.type === 'system' ? 0 : 1),
-                  }
-                : g,
-            ),
+            prev.map((g) => {
+              if (g.id !== payload.groupId) return g;
+              const prevLastId = Number(g.lastMessage?.id || 0);
+              const isNewer = newest.id > prevLastId;
+              return {
+                ...g,
+                lastMessage: isNewer ? newest : g.lastMessage,
+                updatedAt: isNewer ? newest.createdAt || g.updatedAt : g.updatedAt,
+                unreadCount:
+                  (g.unreadCount || 0) + (isNewer && newest.type !== 'system' ? 1 : 0),
+              };
+            }),
           );
         }
       }
@@ -1513,19 +1533,10 @@ export function App() {
 
     const safetyPoll = (force = false) => {
       if (closed) return;
+      // Never poll GET /api/groups while tab is hidden (prevents waking hibernated HubRoomDO every 15s!).
+      // Full catch-up runs immediately when visibilitychange returns to visible.
+      if (document.hidden) return;
       const now = Date.now();
-      if (document.hidden) {
-        if (!groupsBusy && now - lastGroupsAt >= SAFETY_SSE_STREAM_MS) {
-          groupsBusy = true;
-          lastGroupsAt = now;
-          loadGroups()
-            .catch(() => {})
-            .finally(() => {
-              groupsBusy = false;
-            });
-        }
-        return;
-      }
       const curId = activeGroupIdRef.current;
       const hasWsStream = ws?.readyState === WebSocket.OPEN;
       const hasSseStream = es?.readyState === EventSource.OPEN;
@@ -1556,9 +1567,13 @@ export function App() {
     };
 
     const onFocusOrOnline = () => {
-      if (!document.hidden) {
-        if (!ws && !es) wsConsecutiveOpenFails = 0;
-        connect();
+      if (document.hidden) return;
+      const hasOpenStream = ws?.readyState === WebSocket.OPEN || es?.readyState === EventSource.OPEN;
+      if (!ws && !es) wsConsecutiveOpenFails = 0;
+      connect();
+      // Skip redundant focus storms when WebSocket is healthy and recently synced
+      const now = Date.now();
+      if (!hasOpenStream || needsCatchup || now - lastDetailAtRef.current >= 30_000) {
         safetyPoll(true);
       }
     };
@@ -1609,6 +1624,7 @@ export function App() {
     let closed = false;
     let roomWs: WebSocket | null = null;
     let pingTimer: number | null = null;
+    let pongTimer: number | null = null;
     let reconnectTimer: number | null = null;
     let backoffMs = 1500;
     let consecutiveFails = 0;
@@ -1617,6 +1633,10 @@ export function App() {
       if (pingTimer !== null) {
         window.clearInterval(pingTimer);
         pingTimer = null;
+      }
+      if (pongTimer !== null) {
+        window.clearTimeout(pongTimer);
+        pongTimer = null;
       }
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
@@ -1666,6 +1686,17 @@ export function App() {
             if (roomWs !== nextWs || nextWs.readyState !== WebSocket.OPEN) return;
             try {
               nextWs.send('ping');
+              if (pongTimer !== null) window.clearTimeout(pongTimer);
+              pongTimer = window.setTimeout(() => {
+                pongTimer = null;
+                if (roomWs === nextWs) {
+                  try {
+                    nextWs.close();
+                  } catch {
+                    // Ignore
+                  }
+                }
+              }, 10_000);
             } catch {
               // Ignore
             }
@@ -1674,6 +1705,10 @@ export function App() {
 
         nextWs.onmessage = (ev) => {
           if (roomWs !== nextWs) return;
+          if (pongTimer !== null) {
+            window.clearTimeout(pongTimer);
+            pongTimer = null;
+          }
           const raw = typeof ev.data === 'string' ? ev.data : '';
           if (!raw || raw === 'pong') return;
           handleRealtimeRawRef.current(raw);

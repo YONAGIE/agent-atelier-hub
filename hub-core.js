@@ -718,6 +718,37 @@ function createHub({
     fs.renameSync(tmp, filePath);
   }
 
+  function buildMessageStatsFromList(allMessages) {
+    const list = Array.isArray(allMessages) ? allMessages : [];
+    const openBlockers = list.filter((m) => m && m.type === 'blocker' && m.blockerStatus === 'open');
+    const lastRaw = list.length > 0 ? list[list.length - 1] : null;
+    return {
+      messageCount: list.length,
+      latestMessageId: lastRaw ? Number(lastRaw.id || 0) : 0,
+      openBlockerCount: openBlockers.length,
+      latestBlocker: openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null,
+      lastMessage: lastRaw
+        ? {
+            id: lastRaw.id,
+            memberId: lastRaw.memberId,
+            senderName: lastRaw.senderName,
+            type: lastRaw.type,
+            content: String(lastRaw.content || '').slice(0, 180),
+            createdAt: lastRaw.createdAt,
+            ...(Array.isArray(lastRaw.attachments) && lastRaw.attachments.length > 0
+              ? {
+                  attachments: lastRaw.attachments.slice(0, 2).map((a) => ({
+                    id: a.id,
+                    name: a.name,
+                    isImage: Boolean(a.isImage),
+                  })),
+                }
+              : {}),
+          }
+        : null,
+    };
+  }
+
   function persistChangedMessages(groupId, allMessages, changedMsgs) {
     if (typeof fs.upsertGroupMessages === 'function' && Array.isArray(changedMsgs) && changedMsgs.length > 0) {
       fs.upsertGroupMessages(groupId, changedMsgs);
@@ -726,9 +757,9 @@ function createHub({
     writeJsonAtomic(messagesPath(groupId), allMessages);
   }
 
-  function getGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0 } = {}) {
+  function getGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true } = {}) {
     if (typeof fs.queryGroupMessagesPage === 'function') {
-      return fs.queryGroupMessagesPage(groupId, { limit, afterId, beforeId });
+      return fs.queryGroupMessagesPage(groupId, { limit, afterId, beforeId, includeCount });
     }
     const raw = readJsonRO(messagesPath(groupId), []);
     const all = Array.isArray(raw) ? raw : [];
@@ -1073,6 +1104,12 @@ function createHub({
     const openBlockers = Array.isArray(full.openBlockers)
       ? full.openBlockers
       : (messages || []).filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+    const openBlockerCount = full.openBlockerCount !== undefined
+      ? Number(full.openBlockerCount)
+      : openBlockers.length;
+    const latestBlocker = full.latestBlocker !== undefined
+      ? full.latestBlocker
+      : (openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null);
     const totalMessageCount = full.totalMessageCount !== undefined
       ? full.totalMessageCount
       : (messages || []).length;
@@ -1119,8 +1156,8 @@ function createHub({
       onlineCount: members.filter((m) => m.status === 'online').length,
       messageCount: totalMessageCount,
       attachmentCount: (state.attachments || []).filter((a) => !a.isAvatar).length,
-      openBlockerCount: openBlockers.length,
-      latestBlocker: openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null,
+      openBlockerCount,
+      latestBlocker,
       lastMessage: lastMsg,
     };
   }
@@ -1142,20 +1179,41 @@ function createHub({
   }
 
   function getGroupSummaryReadOnly(groupId) {
+    const core = getGroupCoreReadOnly(groupId);
+    if (!core) return null;
+    const stats = core.state?.messageStats;
+    if (stats && typeof stats === 'object' && Number.isSafeInteger(stats.messageCount)) {
+      return {
+        ...core,
+        messages: stats.lastMessage ? [stats.lastMessage] : [],
+        openBlockers: stats.latestBlocker ? [stats.latestBlocker] : [],
+        openBlockerCount: Number(stats.openBlockerCount || 0),
+        latestBlocker: stats.latestBlocker || null,
+        totalMessageCount: Number(stats.messageCount || 0),
+        lastMessageRaw: stats.lastMessage || null,
+      };
+    }
     if (typeof fs.queryGroupMessagesPage === 'function' && typeof fs.queryGroupOpenBlockers === 'function') {
-      const core = getGroupCoreReadOnly(groupId);
-      if (!core) return null;
-      const page = fs.queryGroupMessagesPage(groupId, { limit: 1 });
+      // Cold fallback for pre-materialized rooms: 1 B-tree seek + blocker index (NEVER full-table COUNT(*)).
+      const page = fs.queryGroupMessagesPage(groupId, { limit: 1, includeCount: false });
       const openBlockers = fs.queryGroupOpenBlockers(groupId);
+      const latestMsg = page.messages.length > 0 ? page.messages[page.messages.length - 1] : null;
       return {
         ...core,
         messages: page.messages,
         openBlockers,
-        totalMessageCount: page.totalMessageCount,
-        lastMessageRaw: page.messages.length > 0 ? page.messages[page.messages.length - 1] : null,
+        openBlockerCount: openBlockers.length,
+        latestBlocker: openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null,
+        totalMessageCount: page.totalMessageCount > 0 ? page.totalMessageCount : Number(page.latestMessageId || 0),
+        lastMessageRaw: latestMsg,
       };
     }
     return getGroupReadOnly(groupId);
+  }
+
+  function listGroupIds() {
+    ensureDir(GROUPS_DIR);
+    return fs.readdirSync(GROUPS_DIR).filter((d) => fs.existsSync(metaPath(d)));
   }
 
   function listGroups() {
@@ -1372,6 +1430,7 @@ function createHub({
       createdAt: ts,
     };
 
+    state.messageStats = buildMessageStatsFromList([welcome]);
     writeJsonAtomic(metaPath(finalId), meta);
     writeJsonAtomic(statePath(finalId), state);
     writeJsonAtomic(membersPath(finalId), [ownerMember]);
@@ -1672,6 +1731,7 @@ function createHub({
     }
 
     if (releasedBlockersForUnlimited.length > 0) {
+      state.messageStats = buildMessageStatsFromList(g.messages);
       persistChangedMessages(groupId, g.messages, releasedBlockersForUnlimited);
     }
 
@@ -2149,6 +2209,7 @@ function createHub({
     }
     if (message.mentionMemberIds?.includes(memberId)) return true;
     if (message.replyTo?.id) {
+      if (message.replyTo.memberId && message.replyTo.memberId === memberId) return true;
       const quoted = group.messages.find((item) => item.id === message.replyTo.id);
       if (quoted?.memberId === memberId) return true;
     }
@@ -2208,6 +2269,9 @@ function createHub({
       prevTrackStatus,
       prevTrackNextStep,
     };
+    if (checkpoint) {
+      group.state.messageStats = buildMessageStatsFromList(group.messages);
+    }
     group.state.updatedAt = track.updatedAt = group.meta.updatedAt = ts;
     writeJsonAtomic(statePath(groupId), group.state);
     if (checkpoint) persistChangedMessages(groupId, group.messages, [checkpoint]);
@@ -2304,6 +2368,9 @@ function createHub({
         changedMessages.push(sourceMsg);
       }
 
+      if (changedMessages.length > 0) {
+        group.state.messageStats = buildMessageStatsFromList(group.messages);
+      }
       group.state.updatedAt = ts;
       writeJsonAtomic(statePath(groupId), group.state);
       writeJsonAtomic(membersPath(groupId), group.members);
@@ -2795,8 +2862,11 @@ function createHub({
       ...(metaExtra ? { eventMeta: metaExtra } : {}),
     };
     messages.push(msg);
+    state.messageStats = buildMessageStatsFromList(messages);
+    state.updatedAt = ts;
     meta.updatedAt = ts;
     persistChangedMessages(groupId, messages, [msg]);
+    writeJsonAtomic(statePath(groupId), state);
     writeJsonAtomic(metaPath(groupId), meta);
     return msg;
   }
@@ -3036,7 +3106,7 @@ function createHub({
   }
 
   function getAttachmentFile(groupId, attId) {
-    const g = getGroup(groupId);
+    const g = getGroupCoreReadOnly(groupId);
     if (!g) return null;
     const rec = (g.state.attachments || []).find((a) => a.id === attId);
     if (!rec) return null;
@@ -3048,8 +3118,8 @@ function createHub({
   function findRasterAvatarAttachmentAcrossGroups(attId) {
     if (typeof attId !== 'string' || !attId.startsWith('att_')) return null;
     const RASTER_IMAGE_MIME_RE = /^image\/(?:png|jpeg|jpg|webp|gif|bmp|avif)$/i;
-    for (const summary of listGroups()) {
-      const found = getAttachmentFile(summary.id, attId);
+    for (const gid of listGroupIds()) {
+      const found = getAttachmentFile(gid, attId);
       if (!found) continue;
       const mime = String(found.record?.mimeType || '').split(';')[0].trim().toLowerCase();
       if (RASTER_IMAGE_MIME_RE.test(mime)) {
@@ -3392,6 +3462,7 @@ function createHub({
 
     if (targetTrack.timeline.length > 100) targetTrack.timeline = targetTrack.timeline.slice(-100);
     targetTrack.updatedAt = ts;
+    state.messageStats = buildMessageStatsFromList(messages);
     state.updatedAt = ts;
     meta.updatedAt = ts;
     persistChangedMessages(groupId, messages, autoCheckpointBlocker ? [msg, autoCheckpointBlocker] : [msg]);
@@ -3477,9 +3548,11 @@ function createHub({
         action: 'resolve_blocker',
         detail: `拍板解决卡点 #${target.id}${decisionText ? `：${String(decisionText).trim().slice(0, 100)}` : ''}`,
       });
+      if (trk.timeline.length > 100) trk.timeline = trk.timeline.slice(-100);
       trk.updatedAt = ts;
     }
 
+    state.messageStats = buildMessageStatsFromList(messages);
     state.updatedAt = ts;
     meta.updatedAt = ts;
     persistChangedMessages(groupId, messages, [target]);
@@ -3487,6 +3560,9 @@ function createHub({
     writeJsonAtomic(metaPath(groupId), meta);
 
     let decisionMsg = null;
+    let finalMeta = meta;
+    let finalState = state;
+    let finalTrack = trk;
     if (decisionText && String(decisionText).trim()) {
       const requester = g.members.find((m) => m.memberId === target.memberId);
       const res = sendMessage(groupId, {
@@ -3499,9 +3575,15 @@ function createHub({
         replyToId: target.id,
       });
       decisionMsg = res.message;
+      const refreshed = getGroupCoreReadOnly(groupId);
+      if (refreshed) {
+        finalMeta = refreshed.meta;
+        finalState = refreshed.state;
+        finalTrack = refreshed.state.tracks.find((t) => t.id === (trk?.id || '')) || refreshed.state.tracks[0];
+      }
     }
 
-    return { blocker: target, decisionMessage: decisionMsg, meta, state: publicState(state), track: trk };
+    return { blocker: target, decisionMessage: decisionMsg, meta: finalMeta, state: publicState(finalState), track: finalTrack };
   }
 
   function getMessages(groupId, { sinceId = 0, beforeId = 0, limit = 100, trackId = null, viewerMemberId = null } = {}) {
@@ -3667,9 +3749,8 @@ function createHub({
 
   function syncAccountProfileAcrossGroups(account) {
     if (!account) return;
-    const allGroups = listGroups();
-    for (const summary of allGroups) {
-      const g = getGroup(summary.id);
+    for (const gid of listGroupIds()) {
+      const g = getGroupMetaAndMembers(gid);
       if (!g) continue;
       let changed = false;
       for (const m of g.members) {
@@ -3693,7 +3774,7 @@ function createHub({
           changed = true;
         }
       }
-      if (changed) writeJsonAtomic(membersPath(summary.id), g.members);
+      if (changed) writeJsonAtomic(membersPath(gid), g.members);
     }
   }
 
@@ -3859,6 +3940,7 @@ function createHub({
     isMessageMentioningMember,
     extractMentions,
     ensureDefaultGroup,
+    listGroupIds,
     listGroups,
     getGroup,
     getGroupMetaAndMembers,

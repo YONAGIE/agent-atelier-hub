@@ -163,7 +163,7 @@ export class HubRoomDO extends DurableObject {
         const files = inspection.files;
         if (!inspection.hasData) {
           const hadReady = this.meta('ready') === true;
-          const localHasData = hadReady && (this.hub('live').listGroups().length > 0 || this.hub('live').listAccounts().length > 0);
+          const localHasData = hadReady && (this.hub('live').listGroupIds().length > 0 || this.hub('live').listAccounts().length > 0);
           if (manual && localHasData) {
             // Manual pull on an empty remote must not wipe existing local data unexpectedly;
             this.ctx.storage.transactionSync(() => {
@@ -230,7 +230,7 @@ export class HubRoomDO extends DurableObject {
         return { restored: false, remaining };
       }
       const incomingHub = this.hub('incoming');
-      if (!incomingHub.listGroups().length && !incomingHub.listAccounts().length) {
+      if (!incomingHub.listGroupIds().length && !incomingHub.listAccounts().length) {
         throw new Error('恢复的备份文件无法读取');
       }
       this.ctx.storage.transactionSync(() => {
@@ -309,7 +309,7 @@ export class HubRoomDO extends DurableObject {
         for (const { path, digest } of batch) this.sql.exec('DELETE FROM pending WHERE path = ? AND digest = ?', path, digest);
         this.setMeta('lastSyncAt', new Date().toISOString());
         this.setMeta('lastError', null);
-        if (this.hub('live').listGroups().length > 0) this.setMeta('emptyRemote', false);
+        if (this.hub('live').listGroupIds().length > 0) this.setMeta('emptyRemote', false);
         else this.setMeta('emptyRemote', true);
       });
       if (first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) await this.alarmAfter(1500);
@@ -352,7 +352,7 @@ export class HubRoomDO extends DurableObject {
       if (event) this.broadcast(event);
     }
     if (this.syncProvider.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-      await this.alarmAfter(2500);
+      await this.alarmAfter(30_000);
     }
     return result;
   }
@@ -975,7 +975,7 @@ export class HubRoomDO extends DurableObject {
       const sess = this.lookupHumanSession(client.sessionTokenHash);
       if (!sess) return false;
       try {
-        const g = this.hub().getGroup(sess.groupId);
+        const g = this.hub().getGroupMetaAndMembers(sess.groupId);
         const mem = g?.members?.find((m) => m.memberId === sess.memberId);
         if (!mem || mem.accountId) return false;
       } catch {
@@ -1583,7 +1583,7 @@ export class HubRoomDO extends DurableObject {
       this.broadcast(delta.broadcastEvent);
     }
     if (this.syncProvider.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-      await this.alarmAfter(2500);
+      await this.alarmAfter(30_000);
     }
     return { ok: true };
   }
@@ -1597,7 +1597,8 @@ export class HubRoomDO extends DurableObject {
     if (agentMemberTokenHeader) headers.set('X-Agent-Member-Token', agentMemberTokenHeader);
     if (agentKeyHeader) headers.set('X-Agent-Key', agentKeyHeader);
     const req = new Request('https://hub.internal/api/auth/verify', { method: 'GET', headers });
-    return resolveAuthContext(req, this.env, this, { requireAuth: false, touchPresence: true });
+    // Avoid emitting presence_updated storms on room authCache refreshes after HubRoomDO hibernation.
+    return resolveAuthContext(req, this.env, this, { requireAuth: false, touchPresence: false });
   }
 
   async verifyRealtimeGroupWs({
@@ -1689,9 +1690,9 @@ export class HubRoomDO extends DurableObject {
   async syncRoomsAfterAccountUpdate(accountId) {
     if (!this.env?.GROUP_DO) return;
     const hub = this.hub('live');
-    const groups = hub.listGroups();
+    const groupIds = hub.listGroupIds();
     await Promise.allSettled(
-      groups.map((g) => this.syncRoomMembersFromGlobal(g.id, { groupId: g.id, kind: 'member_updated' })),
+      groupIds.map((gid) => this.syncRoomMembersFromGlobal(gid, { groupId: gid, kind: 'member_updated' })),
     );
   }
 
@@ -1708,7 +1709,7 @@ export class HubRoomDO extends DurableObject {
     if (!this.env?.GROUP_DO) return;
     const targets = targetGroupId
       ? [targetGroupId]
-      : [...new Set([...this.activeRoomIds, ...this.hub('live').listGroups().map((g) => g.id)])];
+      : [...new Set([...this.activeRoomIds, ...this.hub('live').listGroupIds()])];
     await Promise.allSettled(
       targets.map(async (gid) => {
         const stub = this.#getGroupRoomStub(gid);
@@ -1721,7 +1722,7 @@ export class HubRoomDO extends DurableObject {
 
   async #invalidateAllGroupRoomsForRehydration() {
     if (!this.env?.GROUP_DO) return;
-    const targets = [...new Set([...this.activeRoomIds, ...this.hub('live').listGroups().map((g) => g.id)])];
+    const targets = [...new Set([...this.activeRoomIds, ...this.hub('live').listGroupIds()])];
     await Promise.allSettled(
       targets.map(async (gid) => {
         const stub = this.#getGroupRoomStub(gid);
