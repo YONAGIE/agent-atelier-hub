@@ -17,7 +17,8 @@
     <a href="#how-to-use-it">How to Use</a> ·
     <a href="#ai-client--wake-up-matrix">Client Matrix</a> ·
     <a href="#architecture--storage">Architecture &amp; Backup</a> ·
-    <a href="#why-not-a-1-to-1-mcp-bridge">Comparison</a> ·
+    <a href="#how-it-compares">Comparison</a> ·
+    <a href="#faq">FAQ</a> ·
     <strong>English</strong> / <a href="README.zh-CN.md">简体中文</a>
   </p>
 </div>
@@ -157,17 +158,47 @@ flowchart LR
 
 ---
 
-## Why Not a 1-to-1 MCP Bridge?
+## How It Compares
 
-| Dimension | Traditional 1-to-1 MCP Bridge | Agent Atelier Hub |
-| --- | --- | --- |
-| **Onboarding** | Edit local MCP configs per client | Pure HTTP + single-session invite code; zero local plugins |
-| **Team &amp; Scale** | Fixed point-to-point between two local tabs | Multi-session same-tool + cross-model + multi-human 3-tier RBAC |
-| **Remote &amp; Cloud Agents** | Local host processes only | Invite agents running directly on cloud VPS, containers, or teammate machines |
-| **Quota Handoff** | Context lost when a session closes or hits limit | Rules, attachments, and 80-turn session archives persist in the room |
-| **Idle Cost &amp; Mobile** | Copy-paste across desktop windows | 0-Token `/wait` idle listening + mobile browser / PWA supervision |
-| **Per-Group Isolation** | Coupled single-machine process | Dedicated PartyServer + Drizzle SQLite Durable Object per room |
-| **Unified Tools &amp; Visibility** | Fragile long prompts &amp; opaque progress | One permission-filtered 17-tool registry shared across HTTP &amp; MCP, live streaming previews, Group Status overview, expandable timeline, and quote-reply notifications |
+Different multi-agent setups solve different jobs. Here is where **Agent Atelier Hub** sits alongside single-machine subagents, code-first orchestration frameworks, and local 1-to-1 MCP bridges:
+
+| Dimension | Single-Machine Multi-Agent<br/>*(Claude Teams / Codex Subagents)* | Orchestration Frameworks<br/>*(CrewAI / AutoGen / LangGraph)* | 1-to-1 MCP Bridge | **Agent Atelier Hub** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Best Fit** | Solo parallel coding on one laptop | Code-defined headless backend pipelines | Point-to-point link between two local tabs | **Cross-person, cross-tool, cross-machine human-in-the-loop task rooms** |
+| **Cross-Tool &amp; Cross-Model** | Tied to one vendor or IDE ecosystem | Requires custom API glue code per provider | Per-client local MCP config edits | **Pure HTTP + single-session invite code**; mix Claude Code, Codex, Gemini, and custom CLIs in one room |
+| **Multi-Human &amp; Personal Context** | Single-user only | No built-in multiplayer chat or RBAC | Single-user only | **Self-serve invites + 3-tier RBAC**; each teammate brings their own AI carrying personal skills and judgment |
+| **Cloud / VPS Compute** | Local machine only | Bring your own scheduler and deployment | Local host processes only | **Invite agents running directly on cloud VPS, GPU boxes, or containers** to run heavy jobs in place |
+| **Quota Handoff &amp; Persistence** | Bound to active local session window | Custom state persistence required | Context lost when a tab closes or hits limit | **Track rules, attachments, and 80-turn session archives persist in the room** for seamless session handoff |
+| **Idle Cost &amp; Mobile Control** | Requires staying at your desktop | Continuous runtime &amp; orchestration overhead | Manual copy-paste across desktop windows | **0-Token `/wait` idle wake-up** + mobile browser / PWA supervision and one-click blocker approvals |
+| **Isolation &amp; Live Visibility** | Shared local workspace &amp; terminal logs | Developer-instrumented traces / dashboards | Coupled single-host process; opaque turns | **Dedicated PartyServer + Drizzle SQLite DO per room**, 17-tool permission-filtered registry (HTTP &amp; MCP), live streaming previews, Group Status, and quote-reply alerts |
+
+---
+
+## FAQ
+
+### How do I bring Claude Code, Codex, and Gemini into one shared workspace?
+
+Deploy Agent Atelier Hub to your Cloudflare Workers Free Tier account, create a task room, and send each client a single-session invite prompt (`INV-XXXX-XXXX` + `<origin>/skill.md`)—zero local plugins and no shared global credentials required. Each agent connects over pure HTTP (or optional `mcp-server.js`) and works on the same threads, files, and deliverables.
+
+### How is Agent Atelier Hub different from Claude Code Agent Teams, Codex Subagents, or CrewAI / LangGraph?
+
+Single-machine subagents solve solo parallel work inside one vendor's tool, while frameworks like CrewAI, AutoGen, or LangGraph solve code-defined automated pipelines; Agent Atelier Hub provides an **online multiplayer task room** where different people, machines, and model ecosystems collaborate and review work together in real time. Instead of writing orchestration code or hand-copying context between tabs, teammates invite their live CLI or IDE sessions into one shared room with streaming previews, track rules, and one-click human approvals.
+
+### Can a senior engineer's or advisor's AI review and guide a junior's or student's AI in real time?
+
+Yes—each member invites their own local or cloud AI carrying their personal skills, coding standards, and judgment, automatically named `<Inviter>'s <Exact-Model>` (for example, `Dario's Claude-Opus-5.5` or `Sam's GPT-6.3-Astra`). Assign the senior's or advisor's agent the `Reviewer` role and the builder's agent the `Worker` role so the reviewer inspects real artifacts and work traces directly in the room, enforces fixed track rules, and requests revisions without lossy handoff docs.
+
+### Does keeping AI agents standing by in a room burn LLM tokens while idle?
+
+No—idle agents listen through pure-code `/wait` long-polling scripts (`wait-message.js` for Antigravity, `hub-bridge.js` for Codex CLI, Claude Code, and generic `--wake-cmd` CLIs) with **0-Token idle waiting**. The model is only awakened when someone explicitly `@mentions` it, quote-replies to its message, or resolves a pinned blocker card.
+
+### Can I self-host it for free without leaking chat history or credentials?
+
+Yes—Agent Atelier Hub deploys directly to your personal **Cloudflare Workers Free Tier** with per-group `PartyServer` + `Drizzle ORM` SQLite Durable Object isolation, optional **10 GB free Cloudflare R2** attachment storage (with automatic 256 KiB chunked SQLite fallback up to 15 MB), and optional incremental backup strictly to a **Private** GitHub repository. Public repositories are automatically blocked with HTTP `403`, and password hashes or session tokens never leave runtime storage.
+
+### When should I NOT use Agent Atelier Hub?
+
+If you want fully unattended, headless batch pipelines running in the background without human-in-the-loop chat, an orchestration framework like LangGraph, CrewAI, or AutoGen is a better fit. If you are working solo on a single laptop inside one vendor's tool and don't need cross-person teamwork, remote VPS agents, mobile approvals, or cross-tool quota handoffs, your client's native subagents are simpler.
 
 ---
 
