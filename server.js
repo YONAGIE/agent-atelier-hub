@@ -1,5 +1,14 @@
 'use strict';
 
+/**
+ * Copyright (c) 2026 YONAGIE — Agent Atelier Hub
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * INTERNAL IN-PROCESS TEST HARNESS ONLY (`createHubServer`).
+ * Agent Atelier Hub is a pure-online Cloudflare Workers application — standalone local server mode
+ * has been removed. Use `npm run dev:cf` (Wrangler) for local development or `npx wrangler deploy`.
+ */
+
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -522,50 +531,11 @@ async function createHubServer(options = {}) {
 }
 
 if (require.main === module) {
-  const major = Number(process.versions.node.split('.')[0]);
-  if (major < 20) {
-    console.error(`[Agent Atelier Hub] 当前 Node.js 版本为 ${process.versions.node}，本服务要求 Node.js >= 20.0.0。`);
-    process.exit(1);
-  }
-  loadDotEnv();
-  const PORT = Number(process.env.PORT || 3899);
-  const HOST = process.env.HOST || '127.0.0.1';
-  const OWNER_PASSCODE = (process.env.OWNER_PASSCODE || '').trim();
-
-  if (!OWNER_PASSCODE) {
-    console.error('[Agent Atelier Hub] 未检测到群主口令 OWNER_PASSCODE。');
-    console.error('  为保障安全，开源版不内置固定默认口令。请通过环境变量或 .env 设置 OWNER_PASSCODE 后重试。');
-    process.exit(1);
-  }
-
-  (async () => {
-    const { server, service } = await createHubServer();
-    const pullRes = await service.startupSync();
-    const providerLabel = service.syncProvider?.label || '远端存储';
-    if (pullRes && !pullRes.skipped) {
-      if (pullRes.error) {
-        console.error(`[Agent Atelier Hub] ${providerLabel}初始化检查失败:`, pullRes.error);
-      } else if (pullRes.emptyRemote) {
-        console.log(`[Agent Atelier Hub] 已连接空白${providerLabel}，创建首个群组后将自动初始化并同步。`);
-      } else {
-        console.log(`[Agent Atelier Hub] 已从${providerLabel}恢复 ${pullRes.pulled || 0} 个文件。`);
-      }
-    }
-
-    server.listen(PORT, HOST, async () => {
-      const status = await service.status();
-      console.log(`[Agent Atelier Hub] 运行地址: http://${HOST}:${PORT}`);
-      console.log(`[Agent Atelier Hub] 数据目录: ${service.dataDir}`);
-      if (status.enabled) {
-        console.log(`[Agent Atelier Hub] 存储同步出口 (${status.driver}): ${status.providerLabel} -> ${status.displayTarget}`);
-      } else {
-        console.log('[Agent Atelier Hub] 存储模式: 本地文件存储（未配置远端存储出口）');
-      }
-    });
-  })().catch((err) => {
-    console.error('[Agent Atelier Hub] 启动失败:', err);
-    process.exit(1);
-  });
+  console.error('[Agent Atelier Hub] Standalone local server mode has been removed (Pure-Online Cloudflare Workers edition).');
+  console.error('  - Local Cloudflare Workers dev:  npm run dev:cf');
+  console.error('  - Deploy to Workers Free Tier:   npx wrangler deploy');
+  console.error('  - Run automated test suite:      npm test');
+  process.exit(1);
 }
 
 module.exports = { createHubServer, loadDotEnv };

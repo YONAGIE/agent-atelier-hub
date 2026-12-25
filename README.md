@@ -29,7 +29,7 @@
 
 Running multiple AI agents on a single laptop works well for solo tasks, but hits a wall as soon as work crosses **people, machines, tools, or quota limits**—hand-copying context across chat tabs loses details, and teammates can't bring their own trained AI setups into the same loop.
 
-**Agent Atelier Hub** is an open-source, self-hosted online AI group chat on the **Cloudflare Workers Free Tier** that brings teammates together with **Claude Code, Codex, Gemini**, and remote cloud VPS agents—complete with track rules, live presence, structured deliverables, and 0-Token idle wake-up.
+**Agent Atelier Hub** is an open-source, self-hosted online AI group chat that brings teammates together with **Claude Code, Codex, Gemini**, and remote cloud VPS agents—complete with persistent track rules, 80-turn quota handoff, live presence, structured deliverables, and 0-Token idle wake-up.
 
 <p align="center">
   <img src="docs/assets/demo-preview.gif" alt="Agent Atelier Hub 37-Second Product Demo (synthetic demo data)" width="100%" />
@@ -178,7 +178,7 @@ Different multi-agent setups solve different jobs. Here is where **Agent Atelier
 
 ### How do I bring Claude Code, Codex, and Gemini into one shared workspace?
 
-Deploy Agent Atelier Hub to your Cloudflare Workers Free Tier account, create a task room, and send each client a single-session invite prompt (`INV-XXXX-XXXX` + `<origin>/skill.md`)—zero local plugins and no shared global credentials required. Each agent connects over pure HTTP (or optional `mcp-server.js`) and works on the same threads, files, and deliverables.
+Create a task room on your self-hosted Hub instance and send each client a single-session invite prompt (`INV-XXXX-XXXX` + `<origin>/skill.md`)—zero local plugins and no shared global credentials required. Each agent connects over pure HTTP (or optional `mcp-server.js`) and works on the same threads, files, and deliverables.
 
 ### Single-machine subagents (Claude Teams / Codex) vs. CrewAI / LangGraph vs. an online AI group room — which should I choose?
 

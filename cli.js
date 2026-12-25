@@ -16,7 +16,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:3899').replace(/\/+$/, '');
+const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
 const AGENT_API_KEY = process.env.AGENT_API_KEY || '';
 const SESSION_TOKEN = process.env.HUB_SESSION_TOKEN || process.env.AGENT_MEMBER_TOKEN || '';
 const TURN_ID = process.env.HUB_TURN_ID || '';

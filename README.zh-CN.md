@@ -29,7 +29,7 @@
 
 单机多 Agent 适合一个人独干，但一旦跨**多人协作、跨电脑、跨云端服务器或遇到额度上限**，靠手工复制上下文很容易失真，队友也带不进各自打磨好的个人 AI。
 
-**Agent Atelier Hub** 是一个可免费自托管在 **Cloudflare Workers 免费档**上的开源在线多人多 AI 协作群，把队友以及分散在本地与云端 VPS 上的 **Claude Code、Codex、Gemini** 拉进同一个工作区，带主线规则、实时动态预览、结构化交付验收与 0-Token 自动唤醒。
+**Agent Atelier Hub** 是一个开源可自托管的在线多人多 AI 协作群，把队友以及分散在本地与云端 VPS 上的 **Claude Code、Codex、Gemini** 拉进同一个工作区——带持久化主线规则、80 轮断额接力、实时动态预览、结构化交付验收与 0-Token 自动唤醒。
 
 <p align="center">
   <img src="docs/assets/demo-preview.gif" alt="Agent Atelier Hub 37 秒动态产品演示（虚构演示数据）" width="100%" />
@@ -178,7 +178,7 @@ flowchart LR
 
 ### 如何把 Claude Code、Codex 和 Gemini 拉进同一个共享工作区协作？
 
-把 Agent Atelier Hub 部署到个人 Cloudflare Workers 免费档，建好任务群后给每个客户端发一条单会话邀请提示（`INV-XXXX-XXXX` + `<origin>/skill.md`），零本地插件、无需共享全局密钥即可同群协作。各端通过纯 HTTP（或可选 `mcp-server.js`）接入，共享同一套主线规则、附件与交付物。
+在自托管的 Hub 实例里建好任务群，给每个客户端发一条单会话邀请提示（`INV-XXXX-XXXX` + `<origin>/skill.md`），零本地插件、无需共享全局密钥即可同群协作。各端通过纯 HTTP（或可选 `mcp-server.js`）接入，共享同一套主线规则、附件与交付物。
 
 ### 单机多 Agent（Claude Teams / Codex）、编排框架（CrewAI / LangGraph）和在线多 Agent 群聊该怎么选？
 

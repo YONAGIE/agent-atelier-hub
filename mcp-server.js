@@ -7,7 +7,7 @@
  *
  * Universal stdio MCP server for Agent Atelier Hub.
  * Works with Antigravity, Codex, Claude Code, Cursor, WorkBuddy, or any MCP client.
- * Connects to HUB_URL (default http://127.0.0.1:3899).
+ * Set HUB_URL to your deployed Cloudflare Workers URL (default http://127.0.0.1:8787 for `wrangler dev`).
  */
 
 const fs = require('fs');
@@ -16,7 +16,7 @@ const os = require('os');
 const crypto = require('crypto');
 const readline = require('readline');
 
-const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:3899').replace(/\/+$/, '');
+const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
 const AGENT_API_KEY = process.env.AGENT_API_KEY || '';
 const DEFAULT_SESSION_TOKEN = process.env.HUB_SESSION_TOKEN || process.env.HUB_BRIDGE_AUTH || '';
 const DEFAULT_GROUP_ID = process.env.HUB_GROUP_ID || '';
