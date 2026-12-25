@@ -26,9 +26,9 @@ export function AuthScreen({
   const joinCode = (params.get('join') || '').trim().toUpperCase();
   const resetCode = (params.get('reset') || '').trim().toUpperCase();
 
-  // Default login tab: account if owner account exists, else passcode
+  // Default login tab: account unless server explicitly reports a fresh uninitialized deployment
   const [loginMode, setLoginMode] = useState<'account' | 'passcode'>(
-    authMeta.hasOwnerAccount || !authMeta.legacyPasscodeEnabled ? 'account' : 'passcode',
+    authMeta.hasOwnerAccount === false && authMeta.legacyPasscodeEnabled ? 'passcode' : 'account',
   );
   const [joinMode, setJoinMode] = useState<'register' | 'login'>('register');
 
@@ -445,31 +445,33 @@ export function AuthScreen({
               <ArrowRight className="h-4 w-4" />
             </button>
 
-            <div className="pt-1 text-center">
-              {loginMode === 'account' ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setError(null);
-                    setLoginMode('passcode');
-                  }}
-                  className="text-[12px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors cursor-pointer"
-                >
-                  站长口令登录（忘记密码 / 灾备恢复）
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setError(null);
-                    setLoginMode('account');
-                  }}
-                  className="text-[12px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors cursor-pointer"
-                >
-                  返回账号密码登录
-                </button>
-              )}
-            </div>
+            {(authMeta.legacyPasscodeEnabled || loginMode === 'passcode') && (
+              <div className="pt-1 text-center">
+                {loginMode === 'account' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setLoginMode('passcode');
+                    }}
+                    className="text-[12px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors cursor-pointer"
+                  >
+                    站长口令登录（忘记密码 / 灾备恢复）
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setLoginMode('account');
+                    }}
+                    className="text-[12px] text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors cursor-pointer"
+                  >
+                    返回账号密码登录
+                  </button>
+                )}
+              </div>
+            )}
           </form>
         )}
       </motion.div>

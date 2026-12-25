@@ -219,6 +219,9 @@ export function App() {
 
   // ===== Auth & Global Data =====
   const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [bootRetrying, setBootRetrying] = useState(false);
+  const bootInFlightRef = useRef(false);
   const [authMeta, setAuthMeta] = useState<AuthMeResponse | null>(null);
   const [roles, setRoles] = useState<Record<string, RoleMeta>>({});
   const [taskStates, setTaskStates] = useState<Record<string, TaskStateMeta>>({});
@@ -936,9 +939,43 @@ export function App() {
   );
 
   const bootstrapSession = useCallback(
-    async (opts?: { joinedGroupId?: string; joinedGroupName?: string; showInviteStep?: boolean }) => {
+    async (opts?: {
+      joinedGroupId?: string;
+      joinedGroupName?: string;
+      showInviteStep?: boolean;
+      manualRetry?: boolean;
+      force?: boolean;
+    }) => {
+      if (bootInFlightRef.current && !opts?.force) return;
+      bootInFlightRef.current = true;
+      if (opts?.manualRetry) setBootRetrying(true);
       try {
-        const me = await api.me();
+        const retryDelays = [900, 2000];
+        let me: AuthMeResponse | null = null;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+          try {
+            me = await api.me({ timeoutMs: 15_000 });
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (
+              err instanceof ApiError &&
+              err.status >= 400 &&
+              err.status < 500 &&
+              err.status !== 408 &&
+              err.status !== 429
+            ) {
+              throw err;
+            }
+            if (attempt < retryDelays.length) {
+              await new Promise((resolve) => window.setTimeout(resolve, retryDelays[attempt]));
+            }
+          }
+        }
+        if (!me) throw lastErr || new Error('无法连接服务端');
+
+        setBootError(null);
         setAuthMeta(me);
         if (me.roles) setRoles(me.roles);
         if (me.taskStates) setTaskStates(me.taskStates);
@@ -1010,9 +1047,15 @@ export function App() {
           setActiveGroupId(null);
         }
       } catch (err) {
-        pushToast(err instanceof Error ? err.message : '无法连接服务端', 'error');
+        const msg = err instanceof Error ? err.message : '无法连接服务端';
+        if (!authMetaRef.current) {
+          setBootError(msg);
+        }
+        pushToast(msg, 'error');
       } finally {
+        bootInFlightRef.current = false;
         setBooting(false);
+        setBootRetrying(false);
       }
     },
     [loadGroups, loadGroupDetail, pushToast],
@@ -1021,6 +1064,21 @@ export function App() {
   useEffect(() => {
     bootstrapSession();
   }, []);
+
+  // Auto-recover from transient boot network/VPN blips without dropping login state
+  useEffect(() => {
+    if (authMeta || !bootError) return;
+    const retry = () => {
+      if (document.visibilityState === 'hidden') return;
+      void bootstrapSession({ manualRetry: true });
+    };
+    window.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', retry);
+    return () => {
+      window.removeEventListener('online', retry);
+      document.removeEventListener('visibilitychange', retry);
+    };
+  }, [authMeta, bootError, bootstrapSession]);
 
   // ===== Real-time Hibernatable WebSocket (`/api/ws`) with Automatic SSE (`/api/events`) Fallback + Safety Poll =====
   useEffect(() => {
@@ -2275,33 +2333,56 @@ export function App() {
     );
   }
 
-  // ===== Auth Screen =====
-  if (!authMeta?.authenticated) {
+  // ===== Transient Network / Boot Failure Screen (never mistake timeout/offline for logout) =====
+  if (!authMeta) {
+    return (
+      <TooltipProvider>
+        <ToastStack items={toasts} onDismiss={dismissToast} />
+        <div className="login-screen relative flex min-h-dvh w-full flex-col items-center justify-center px-4 py-8">
+          <div
+            style={{ boxShadow: 'var(--shadow-modal)' }}
+            className="w-full max-w-[440px] rounded-[26px] border border-[var(--glass-rim)] bg-[var(--bg-elevated)] apple-glass p-6 sm:p-7 text-center"
+          >
+            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-600 dark:text-amber-300">
+              <WifiOff className="h-6 w-6" />
+            </div>
+            <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+              暂时无法连接到协作服务
+            </h2>
+            <p className="mt-2 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+              你的登录状态并未失效，通常是网络波动或代理刚唤醒导致的连接超时。网络恢复后会自动重连，也可以直接点下方重试。
+            </p>
+            {bootError && (
+              <p className="mt-3 rounded-xl bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-200 break-words">
+                {bootError}
+              </p>
+            )}
+            <button
+              type="button"
+              disabled={bootRetrying}
+              onClick={() => void bootstrapSession({ manualRetry: true })}
+              style={{ background: 'var(--cta-bg)', color: 'var(--cta-text)', boxShadow: 'var(--cta-shadow)' }}
+              className="mt-5 flex w-full items-center justify-center gap-2 rounded-[14px] py-2.5 text-[14px] font-medium transition-opacity hover:opacity-95 disabled:opacity-60 cursor-pointer"
+            >
+              <RefreshCw className={cn('h-4 w-4', bootRetrying && 'animate-spin')} />
+              {bootRetrying ? '正在重新连接…' : '重新连接'}
+            </button>
+          </div>
+        </div>
+      </TooltipProvider>
+    );
+  }
+
+  // ===== Auth Screen (only when server explicitly confirmed authenticated: false) =====
+  if (!authMeta.authenticated) {
     return (
       <TooltipProvider>
         <ToastStack items={toasts} onDismiss={dismissToast} />
         <AuthScreen
-          authMeta={
-            authMeta || {
-              authenticated: false,
-              isOwner: false,
-              isInstanceOwner: false,
-              canCreateGroup: false,
-              role: null,
-              memberId: null,
-              allowedGroupId: null,
-              account: null,
-              legacyMemberUpgrade: false,
-              needsOwnerAccountSetup: false,
-              localBootstrapAvailable: false,
-              hasOwnerAccount: false,
-              legacyPasscodeEnabled: true,
-              configured: true,
-            }
-          }
+          authMeta={authMeta}
           palette={palette}
           onPaletteChange={setPalette}
-          onAuthenticated={(opts) => bootstrapSession(opts)}
+          onAuthenticated={(opts) => bootstrapSession({ ...opts, force: true })}
           onToast={pushToast}
         />
       </TooltipProvider>
@@ -2757,7 +2838,7 @@ export function App() {
         postJoinWelcome={postJoinWelcome}
         onDismissPostJoin={() => setPostJoinWelcome(null)}
         onOpenAiInvite={() => setAiInviteOpen(true)}
-        onCompletedAccount={() => bootstrapSession()}
+        onCompletedAccount={() => bootstrapSession({ force: true })}
         onToast={pushToast}
       />
 
@@ -2923,7 +3004,7 @@ export function App() {
               setSettingsOpen(false);
               await api.logout().catch(() => {});
               pushToast('已安全退出登录', 'info');
-              await bootstrapSession();
+              await bootstrapSession({ force: true });
             }}
             onToast={pushToast}
           />

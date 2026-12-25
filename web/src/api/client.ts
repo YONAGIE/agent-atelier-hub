@@ -146,7 +146,7 @@ async function requestJson<T>(
 
 export const api = {
   // ===== Auth & Account =====
-  me: () => requestJson<AuthMeResponse>('/api/auth/me'),
+  me: (opts?: { timeoutMs?: number }) => requestJson<AuthMeResponse>('/api/auth/me', opts),
 
   login: (payload: { username?: string; password?: string; passcode?: string }) =>
     requestJson<{ ok: boolean; role?: string; isOwner?: boolean; account?: UserAccount }>('/api/auth/login', {
