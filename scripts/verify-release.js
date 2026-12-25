@@ -48,6 +48,12 @@ const REQUIRED_FILES = [
   'src/db/room-schema.js',
   'src/db/drizzle-room-fs.js',
   'src/storage/attachments.js',
+  'src/runtime/room-runtime.js',
+  'src/core/bridge-registry.cjs',
+  'src/core/presets.cjs',
+  'src/core/mentions.cjs',
+  'src/core/projections.cjs',
+  'src/core/turns.cjs',
   'src/tool-registry.js',
   'src/storage.js',
   'src/auth-crypto.js',
@@ -157,10 +163,12 @@ function main() {
     }
   }
   {
-    const coreVer = fs.readFileSync(path.join(ROOT, 'hub-core.js'), 'utf8').match(/\bconst\s+BRIDGE_VERSION\s*=\s*['"]([^'"]+)['"]/)?.[1] || '';
+    const registryPath = path.join(ROOT, 'src', 'core', 'bridge-registry.cjs');
+    const coreSource = fs.existsSync(registryPath) ? fs.readFileSync(registryPath, 'utf8') : fs.readFileSync(path.join(ROOT, 'hub-core.js'), 'utf8');
+    const coreVer = coreSource.match(/\bconst\s+BRIDGE_VERSION\s*=\s*['"]([^'"]+)['"]/)?.[1] || '';
     const bridgeVer = fs.readFileSync(path.join(ROOT, 'hub-bridge.js'), 'utf8').match(/\bconst\s+BRIDGE_VERSION\s*=\s*['"]([^'"]+)['"]/)?.[1] || '';
     if (!coreVer || !bridgeVer || coreVer !== bridgeVer) {
-      errors.push(`hub-core.js (${coreVer || 'missing'}) 与 hub-bridge.js (${bridgeVer || 'missing'}) 的 BRIDGE_VERSION 不一致`);
+      errors.push(`src/core/bridge-registry.cjs (${coreVer || 'missing'}) 与 hub-bridge.js (${bridgeVer || 'missing'}) 的 BRIDGE_VERSION 不一致`);
     }
   }
 

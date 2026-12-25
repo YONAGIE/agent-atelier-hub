@@ -16,18 +16,12 @@ import {
 } from './db/room-schema.js';
 import { DrizzleRoomFs, createRoomRamCache } from './db/drizzle-room-fs.js';
 import { RoomAttachmentStore } from './storage/attachments.js';
+import { createRoomRuntime } from './runtime/room-runtime.js';
 import { routeRequest } from './app.js';
 import { digest, hex, verifyRoomAuth } from './http/helpers.js';
 
 const AUTH_CACHE_TTL_MS = 60_000;
 const AUTH_CACHE_MAX_ENTRIES = 256;
-
-const WAKE_KINDS = new Set([
-  'message', 'blocker', 'blocker_resolved',
-  'member_removed', 'member_joined', 'member_updated', 'member_left',
-  'meta_updated', 'track_created', 'track_updated', 'track_deleted', 'state_updated',
-  'group_dissolved', 'turn_finished', 'bridge_push',
-]);
 
 /**
  * Isolated per-group Durable Object built on Cloudflare PartyServer (`Server`) + Drizzle ORM (`drizzle-orm/durable-sqlite`).
@@ -47,16 +41,23 @@ export class GroupRoomDO extends Server {
     this.rawSql = ctx.storage.sql;
     ensureRoomSchema(this.rawSql);
     this.db = drizzle(ctx.storage, { schema: roomSchema });
-    this.waiters = new Set();
-    this.humanPresence = new Map();
-    this.liveActivities = new Map();
-    this.bridgeRegistry = new core.BridgeTelemetryRegistry();
     this.authCache = new Map();
     this.accountsSnapshot = [];
     this.roomCache = createRoomRamCache();
     this.roomVersion = 0;
+    this._dirtyMirror = false;
     this._fallbackGroupId = ctx.id?.name || '';
     this._hydratingPromise = null;
+    this.roomRuntime = createRoomRuntime({
+      emitEvent: (ev) => this.emitRoomEvent(ev),
+      getLatestVersion: () => this.getLatestBridgeVersion(),
+      hasActiveConnection: (groupId, memberId) => this.hasActiveRoomConnection(groupId, memberId),
+      resolveBroadcastGroupId: () => this.getGroupId(),
+    });
+    this.waiters = this.roomRuntime.waiters.waiters;
+    this.humanPresence = this.roomRuntime.presence.lastSeen;
+    this.liveActivities = this.roomRuntime.activities.entries;
+    this.bridgeRegistry = this.roomRuntime.bridge.registry;
     this.attachments = new RoomAttachmentStore({
       db: this.db,
       r2Bucket: env?.ATTACHMENTS_R2 || null,
@@ -78,10 +79,55 @@ export class GroupRoomDO extends Server {
     }
   }
 
-  #scheduleBackground(promise) {
-    const safe = Promise.resolve(promise).catch(() => {});
+  #scheduleBackground(promise, label = 'background') {
+    const safe = Promise.resolve(promise).catch((err) => {
+      console.error(`[GroupRoomDO ${label}]`, err?.message || err);
+    });
     if (typeof this.ctx?.waitUntil === 'function') {
       this.ctx.waitUntil(safe);
+    }
+  }
+
+  async #scheduleMirrorRetryAlarm(delayMs = 15_000) {
+    if (typeof this.ctx?.storage?.setAlarm !== 'function') return;
+    try {
+      const when = Date.now() + delayMs;
+      const cur = await this.ctx.storage.getAlarm?.();
+      if (cur === null || cur === undefined || cur > when) {
+        await this.ctx.storage.setAlarm(when);
+      }
+    } catch { /* ignore outside Workers alarm runtime */ }
+  }
+
+  async alarm() {
+    if (!this._dirtyMirror) return;
+    const gid = this.getGroupId();
+    if (!gid) return;
+    await this.#flushDirtyMirror(gid);
+  }
+
+  async #flushDirtyMirror(groupId) {
+    const hubStub = this.#getHubStub();
+    if (!hubStub || typeof hubStub.mirrorGroupDelta !== 'function') {
+      this._dirtyMirror = false;
+      return;
+    }
+    const metaJson = this.#getMetaRow('meta');
+    const stateJson = this.#getMetaRow('state');
+    if (!metaJson) {
+      this._dirtyMirror = false;
+      return;
+    }
+    const memberRows = this.db.select({ payload: roomMembers.payload }).from(roomMembers).all();
+    const membersJson = JSON.stringify(memberRows.map((r) => JSON.parse(r.payload)), null, 2) + '\n';
+    const msgRows = this.db.select({ payload: roomMessages.payload }).from(roomMessages).all();
+    const fullMessagesJson = '[' + msgRows.map((r) => r.payload).join(',') + ']\n';
+    try {
+      await hubStub.mirrorGroupDelta(groupId, { metaJson, stateJson, membersJson, fullMessagesJson });
+      this._dirtyMirror = false;
+    } catch (err) {
+      console.error(`[GroupRoomDO dirty-mirror retry failed] group=${groupId}`, err?.message || err);
+      await this.#scheduleMirrorRetryAlarm(30_000);
     }
   }
 
@@ -310,10 +356,14 @@ export class GroupRoomDO extends Server {
   }
 
   /**
-   * Merges authoritative control-plane updates (member joins, reconnects, account profile edits)
-   * without touching `room_messages`, `room_sessions`, or `room_attachments`.
+   * Field-level control-plane merge (eliminates destructive DELETE+replace split-brain):
+   * - `mode === 'account_profile'`: updates ONLY matching human account profile fields (`name`/`avatar`/`remark`)
+   *   and `accountsSnapshot`, never clobbering AI members or room-local edits.
+   * - `mode === 'membership'` (default): merges incoming membership with existing room-local runtime fields
+   *   (`status`, `currentTask`, `currentTaskUpdatedAt`, `lastSeenAt`, and room-local AI edits), adding newly
+   *   joined members and removing only members explicitly removed by global control plane.
    */
-  async applyGlobalSync({ membersJson = null, metaJson = null, accounts = null, event = null } = {}) {
+  async applyGlobalSync({ membersJson = null, metaJson = null, accounts = null, event = null, mode = 'membership', accountId = null } = {}) {
     const isHydrated = this.roomCache.hydrated || this.#getMetaRow('hydrated') === '1';
     if (Array.isArray(accounts)) {
       this.accountsSnapshot = accounts;
@@ -328,48 +378,123 @@ export class GroupRoomDO extends Server {
       if (Array.isArray(accounts)) {
         this.#setMetaRow('accounts_snapshot', JSON.stringify(accounts));
       }
-      if (metaJson) {
+      if (metaJson && mode !== 'account_profile') {
         this.#setMetaRow('meta', metaJson);
       }
-      if (membersJson) {
-        const members = JSON.parse(membersJson);
-        if (Array.isArray(members)) {
-          normalizedMembersJson = JSON.stringify(members) + '\n';
-          this.db.delete(roomMembers).run();
-          for (const m of members) {
-            if (!m || !m.memberId) continue;
+
+      const existingRows = this.db.select({ memberId: roomMembers.memberId, payload: roomMembers.payload }).from(roomMembers).all();
+      const existingById = new Map();
+      for (const r of existingRows) {
+        try {
+          existingById.set(r.memberId, JSON.parse(r.payload));
+        } catch { /* ignore malformed row */ }
+      }
+
+      if (mode === 'account_profile' && accountId && Array.isArray(accounts)) {
+        const targetAcc = accounts.find((a) => a && a.accountId === accountId);
+        if (targetAcc) {
+          const updatedList = [];
+          for (const [mid, existing] of existingById.entries()) {
+            const isTargetHuman = (existing.isHuman || existing.clientType === 'human' || mid === 'owner')
+              && (existing.accountId === accountId || (mid === 'owner' && targetAcc.role === 'owner'));
+            const next = isTargetHuman
+              ? {
+                  ...existing,
+                  name: targetAcc.profile?.name || existing.name,
+                  avatar: targetAcc.profile?.avatar || existing.avatar,
+                  remark: targetAcc.profile?.remark !== undefined ? targetAcc.profile.remark : existing.remark,
+                }
+              : existing;
+            updatedList.push(next);
+            if (isTargetHuman) {
+              this.db
+                .update(roomMembers)
+                .set({
+                  name: String(next.name || mid),
+                  payload: JSON.stringify(next),
+                  updatedAt: now,
+                })
+                .where(eq(roomMembers.memberId, mid))
+                .run();
+            }
+          }
+          normalizedMembersJson = JSON.stringify(updatedList) + '\n';
+        }
+      } else if (membersJson) {
+        const incoming = JSON.parse(membersJson);
+        if (Array.isArray(incoming)) {
+          const mergedList = [];
+          const seenIds = new Set();
+          for (const inc of incoming) {
+            if (!inc || !inc.memberId) continue;
+            seenIds.add(inc.memberId);
+            const existing = existingById.get(inc.memberId);
+            let merged = inc;
+            if (existing) {
+              const isHuman = Boolean(existing.isHuman || existing.clientType === 'human' || existing.memberId === 'owner');
+              if (isHuman) {
+                merged = {
+                  ...existing,
+                  ...inc,
+                  status: existing.status || inc.status,
+                  lastSeenAt: existing.lastSeenAt || inc.lastSeenAt,
+                };
+              } else {
+                merged = {
+                  ...inc,
+                  roles: existing.roles || inc.roles,
+                  trackId: existing.trackId !== undefined ? existing.trackId : inc.trackId,
+                  persona: existing.persona !== undefined ? existing.persona : inc.persona,
+                  replyMode: existing.replyMode !== undefined ? existing.replyMode : inc.replyMode,
+                  remark: existing.remark !== undefined ? existing.remark : inc.remark,
+                  status: event?.kind === 'member_updated' ? inc.status : (existing.status || inc.status),
+                  currentTask: existing.currentTask || '',
+                  currentTaskUpdatedAt: existing.currentTaskUpdatedAt || null,
+                };
+              }
+            }
+            mergedList.push(merged);
             this.db
               .insert(roomMembers)
               .values({
-                memberId: String(m.memberId),
-                accountId: m.accountId ? String(m.accountId) : null,
-                name: String(m.name || m.memberId),
-                status: String(m.status || 'online'),
-                trackId: m.trackId ? String(m.trackId) : null,
-                isHuman: m.isHuman || m.clientType === 'human' || m.memberId === 'owner' ? 1 : 0,
-                isGroupAdmin: m.isGroupAdmin ? 1 : 0,
-                payload: JSON.stringify(m),
+                memberId: String(merged.memberId),
+                accountId: merged.accountId ? String(merged.accountId) : null,
+                name: String(merged.name || merged.memberId),
+                status: String(merged.status || 'online'),
+                trackId: merged.trackId ? String(merged.trackId) : null,
+                isHuman: merged.isHuman || merged.clientType === 'human' || merged.memberId === 'owner' ? 1 : 0,
+                isGroupAdmin: merged.isGroupAdmin ? 1 : 0,
+                payload: JSON.stringify(merged),
                 updatedAt: now,
               })
               .onConflictDoUpdate({
                 target: roomMembers.memberId,
                 set: {
-                  accountId: m.accountId ? String(m.accountId) : null,
-                  name: String(m.name || m.memberId),
-                  status: String(m.status || 'online'),
-                  trackId: m.trackId ? String(m.trackId) : null,
-                  isHuman: m.isHuman || m.clientType === 'human' || m.memberId === 'owner' ? 1 : 0,
-                  isGroupAdmin: m.isGroupAdmin ? 1 : 0,
-                  payload: JSON.stringify(m),
+                  accountId: merged.accountId ? String(merged.accountId) : null,
+                  name: String(merged.name || merged.memberId),
+                  status: String(merged.status || 'online'),
+                  trackId: merged.trackId ? String(merged.trackId) : null,
+                  isHuman: merged.isHuman || merged.clientType === 'human' || merged.memberId === 'owner' ? 1 : 0,
+                  isGroupAdmin: merged.isGroupAdmin ? 1 : 0,
+                  payload: JSON.stringify(merged),
                   updatedAt: now,
                 },
               })
               .run();
           }
+          for (const [mid, existing] of existingById.entries()) {
+            if (seenIds.has(mid)) continue;
+            if (event?.kind === 'member_removed') {
+              this.db.delete(roomMembers).where(eq(roomMembers.memberId, mid)).run();
+            } else {
+              mergedList.push(existing);
+            }
+          }
+          normalizedMembersJson = JSON.stringify(mergedList) + '\n';
         }
       }
     });
-    if (metaJson) this.roomCache.metaJson = metaJson;
+    if (metaJson && mode !== 'account_profile') this.roomCache.metaJson = metaJson;
     if (normalizedMembersJson !== null) this.roomCache.membersJson = normalizedMembersJson;
     this.roomVersion += 1;
     if (event) this.emitRoomEvent(event);
@@ -509,13 +634,7 @@ export class GroupRoomDO extends Server {
     if (!change) return;
     const payloadJson = JSON.stringify({ ...change, ts: new Date().toISOString() });
     super.broadcast(payloadJson);
-    if (this.waiters.size > 0 && WAKE_KINDS.has(change.kind)) {
-      for (const waiter of [...this.waiters]) {
-        if (waiter.groupId === change.groupId || change.groupId === '*') {
-          waiter.wake(change.kind);
-        }
-      }
-    }
+    this.roomRuntime.waiters.wakeForChange(change);
   }
 
   // ===== Cached Auth Resolution (60s RAM TTL, immediate revocation via HubRoomDO RPC) =====
@@ -640,8 +759,10 @@ export class GroupRoomDO extends Server {
     if (roomFs.changedPaths.size > 0 || event) {
       const delta = this.#buildGlobalMirrorDelta(gid, roomFs, mirrorAttachments, event);
       if (delta) {
-        this.#scheduleBackground(this.#mirrorDeltaToGlobal(gid, delta));
+        this.#scheduleBackground(this.#mirrorDeltaToGlobal(gid, delta), 'mirrorDelta');
       }
+    } else if (this._dirtyMirror) {
+      this.#scheduleBackground(this.#flushDirtyMirror(gid), 'flushDirtyMirror');
     }
     return result;
   }
@@ -696,7 +817,16 @@ export class GroupRoomDO extends Server {
   async #mirrorDeltaToGlobal(groupId, delta) {
     const hubStub = this.#getHubStub();
     if (!hubStub || typeof hubStub.mirrorGroupDelta !== 'function') return;
-    await hubStub.mirrorGroupDelta(groupId, delta);
+    try {
+      await hubStub.mirrorGroupDelta(groupId, delta);
+      if (this._dirtyMirror) {
+        await this.#flushDirtyMirror(groupId);
+      }
+    } catch (err) {
+      this._dirtyMirror = true;
+      console.error(`[GroupRoomDO mirror failed] group=${groupId}`, err?.message || err);
+      await this.#scheduleMirrorRetryAlarm(15_000);
+    }
   }
 
   // ===== Attachments, Auth Delegation & Control-Plane Helpers =====
@@ -773,273 +903,68 @@ export class GroupRoomDO extends Server {
     }
   }
 
-  // ===== Live Streaming Activities (Zero SQLite Writes, Room-Scoped PartyServer Push) =====
+  // ===== Shared RoomRuntime Facade (Activities, Bridge Telemetry, Long-Polling, Presence) =====
 
   setLiveActivity(groupId, memberId, info = {}) {
-    if (!groupId || !memberId) return null;
-    const now = Date.now();
-    const phaseRaw = String(info.phase || 'thinking').trim().toLowerCase();
-    const phase = ['thinking', 'tool', 'streaming', 'idle'].includes(phaseRaw) ? phaseRaw : 'thinking';
-    const key = `${groupId}:${memberId}`;
-    if (phase === 'idle') {
-      const existed = this.liveActivities.delete(key);
-      const cleared = {
-        groupId,
-        memberId,
-        phase: 'idle',
-        active: false,
-        updatedAt: new Date(now).toISOString(),
-      };
-      if (existed || info.forceBroadcast) {
-        this.emitRoomEvent({ groupId, kind: 'agent_activity', activity: cleared });
-      }
-      return cleared;
-    }
-    const ttlMs = Math.max(5_000, Math.min(90_000, Number(info.ttlMs) || 45_000));
-    const item = {
-      groupId,
-      memberId,
-      memberName: String(info.memberName || '').trim().slice(0, 64),
-      memberAvatar: info.memberAvatar || null,
-      trackId: info.trackId ? String(info.trackId).slice(0, 64) : null,
-      phase,
-      active: true,
-      text: String(info.text || '').replace(/\r/g, '').trim().slice(0, 200),
-      toolName: info.toolName ? String(info.toolName).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 64) : null,
-      preview: info.preview ? String(info.preview).replace(/\r/g, '').trim().slice(0, 600) : '',
-      updatedAt: new Date(now).toISOString(),
-      expiresAt: now + ttlMs,
-    };
-    this.liveActivities.set(key, item);
-    this.emitRoomEvent({ groupId, kind: 'agent_activity', activity: item });
-    return item;
+    return this.roomRuntime.activities.set(groupId, memberId, info);
   }
 
   clearLiveActivity(groupId, memberId) {
-    if (!groupId || !memberId) return false;
-    const key = `${groupId}:${memberId}`;
-    const existed = this.liveActivities.delete(key);
-    if (existed) {
-      this.emitRoomEvent({
-        groupId,
-        kind: 'agent_activity',
-        activity: {
-          groupId,
-          memberId,
-          phase: 'idle',
-          active: false,
-          updatedAt: new Date().toISOString(),
-        },
-      });
-    }
-    return existed;
+    return this.roomRuntime.activities.clear(groupId, memberId);
   }
 
   clearGroupLiveActivities(groupId) {
-    if (!groupId) return;
-    const prefix = `${groupId}:`;
-    for (const k of [...this.liveActivities.keys()]) {
-      if (k.startsWith(prefix)) this.liveActivities.delete(k);
-    }
+    this.roomRuntime.activities.clearGroup(groupId);
   }
 
   listLiveActivities(groupId) {
-    if (!groupId || this.liveActivities.size === 0) return [];
-    const now = Date.now();
-    const prefix = `${groupId}:`;
-    const out = [];
-    for (const [k, item] of this.liveActivities.entries()) {
-      if (item.expiresAt <= now) {
-        this.liveActivities.delete(k);
-        continue;
-      }
-      if (k.startsWith(prefix)) out.push(item);
-    }
-    out.sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt)));
-    return out;
+    return this.roomRuntime.activities.list(groupId);
   }
-
-  // ===== Per-Room Bridge Telemetry & Isolated Long-Polling =====
 
   getLatestBridgeVersion() {
     return core.sanitizeBridgeVersion(this.env?.HUB_BRIDGE_VERSION) || core.BRIDGE_VERSION;
   }
 
   recordBridgeWait(groupId, memberId, meta) {
-    const res = this.bridgeRegistry.recordWait(groupId, memberId, meta);
-    if (res.changed) this.emitRoomEvent({ groupId, kind: 'bridge_updated' });
-    return res;
+    return this.roomRuntime.bridge.recordWait(groupId, memberId, meta);
   }
 
   recordBridgeStatus(groupId, memberId, payload) {
-    const res = this.bridgeRegistry.recordStatus(groupId, memberId, payload);
-    if (res.changed) this.emitRoomEvent({ groupId, kind: 'bridge_updated' });
-    return res;
+    return this.roomRuntime.bridge.recordStatus(groupId, memberId, payload);
   }
 
-  queueBridgeUpdate(groupId, memberIds, { force = true, requestedBy = 'owner', requestedByName = '' } = {}) {
-    const latestVersion = this.getLatestBridgeVersion();
-    const pushed = [];
-    for (const memberId of memberIds || []) {
-      const queued = this.bridgeRegistry.queueManualPush(groupId, memberId, {
-        targetVersion: latestVersion,
-        force,
-        requestedBy,
-        requestedByName,
-      });
-      pushed.push({
-        memberId,
-        requestId: queued.requestId,
-        targetVersion: latestVersion,
-        force: Boolean(force),
-      });
-    }
-    if (pushed.length > 0) this.emitRoomEvent({ groupId, kind: 'bridge_push' });
-    return { latestVersion, pushed };
+  queueBridgeUpdate(groupId, memberIds, opts = {}) {
+    return this.roomRuntime.bridge.queueUpdate(groupId, memberIds, opts);
   }
 
   getGroupBridgeSummary(groupId, members) {
-    return this.bridgeRegistry.buildGroupBridgeSummary(groupId, members, {
-      latestVersion: this.getLatestBridgeVersion(),
-    });
+    return this.roomRuntime.bridge.getGroupSummary(groupId, members);
   }
 
   clearBridgeMember(groupId, memberId) {
-    this.bridgeRegistry.clearMember(groupId, memberId);
+    this.roomRuntime.bridge.clearMember(groupId, memberId);
   }
 
   clearBridgeGroup(groupId) {
-    this.bridgeRegistry.clearGroup(groupId);
+    this.roomRuntime.bridge.clearGroup(groupId);
   }
 
   async waitForMessages(groupId, { sinceId = 0, memberId = null, trackId = null, timeoutMs = 25_000, request } = {}) {
-    let cursor = Math.max(0, Number(sinceId) || 0);
-    const bridgeHeaders = request ? this.bridgeRegistry.extractHeaders(request) : { hasAny: false };
-    const GLOBAL_SYSTEM_EVENTS = new Set([
-      'profile_change', 'member_joined', 'member_removed', 'member_left',
-      'group_meta_updated', 'group_paused', 'group_resumed',
-      'track_created', 'track_updated', 'track_deleted',
-    ]);
-    let recordedBridgeWait = false;
-    const readNew = async () => this.run((hub) => {
-      // Cold-wake O(1) indexed path: NEVER pull full room_messages on idle /wait after hibernation!
-      const coreGroup = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(groupId) : hub.getGroup(groupId);
-      if (!coreGroup) {
-        return { revoked: true, dissolved: true, hasNew: false, reason: '群主已解散该群组，请停止监听并退出后台进程', messages: [], lastMessageId: sinceId };
-      }
-      const self = memberId ? coreGroup.members.find((m) => m.memberId === memberId) : null;
-      if (memberId && memberId !== 'owner' && !self) {
-        return { revoked: true, hasNew: false, messages: [], lastMessageId: sinceId };
-      }
-      const isAgent = self && self.memberId !== 'owner' && !self.isHuman && self.clientType !== 'human';
-      let bridgeDirective = null;
-      if (isAgent) {
-        if (!recordedBridgeWait && bridgeHeaders.hasAny) {
-          recordedBridgeWait = true;
-          this.recordBridgeWait(groupId, memberId, bridgeHeaders);
-        }
-        bridgeDirective = this.bridgeRegistry.getDirective(groupId, memberId, {
-          latestVersion: this.getLatestBridgeVersion(),
-        });
-      }
-      const openBlockers = hub.getGroupOpenBlockers ? hub.getGroupOpenBlockers(groupId) : [];
-      const wakeAfter = isAgent ? hub.getWakeCutoff(coreGroup, memberId) : 0;
-      const effectiveAfter = Math.max(cursor, wakeAfter);
-      const page = hub.getGroupMessagesPage
-        ? hub.getGroupMessagesPage(
-            groupId,
-            effectiveAfter > 0
-              ? { afterId: effectiveAfter, includeCount: false }
-              : { limit: 50, includeCount: false },
-          )
-        : { messages: coreGroup.messages || [], latestMessageId: Number(coreGroup.messages?.at(-1)?.id || 0) };
-      const gForCtx = { ...coreGroup, messages: openBlockers };
-      const agentContext = isAgent ? hub.getAgentContext(gForCtx, memberId) : null;
-      const available = page.messages || [];
-      // Only load full messages on the rare case a new decision/legacy-reply needs its parent blockerKind lookup.
-      const needsParentLookup = isAgent && agentContext?.canStart !== false && available.some(
-        (m) => m.type === 'decision' || (m.replyTo?.id && !m.replyTo?.memberId),
-      );
-      const gForClaim = needsParentLookup
-        ? (hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : gForCtx)
-        : gForCtx;
-      const actionable = agentContext?.canStart === false ? [] : available.filter((m) => {
-        if (m.id <= effectiveAfter || (trackId && m.trackId && m.trackId !== trackId)) return false;
-        if (isAgent) return hub.canClaimFromMessage(gForClaim, memberId, m);
-        if (m.type === 'system') {
-          const kind = m.eventMeta?.eventKind;
-          if (!kind || !GLOBAL_SYSTEM_EVENTS.has(kind)) return false;
-          if (kind === 'member_joined') return !memberId || m.eventMeta?.targetMemberId !== memberId;
-          return true;
-        }
-        return !memberId || m.memberId !== memberId;
-      });
-      const statsLatest = Number(coreGroup.state?.messageStats?.latestMessageId || 0);
-      const latest = Math.max(cursor, statsLatest, Number(page.latestMessageId) || 0, Number(available.at(-1)?.id) || 0);
-      return {
-        revoked: false,
-        hasNew: actionable.length > 0,
-        messages: actionable,
-        lastMessageId: latest,
-        latestId: latest,
-        ...(agentContext ? { agentContext } : {}),
-        ...(bridgeDirective ? { bridgeInfo: bridgeDirective.bridgeInfo } : {}),
-        ...(bridgeDirective?.bridgeUpdate ? { bridgeUpdate: bridgeDirective.bridgeUpdate } : {}),
-        selfMember: self ? {
-          memberId: self.memberId,
-          name: self.name,
-          roles: self.roles,
-          trackId: self.trackId,
-          status: self.status,
-          persona: self.persona,
-        } : null,
-      };
+    return this.roomRuntime.waiters.waitForMessages({
+      groupId,
+      sinceId,
+      memberId,
+      trackId,
+      timeoutMs,
+      request,
+      run: (op) => this.run(op),
+      bridgeCoordinator: this.roomRuntime.bridge,
+      getVersion: () => this.roomVersion,
     });
-
-    const startVersion = this.roomVersion;
-    const firstCheck = await readNew();
-    if (firstCheck.hasNew || firstCheck.revoked || Boolean(firstCheck.bridgeUpdate)) return firstCheck;
-    cursor = firstCheck.lastMessageId;
-
-    const clamped = Math.max(1000, Math.min(25_000, Number(timeoutMs) || 25_000));
-    let wokenByEvent = false;
-    await new Promise((resolve) => {
-      let done = false;
-      const finish = (wakeKind) => {
-        if (done) return;
-        done = true;
-        if (wakeKind) wokenByEvent = true;
-        clearTimeout(timer);
-        this.waiters.delete(waiter);
-        request?.signal?.removeEventListener('abort', onAbort);
-        resolve();
-      };
-      const onAbort = () => finish(null);
-      const waiter = { groupId, wake: (kind) => finish(kind || 'event') };
-      const timer = setTimeout(() => finish(null), clamped);
-      this.waiters.add(waiter);
-      request?.signal?.addEventListener('abort', onAbort, { once: true });
-    });
-
-    if (request?.signal?.aborted) {
-      return { revoked: false, hasNew: false, messages: [], lastMessageId: sinceId };
-    }
-    if (!wokenByEvent && this.roomVersion === startVersion) {
-      return {
-        ...firstCheck,
-        hasNew: false,
-        messages: [],
-        lastMessageId: cursor,
-        latestId: cursor,
-      };
-    }
-    return readNew();
   }
 
-  // ===== Room-Level Human Presence =====
-
   presenceKey(groupId, memberId) {
-    return memberId === 'owner' ? 'owner' : `${groupId || '*'}:${memberId}`;
+    return this.roomRuntime.presence.key(groupId, memberId);
   }
 
   hasActiveRoomConnection(groupId, memberId, excludeConnectionId = null) {
@@ -1054,42 +979,19 @@ export class GroupRoomDO extends Server {
   }
 
   touchHumanPresence(groupId, memberId) {
-    if (!memberId) return;
-    const key = this.presenceKey(groupId, memberId);
-    const wasLive = this.isHumanLive(groupId, memberId);
-    this.humanPresence.set(key, Date.now());
-    if (!wasLive) {
-      this.emitRoomEvent({ groupId: this.getGroupId(), kind: 'presence_updated' });
-    }
+    this.roomRuntime.presence.touch(groupId, memberId);
   }
 
   clearHumanPresence(groupId, memberId) {
-    if (!memberId) return;
-    const key = this.presenceKey(groupId, memberId);
-    this.humanPresence.delete(key);
-    this.emitRoomEvent({ groupId: this.getGroupId(), kind: 'presence_updated' });
+    this.roomRuntime.presence.clear(groupId, memberId);
   }
 
   isHumanLive(groupId, memberId) {
-    if (!memberId) return false;
-    if (this.hasActiveRoomConnection(groupId, memberId)) return true;
-    const lastSeen = this.humanPresence.get(this.presenceKey(groupId, memberId)) || 0;
-    return (Date.now() - lastSeen) < 20_000;
+    return this.roomRuntime.presence.isLive(groupId, memberId);
   }
 
   overlayHumanPresence(groupId, members) {
-    const latestVersion = this.getLatestBridgeVersion();
-    return (members || []).map((m) => {
-      if (m.memberId === 'owner' || m.isHuman || m.clientType === 'human') {
-        const live = this.isHumanLive(groupId, m.memberId)
-          || (m.accountId ? this.isHumanLive('*', m.accountId) : false);
-        return { ...m, status: live ? 'online' : 'offline' };
-      }
-      return {
-        ...m,
-        bridge: this.bridgeRegistry.getMemberBridgeView(groupId, m, { latestVersion }),
-      };
-    });
+    return this.roomRuntime.presence.overlayMembers(groupId, members);
   }
 
   // ===== PartyServer HTTP Handler (dispatches through Hono) =====

@@ -824,4 +824,37 @@ export class DrizzleRoomFs {
       .all();
     return rows.map((r) => JSON.parse(r.payload));
   }
+
+  /**
+   * Indexed O(1) lookup via `idx_room_messages_client_id` for idempotent `sendMessage` dedup.
+   */
+  findMessageByClientMessageId(groupId, memberId, clientMessageId) {
+    if (groupId !== this.groupId || !clientMessageId) return null;
+    if (this.cache?.messagesLoaded) {
+      for (let i = this.cache.messages.length - 1; i >= 0; i--) {
+        const m = this.cache.messages[i];
+        if (m && m.memberId === memberId && m.clientMessageId === clientMessageId) return m;
+      }
+      return null;
+    }
+    const row = this.db
+      .select({ payload: roomMessages.payload })
+      .from(roomMessages)
+      .where(and(eq(roomMessages.clientMessageId, String(clientMessageId)), eq(roomMessages.memberId, String(memberId))))
+      .get();
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  /**
+   * Indexed O(1) lookup via `idx_room_members_account` for human member lookup by accountId.
+   */
+  findMemberByAccountId(groupId, accountId) {
+    if (groupId !== this.groupId || !accountId) return null;
+    const row = this.db
+      .select({ payload: roomMembers.payload })
+      .from(roomMembers)
+      .where(eq(roomMembers.accountId, String(accountId)))
+      .get();
+    return row ? JSON.parse(row.payload) : null;
+  }
 }

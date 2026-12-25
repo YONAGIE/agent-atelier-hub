@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createSyncProvider, listSyncDrivers, isDataFile, normalizeSyncRetries } from './sync-provider.js';
+import { createRoomRuntime } from './runtime/room-runtime.js';
 
 const require = createRequire(import.meta.url);
 const core = require('../hub-core.js');
@@ -487,10 +488,18 @@ export class NodeHubService {
     this.syncStatePath = path.join(this.dataDir, SYNC_STATE_FILENAME);
     this.clients = new Set();
     this.wsClients = new Set();
-    this.waiters = new Set();
-    this.humanPresence = new Map();
-    this.liveActivities = new Map();
-    this.bridgeRegistry = new core.BridgeTelemetryRegistry();
+    this.roomRuntime = createRoomRuntime({
+      emitEvent: (ev) => this.broadcast(ev),
+      getLatestVersion: () => this.getLatestBridgeVersion(),
+      hasActiveConnection: (groupId, memberId) => this.hasActiveSse(groupId, memberId),
+      resolveBroadcastGroupId: (groupId, memberId) => (memberId === 'owner' ? '*' : (groupId || '*')),
+      minTimeoutMs: 500,
+      unrefTimers: true,
+    });
+    this.waiters = this.roomRuntime.waiters.waiters;
+    this.humanPresence = this.roomRuntime.presence.lastSeen;
+    this.liveActivities = this.roomRuntime.activities.entries;
+    this.bridgeRegistry = this.roomRuntime.bridge.registry;
     this.bridgeScriptPath = bridgeScriptPath
       ? path.resolve(bridgeScriptPath)
       : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'hub-bridge.js');
@@ -2248,105 +2257,23 @@ export class NodeHubService {
         }
       }
     }
-    const wakeKinds = [
-      'message', 'blocker', 'blocker_resolved',
-      'member_removed', 'member_joined', 'member_updated', 'member_left',
-      'meta_updated', 'track_created', 'track_updated', 'track_deleted', 'state_updated',
-      'group_dissolved', 'turn_finished', 'bridge_push',
-    ];
-    if (this.waiters.size > 0 && change && wakeKinds.includes(change.kind)) {
-      for (const waiter of [...this.waiters]) {
-        if (waiter.groupId === change.groupId || change.groupId === '*') {
-          waiter.wake(change.kind);
-        }
-      }
-    }
+    this.roomRuntime.waiters.wakeForChange(change);
   }
 
   setLiveActivity(groupId, memberId, info = {}) {
-    if (!groupId || !memberId) return null;
-    const now = Date.now();
-    const phaseRaw = String(info.phase || 'thinking').trim().toLowerCase();
-    const phase = ['thinking', 'tool', 'streaming', 'idle'].includes(phaseRaw) ? phaseRaw : 'thinking';
-    const key = `${groupId}:${memberId}`;
-    if (phase === 'idle') {
-      const existed = this.liveActivities.delete(key);
-      const cleared = {
-        groupId,
-        memberId,
-        phase: 'idle',
-        active: false,
-        updatedAt: new Date(now).toISOString(),
-      };
-      if (existed || info.forceBroadcast) {
-        this.broadcast({ groupId, kind: 'agent_activity', activity: cleared });
-      }
-      return cleared;
-    }
-    const ttlMs = Math.max(5_000, Math.min(90_000, Number(info.ttlMs) || 45_000));
-    const item = {
-      groupId,
-      memberId,
-      memberName: String(info.memberName || '').trim().slice(0, 64),
-      memberAvatar: info.memberAvatar || null,
-      trackId: info.trackId ? String(info.trackId).slice(0, 64) : null,
-      phase,
-      active: true,
-      text: String(info.text || '').replace(/\r/g, '').trim().slice(0, 200),
-      toolName: info.toolName ? String(info.toolName).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 64) : null,
-      preview: info.preview ? String(info.preview).replace(/\r/g, '').trim().slice(0, 600) : '',
-      updatedAt: new Date(now).toISOString(),
-      expiresAt: now + ttlMs,
-    };
-    this.liveActivities.set(key, item);
-    this.broadcast({ groupId, kind: 'agent_activity', activity: item });
-    return item;
+    return this.roomRuntime.activities.set(groupId, memberId, info);
   }
 
   clearLiveActivity(groupId, memberId) {
-    if (!groupId || !memberId) return false;
-    const key = `${groupId}:${memberId}`;
-    const existed = this.liveActivities.delete(key);
-    if (existed) {
-      this.broadcast({
-        groupId,
-        kind: 'agent_activity',
-        activity: {
-          groupId,
-          memberId,
-          phase: 'idle',
-          active: false,
-          updatedAt: new Date().toISOString(),
-        },
-      });
-    }
-    return existed;
+    return this.roomRuntime.activities.clear(groupId, memberId);
   }
 
   clearGroupLiveActivities(groupId) {
-    if (!groupId) return;
-    const prefix = `${groupId}:`;
-    for (const k of [...this.liveActivities.keys()]) {
-      if (k.startsWith(prefix)) this.liveActivities.delete(k);
-    }
+    this.roomRuntime.activities.clearGroup(groupId);
   }
 
   listLiveActivities(groupId) {
-    if (!groupId || this.liveActivities.size === 0) return [];
-    const now = Date.now();
-    const prefix = `${groupId}:`;
-    const out = [];
-    for (const [k, item] of this.liveActivities.entries()) {
-      if (item.expiresAt <= now) {
-        this.liveActivities.delete(k);
-        continue;
-      }
-      if (k.startsWith(prefix)) {
-        out.push(item);
-      }
-    }
-    out.sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt)));
-    return out;
+    return this.roomRuntime.activities.list(groupId);
   }
 
   getLatestBridgeVersion() {
@@ -2358,7 +2285,7 @@ export class NodeHubService {
         if (st.mtimeMs !== this.bridgeVersionCache.mtimeMs) {
           const text = fs.readFileSync(this.bridgeScriptPath, 'utf8');
           const parsed = core.extractBridgeVersion(text.slice(0, 6000)) || core.BRIDGE_VERSION;
-          const sha256 = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+          const sha256 = createHash('sha256').update(text, 'utf8').digest('hex');
           this.bridgeVersionCache = { mtimeMs: st.mtimeMs, version: parsed, sha256 };
         }
         return this.bridgeVersionCache.version;
@@ -2382,152 +2309,44 @@ export class NodeHubService {
   }
 
   recordBridgeWait(groupId, memberId, meta) {
-    const res = this.bridgeRegistry.recordWait(groupId, memberId, meta);
-    if (res.changed) {
-      this.broadcast({ groupId, kind: 'bridge_updated' });
-    }
-    return res;
+    return this.roomRuntime.bridge.recordWait(groupId, memberId, meta);
   }
 
   recordBridgeStatus(groupId, memberId, payload) {
-    const res = this.bridgeRegistry.recordStatus(groupId, memberId, payload);
-    if (res.changed) {
-      this.broadcast({ groupId, kind: 'bridge_updated' });
-    }
-    return res;
+    return this.roomRuntime.bridge.recordStatus(groupId, memberId, payload);
   }
 
-  queueBridgeUpdate(groupId, memberIds, { force = true, requestedBy = 'owner', requestedByName = '' } = {}) {
-    const latestVersion = this.getLatestBridgeVersion();
-    const pushed = [];
-    for (const memberId of memberIds || []) {
-      const queued = this.bridgeRegistry.queueManualPush(groupId, memberId, {
-        targetVersion: latestVersion,
-        force,
-        requestedBy,
-        requestedByName,
-      });
-      pushed.push({
-        memberId,
-        requestId: queued.requestId,
-        targetVersion: latestVersion,
-        force: Boolean(force),
-      });
-    }
-    if (pushed.length > 0) {
-      this.broadcast({ groupId, kind: 'bridge_push' });
-    }
-    return { latestVersion, pushed };
+  queueBridgeUpdate(groupId, memberIds, opts = {}) {
+    return this.roomRuntime.bridge.queueUpdate(groupId, memberIds, opts);
   }
 
   getGroupBridgeSummary(groupId, members) {
-    return this.bridgeRegistry.buildGroupBridgeSummary(groupId, members, {
-      latestVersion: this.getLatestBridgeVersion(),
-    });
+    return this.roomRuntime.bridge.getGroupSummary(groupId, members);
   }
 
   clearBridgeMember(groupId, memberId) {
-    this.bridgeRegistry.clearMember(groupId, memberId);
+    this.roomRuntime.bridge.clearMember(groupId, memberId);
   }
 
   clearBridgeGroup(groupId) {
-    this.bridgeRegistry.clearGroup(groupId);
+    this.roomRuntime.bridge.clearGroup(groupId);
   }
 
   async waitForMessages(groupId, { sinceId = 0, memberId = null, trackId = null, timeoutMs = 25_000, request } = {}) {
-    let cursor = Math.max(0, Number(sinceId) || 0);
-    const bridgeHeaders = request ? this.bridgeRegistry.extractHeaders(request) : { hasAny: false };
-    const GLOBAL_SYSTEM_EVENTS = new Set([
-      'profile_change', 'member_joined', 'member_removed', 'member_left',
-      'group_meta_updated', 'group_paused', 'group_resumed',
-      'track_created', 'track_updated', 'track_deleted',
-    ]);
-    let recordedBridgeWait = false;
-    const readNew = async () => this.run((hub) => {
-      const g = hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId);
-      if (!g) {
-        return { revoked: true, dissolved: true, hasNew: false, reason: '群主已解散该群组，请停止监听并退出后台进程', messages: [], lastMessageId: sinceId };
-      }
-      const self = memberId ? g.members.find((m) => m.memberId === memberId) : null;
-      if (memberId && memberId !== 'owner' && !self) {
-        return { revoked: true, hasNew: false, messages: [], lastMessageId: sinceId };
-      }
-      const isAgent = self && self.memberId !== 'owner' && !self.isHuman && self.clientType !== 'human';
-      let bridgeDirective = null;
-      if (isAgent) {
-        if (!recordedBridgeWait && bridgeHeaders.hasAny) {
-          recordedBridgeWait = true;
-          this.recordBridgeWait(groupId, memberId, bridgeHeaders);
-        }
-        bridgeDirective = this.bridgeRegistry.getDirective(groupId, memberId, {
-          latestVersion: this.getLatestBridgeVersion(),
-        });
-      }
-      const agentContext = isAgent ? hub.getAgentContext(g, memberId) : null;
-      const wakeAfter = isAgent ? hub.getWakeCutoff(g, memberId) : 0;
-      const available = cursor > 0 ? g.messages : g.messages.slice(-50);
-      const actionable = agentContext?.canStart === false ? [] : available.filter((m) => {
-        if (m.id <= Math.max(cursor, wakeAfter) || (trackId && m.trackId && m.trackId !== trackId)) return false;
-        if (isAgent) return hub.canClaimFromMessage(g, memberId, m);
-        if (m.type === 'system') {
-          const kind = m.eventMeta?.eventKind;
-          if (!kind || !GLOBAL_SYSTEM_EVENTS.has(kind)) return false;
-          if (kind === 'member_joined') return !memberId || m.eventMeta?.targetMemberId !== memberId;
-          return true;
-        }
-        return !memberId || m.memberId !== memberId;
-      });
-      const latest = Math.max(cursor, Number(g.messages.at(-1)?.id) || 0);
-      return {
-        revoked: false,
-        hasNew: actionable.length > 0,
-        messages: actionable,
-        lastMessageId: latest,
-        latestId: latest,
-        ...(agentContext ? { agentContext } : {}),
-        ...(bridgeDirective ? { bridgeInfo: bridgeDirective.bridgeInfo } : {}),
-        ...(bridgeDirective?.bridgeUpdate ? { bridgeUpdate: bridgeDirective.bridgeUpdate } : {}),
-        selfMember: self ? {
-          memberId: self.memberId,
-          name: self.name,
-          roles: self.roles,
-          trackId: self.trackId,
-          status: self.status,
-          persona: self.persona,
-        } : null,
-      };
+    return this.roomRuntime.waiters.waitForMessages({
+      groupId,
+      sinceId,
+      memberId,
+      trackId,
+      timeoutMs,
+      request,
+      run: (op) => this.run(op),
+      bridgeCoordinator: this.roomRuntime.bridge,
     });
-
-    const firstCheck = await readNew();
-    if (firstCheck.hasNew || firstCheck.revoked || Boolean(firstCheck.bridgeUpdate)) return firstCheck;
-    cursor = firstCheck.lastMessageId;
-
-    const clamped = Math.max(500, Math.min(25_000, Number(timeoutMs) || 25_000));
-    await new Promise((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        this.waiters.delete(waiter);
-        request?.signal?.removeEventListener('abort', finish);
-        resolve();
-      };
-      const waiter = { groupId, wake: finish };
-      const timer = setTimeout(finish, clamped);
-      timer.unref?.();
-      this.waiters.add(waiter);
-      request?.signal?.addEventListener('abort', finish, { once: true });
-    });
-
-    if (request?.signal?.aborted) {
-      return { revoked: false, hasNew: false, messages: [], lastMessageId: sinceId };
-    }
-    return readNew();
   }
 
   presenceKey(groupId, memberId) {
-    return memberId === 'owner' ? 'owner' : `${groupId || '*'}:${memberId}`;
+    return this.roomRuntime.presence.key(groupId, memberId);
   }
 
   hasActiveSse(groupId, memberId) {
@@ -2543,42 +2362,19 @@ export class NodeHubService {
   }
 
   touchHumanPresence(groupId, memberId) {
-    if (!memberId) return;
-    const key = this.presenceKey(groupId, memberId);
-    const wasLive = this.isHumanLive(groupId, memberId);
-    this.humanPresence.set(key, Date.now());
-    if (!wasLive) {
-      this.broadcast({ groupId: memberId === 'owner' ? '*' : (groupId || '*'), kind: 'presence_updated' });
-    }
+    this.roomRuntime.presence.touch(groupId, memberId);
   }
 
   clearHumanPresence(groupId, memberId) {
-    if (!memberId) return;
-    const key = this.presenceKey(groupId, memberId);
-    this.humanPresence.delete(key);
-    this.broadcast({ groupId: memberId === 'owner' ? '*' : (groupId || '*'), kind: 'presence_updated' });
+    this.roomRuntime.presence.clear(groupId, memberId);
   }
 
   isHumanLive(groupId, memberId) {
-    if (!memberId) return false;
-    if (this.hasActiveSse(groupId, memberId)) return true;
-    const lastSeen = this.humanPresence.get(this.presenceKey(groupId, memberId)) || 0;
-    return (Date.now() - lastSeen) < 15_000;
+    return this.roomRuntime.presence.isLive(groupId, memberId);
   }
 
   overlayHumanPresence(groupId, members) {
-    const latestVersion = this.getLatestBridgeVersion();
-    return (members || []).map((m) => {
-      if (m.memberId === 'owner' || m.isHuman || m.clientType === 'human') {
-        const live = this.isHumanLive(groupId, m.memberId)
-          || (m.accountId ? this.isHumanLive('*', m.accountId) : false);
-        return { ...m, status: live ? 'online' : 'offline' };
-      }
-      return {
-        ...m,
-        bridge: this.bridgeRegistry.getMemberBridgeView(groupId, m, { latestVersion }),
-      };
-    });
+    return this.roomRuntime.presence.overlayMembers(groupId, members);
   }
 
   registerWebSocketClient({
