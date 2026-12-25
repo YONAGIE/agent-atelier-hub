@@ -4,7 +4,7 @@ export const cryptoApi = globalThis.crypto || webcrypto;
 export const SECURE_OWNER_COOKIE = '__Host-hub_owner_token';
 export const PLAIN_OWNER_COOKIE = 'hub_owner_token';
 export const OWNER_SESSION_SECONDS = 90 * 24 * 60 * 60;
-export const MAX_BODY_BYTES = 25 * 1024 * 1024;
+export const MAX_BODY_BYTES = 22 * 1024 * 1024;
 export const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 export const OWNER_TOKEN_PATTERN = /^[0-9a-f]{64}\.[0-9a-f]{64}$/;
 export const HUMAN_TOKEN_PATTERN = /^human\.[0-9a-f]{64}$/;
@@ -94,11 +94,15 @@ export function accountTokens(request) {
   ].filter((token) => ACCOUNT_TOKEN_PATTERN.test(token || '')))];
 }
 
-export function clientAddress(request) {
-  return request.headers.get('CF-Connecting-IP')
-    || request.headers.get('X-Real-IP')
-    || (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim()
-    || 'unknown';
+export function clientAddress(request, env = null) {
+  const cfIp = (request.headers.get('CF-Connecting-IP') || '').trim();
+  if (cfIp) return cfIp;
+  if (env?.TRUST_PROXY_HEADERS === '1') {
+    return (request.headers.get('X-Real-IP') || '').trim()
+      || (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim()
+      || 'unknown';
+  }
+  return 'unknown';
 }
 
 export function sessionTokenFrom(request) {
@@ -116,12 +120,38 @@ export async function signOwnerId(id, passcode) {
   return hex(new Uint8Array(await cryptoApi.subtle.sign('HMAC', secret, ENCODE.encode('hub-owner-session:' + id))));
 }
 
+let ephemeralLocalRoomSecret = null;
+
 function internalRoomSecret(env) {
-  return String(env?.OWNER_PASSCODE || env?.AGENT_API_KEY || 'hub-internal-room-secret-v2');
+  const configured = String(env?.ROOM_AUTH_SECRET || env?.OWNER_PASSCODE || env?.AGENT_API_KEY || '').trim();
+  if (configured) return configured;
+  if (env?.HUB_LOCAL_TEST === '1') {
+    if (!ephemeralLocalRoomSecret) ephemeralLocalRoomSecret = newToken();
+    return ephemeralLocalRoomSecret;
+  }
+  throw new RouteError(503, '内部房间签名密钥尚未配置（请设置 OWNER_PASSCODE 或 ROOM_AUTH_SECRET）');
+}
+
+function encodeBase64Url(text) {
+  const bytes = ENCODE.encode(String(text));
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function decodeBase64Url(input) {
+  const padded = String(input || '').replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const binary = atob(padded + '='.repeat(padLen));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
 }
 
 export async function signRoomAuth(payload, env) {
-  const body = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+  const body = encodeBase64Url(JSON.stringify(payload));
   const key = await cryptoApi.subtle.importKey(
     'raw', ENCODE.encode(internalRoomSecret(env)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
   );
@@ -135,13 +165,19 @@ export async function verifyRoomAuth(headerValue, env) {
   const body = headerValue.slice(0, dot);
   const sig = headerValue.slice(dot + 1);
   if (!body || !sig) return null;
+  let secret;
+  try {
+    secret = internalRoomSecret(env);
+  } catch {
+    return null;
+  }
   const key = await cryptoApi.subtle.importKey(
-    'raw', ENCODE.encode(internalRoomSecret(env)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+    'raw', ENCODE.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
   );
   const expected = hex(new Uint8Array(await cryptoApi.subtle.sign('HMAC', key, ENCODE.encode('room-ws-auth:' + body))));
   if (!await sameSecret(sig, expected)) return null;
   try {
-    const parsed = JSON.parse(decodeURIComponent(escape(atob(body))));
+    const parsed = JSON.parse(decodeBase64Url(body));
     if (!parsed || typeof parsed !== 'object') return null;
     if (parsed.exp && Date.now() > parsed.exp) return null;
     return parsed;
@@ -359,14 +395,14 @@ export async function resolveAuthContext(request, env, service, { requireAuth = 
     }
   }
   const isHumanAuthed = Boolean(memberAccount || humanSession);
-  const hasAgentKey = !owner && !isHumanAuthed && await sameSecret(request.headers.get('X-Agent-Key'), env.AGENT_API_KEY);
   let scopedSession = null;
-  if (!owner && !isHumanAuthed && !hasAgentKey) {
+  if (!owner && !isHumanAuthed) {
     const rawSessionToken = sessionTokenFrom(request);
     if (rawSessionToken) {
       scopedSession = await service.lookupMemberToken(hex(await digest(rawSessionToken)));
     }
   }
+  const hasAgentKey = !owner && !isHumanAuthed && !scopedSession && await sameSecret(request.headers.get('X-Agent-Key'), env.AGENT_API_KEY);
   if (requireAuth && !owner && !isHumanAuthed && !hasAgentKey && !scopedSession) {
     throw new RouteError(401, '未认证，请使用账号密码登录、输入口令或使用邀请码换取会话凭证');
   }
@@ -403,8 +439,8 @@ export async function resolveAuthContext(request, env, service, { requireAuth = 
  * Resolves group-level RBAC membership and ownership flags for an authenticated caller.
  */
 export async function resolveGroupAccess(auth, service, groupId) {
-  const { legacyOwner, accountObj, owner, humanSession, hasAgentKey, scopedSession } = auth;
-  if (scopedSession && !owner && !hasAgentKey && scopedSession.groupId !== groupId) {
+  const { legacyOwner, accountObj, owner, humanSession, scopedSession } = auth;
+  if (scopedSession && !owner && scopedSession.groupId !== groupId) {
     throw new RouteError(403, '单会话凭证仅限访问受邀加入的群组');
   }
   if (humanSession && !owner && humanSession.groupId !== groupId) {
@@ -493,14 +529,17 @@ export async function authenticateRealtimeRequest(request, env, service, { group
   if (!auth.owner && !auth.isHumanAuthed && !auth.hasAgentKey && !auth.scopedSession) {
     throw new RouteError(401, '未认证，请先登录');
   }
-  if (auth.scopedSession && !auth.owner && !auth.isHumanAuthed && !auth.hasAgentKey) {
+  if (auth.scopedSession && !auth.owner && !auth.isHumanAuthed) {
     throw new RouteError(403, '单会话凭证请直接轮询所属群的 /messages 与 /state 接口');
+  }
+  if (auth.hasAgentKey && !auth.owner && !auth.isHumanAuthed) {
+    throw new RouteError(403, '实时推送流仅对已登录真人会话开放，AI 成员请使用 /wait 长轮询');
   }
   if (groupId) {
     await resolveGroupAccess(auth, service, groupId);
   }
   return {
-    isOwner: auth.owner || auth.hasAgentKey,
+    isOwner: Boolean(auth.owner),
     accountId: auth.memberAccount ? auth.memberAccount.accountId : (auth.accountObj?.accountId || null),
     memberId: auth.owner ? 'owner' : (auth.memberAccount ? auth.memberAccount.accountId : (auth.humanSession ? auth.humanSession.memberId : null)),
     groupId: groupId || (auth.humanSession ? auth.humanSession.groupId : '*'),

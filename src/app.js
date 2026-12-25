@@ -53,6 +53,9 @@ export function createHubApp() {
       ready: Boolean(rawSync?.ready),
       hasConflict: Boolean(rawSync?.conflict || rawSync?.mode === 'conflict_paused'),
     };
+    const bridgeSha256 = typeof service.getLatestBridgeSha256 === 'function'
+      ? await Promise.resolve().then(() => service.getLatestBridgeSha256(url.origin)).catch(() => null)
+      : null;
     return json(200, {
       ok: true,
       service: env.HUB_SERVICE_NAME || 'agent-atelier-hub',
@@ -61,7 +64,8 @@ export function createHubApp() {
       architecture: 'hono-partyserver-drizzle',
       perGroupDo: Boolean(env.GROUP_DO),
       attachmentBackend: env.ATTACHMENTS_R2 ? 'r2' : 'sqlite',
-      bridgeVersion: service.getLatestBridgeVersion?.() || '2.5.0',
+      bridgeVersion: service.getLatestBridgeVersion?.() || '2.6.0',
+      ...(bridgeSha256 ? { bridgeSha256 } : {}),
       runtime: service.runtime || 'workers',
       configured: Boolean(env.OWNER_PASSCODE),
       agentMemberAuth: true,

@@ -4,7 +4,7 @@ const nodeFs = require('node:fs');
 const nodePath = require('node:path');
 const crypto = require('node:crypto');
 
-const BRIDGE_VERSION = '2.5.1';
+const BRIDGE_VERSION = '2.6.0';
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const BRIDGE_STALE_MS = 90_000;
 const BRIDGE_UPDATING_TTL_MS = 90_000;
@@ -2821,8 +2821,16 @@ function createHub({
     const dropIds = new Set([memberId, ...cascaded.map((m) => m.memberId)]);
     writeJsonAtomic(membersPath(groupId), g.members.filter((m) => !dropIds.has(m.memberId)));
     const turnLedger = g.state.agentTurns;
+    let stateMutated = false;
     if (turnLedger && Array.from(dropIds).some((id) => turnLedger[id])) {
       for (const id of dropIds) delete turnLedger[id];
+      stateMutated = true;
+    }
+    if (g.state.readReceipts && Array.from(dropIds).some((id) => Object.prototype.hasOwnProperty.call(g.state.readReceipts, id))) {
+      for (const id of dropIds) delete g.state.readReceipts[id];
+      stateMutated = true;
+    }
+    if (stateMutated) {
       writeJsonAtomic(statePath(groupId), g.state);
     }
     const cascadeNote = cascaded.length > 0
@@ -3095,6 +3103,7 @@ function createHub({
           action: 'upload_attachment',
           detail: `上传${isImage ? '图片' : '文件'}：${safeFileName} (${Math.max(1, Math.round(buf.length / 1024))}KB)`,
         });
+        if (trk.timeline.length > 100) trk.timeline = trk.timeline.slice(-100);
       }
     }
     state.updatedAt = ts;
@@ -3131,7 +3140,7 @@ function createHub({
 
   function getHumanAvatarAttachmentFallback(groupId, attId) {
     if (typeof attId !== 'string' || !attId.startsWith('att_')) return null;
-    const g = getGroup(groupId);
+    const g = getGroupCoreReadOnly(groupId);
     if (!g) return null;
     const groupOwnerAccId = getGroupOwnerAccountId(g);
     let referencedByGroupHuman = false;
@@ -3150,10 +3159,11 @@ function createHub({
       }
     }
     if (!referencedByGroupHuman) {
-      const humanIds = new Set((g.members || [])
+      const fullGroup = getGroup(groupId);
+      const humanIds = new Set((fullGroup?.members || [])
         .filter((m) => m.memberId === 'owner' || m.isHuman || m.clientType === 'human')
         .map((m) => m.memberId));
-      referencedByGroupHuman = (g.messages || []).some((msg) => (
+      referencedByGroupHuman = (fullGroup?.messages || []).some((msg) => (
         humanIds.has(msg.memberId) && msg.senderAvatar?.type === 'image' && msg.senderAvatar.value === attId
       ));
     }

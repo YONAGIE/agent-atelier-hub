@@ -13,11 +13,14 @@ export function createRealtimeRoutes() {
     const request = c.req.raw;
     const { env, service } = c.env;
     const auth = await resolveAuthContext(request, env, service);
-    if (auth.scopedSession && !auth.owner && !auth.isHumanAuthed && !auth.hasAgentKey) {
+    if (auth.scopedSession && !auth.owner && !auth.isHumanAuthed) {
       throw new RouteError(403, '单会话凭证请直接轮询所属群的 /messages 与 /state 接口');
     }
+    if (auth.hasAgentKey && !auth.owner && !auth.isHumanAuthed) {
+      throw new RouteError(403, '实时推送流仅对已登录真人会话开放，AI 成员请使用 /wait 长轮询');
+    }
     return service.events(request, {
-      isOwner: auth.owner || auth.hasAgentKey,
+      isOwner: Boolean(auth.owner),
       accountId: auth.memberAccount ? auth.memberAccount.accountId : (auth.accountObj?.accountId || null),
       memberId: auth.owner ? 'owner' : (auth.memberAccount ? auth.memberAccount.accountId : (auth.humanSession ? auth.humanSession.memberId : null)),
       groupId: auth.humanSession ? auth.humanSession.groupId : '*',

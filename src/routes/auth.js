@@ -35,7 +35,7 @@ export function createAuthRoutes() {
     const url = new URL(request.url);
     const secure = isSecureRequest(request, url);
 
-    const address = clientAddress(request);
+    const address = clientAddress(request, env);
     if (!await service.allowLogin(address)) throw new RouteError(429, '登录尝试太多，请稍后重试');
     const body = await readJson(request, 64 * 1024);
 
@@ -125,8 +125,8 @@ export function createAuthRoutes() {
   // Public human invite card lookup (minimal info only)
   app.get('/api/human-invites/:code', async (c) => {
     const request = c.req.raw;
-    const { service } = c.env;
-    const address = clientAddress(request);
+    const { env, service } = c.env;
+    const address = clientAddress(request, env);
     if (!await service.allowLogin(`hinv-peek:${address}`)) {
       throw new RouteError(429, '邀请卡片查询过于频繁，请稍后重试');
     }
@@ -134,7 +134,7 @@ export function createAuthRoutes() {
     const card = service.getHumanInviteCard(code);
     if (!card) throw new RouteError(404, '邀请卡片无效、已过期或已用完');
     const info = await service.run((hub) => {
-      const g = hub.getGroup(card.groupId);
+      const g = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(card.groupId) : hub.getGroup(card.groupId);
       if (!g) throw new RouteError(404, '目标群组不存在或已解散');
       return {
         groupName: g.meta.name,
@@ -157,11 +157,11 @@ export function createAuthRoutes() {
   // Public human invite card redeem
   app.post('/api/human-invites/redeem', async (c) => {
     const request = c.req.raw;
-    const { service } = c.env;
+    const { env, service } = c.env;
     const url = new URL(request.url);
     const secure = isSecureRequest(request, url);
 
-    const address = clientAddress(request);
+    const address = clientAddress(request, env);
     if (!await service.allowLogin(`hinv:${address}`)) {
       throw new RouteError(429, '邀请卡片尝试次数过多，请稍后重试');
     }
@@ -187,7 +187,7 @@ export function createAuthRoutes() {
         remark: String(body.remark || '').trim(),
       });
       const groupInfo = await service.run((hub) => {
-        const g = hub.getGroup(out.groupId);
+        const g = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(out.groupId) : hub.getGroup(out.groupId);
         return {
           groupName: g?.meta?.name || out.groupId,
           tracks: (g?.state?.tracks || []).map((t) => ({ id: t.id, title: t.title })),
@@ -241,11 +241,11 @@ export function createAuthRoutes() {
   // Public one-time password reset
   app.post('/api/auth/reset-password', async (c) => {
     const request = c.req.raw;
-    const { service } = c.env;
+    const { env, service } = c.env;
     const url = new URL(request.url);
     const secure = isSecureRequest(request, url);
 
-    const address = clientAddress(request);
+    const address = clientAddress(request, env);
     if (!await service.allowLogin(`reset:${address}`)) {
       throw new RouteError(429, '重设密码尝试过于频繁，请稍后重试');
     }
@@ -268,10 +268,10 @@ export function createAuthRoutes() {
   // Public AI single-session invite / reconnect code redeem
   app.post('/api/invites/redeem', async (c) => {
     const request = c.req.raw;
-    const { service } = c.env;
+    const { env, service } = c.env;
     const url = new URL(request.url);
 
-    const address = clientAddress(request);
+    const address = clientAddress(request, env);
     if (!await service.allowLogin(`invite:${address}`)) {
       throw new RouteError(429, '邀请码验证尝试过多，请稍后重试');
     }
@@ -355,6 +355,7 @@ export function createAuthRoutes() {
       });
     }, { changed: { groupId: '*', kind: 'member_updated' } });
     await service.setAccountPasswordHash(acc.accountId, passwordHash);
+    await service.revokeAccountSessions(acc.accountId);
     await service.syncRoomsAfterAccountUpdate?.(acc.accountId);
     const token = 'acc.' + newToken();
     await service.createAccountSession(hex(await digest(token)), acc.accountId, 'owner', Date.now() + OWNER_SESSION_SECONDS * 1000);
@@ -414,12 +415,15 @@ export function createAuthRoutes() {
   app.patch('/api/auth/profile', async (c) => {
     const request = c.req.raw;
     const { env, service } = c.env;
+    const url = new URL(request.url);
+    const secure = isSecureRequest(request, url);
     const auth = await resolveAuthContext(request, env, service);
     const body = await readJson(request, 384 * 1024);
     const targetAccount = auth.owner
       ? await service.run((hub) => hub.getOwnerAccount())
       : auth.memberAccount;
     if (!targetAccount) throw new RouteError(400, '尚未绑定账号，请先初始化账号密码');
+    let rotatedToken = null;
     if (body.newPassword !== undefined && String(body.newPassword).length > 0) {
       const nextPassword = validatePassword(body.newPassword);
       const currentHash = await service.getAccountPasswordHash(targetAccount.accountId);
@@ -428,6 +432,14 @@ export function createAuthRoutes() {
       }
       const nextHash = await hashPassword(nextPassword);
       await service.setAccountPasswordHash(targetAccount.accountId, nextHash);
+      await service.revokeAccountSessions(targetAccount.accountId);
+      rotatedToken = 'acc.' + newToken();
+      await service.createAccountSession(
+        hex(await digest(rotatedToken)),
+        targetAccount.accountId,
+        targetAccount.role || (auth.owner ? 'owner' : 'member'),
+        Date.now() + OWNER_SESSION_SECONDS * 1000,
+      );
     }
     const updated = await service.run((hub) => hub.updateAccountProfile(targetAccount.accountId, {
       ...(body.username !== undefined ? { username: body.username } : {}),
@@ -436,6 +448,9 @@ export function createAuthRoutes() {
       ...(body.remark !== undefined ? { remark: body.remark } : {}),
     }), { changed: { groupId: '*', kind: 'member_updated' } });
     await service.syncRoomsAfterAccountUpdate?.(targetAccount.accountId);
+    if (rotatedToken) {
+      return json(200, { ok: true, account: updated, token: rotatedToken }, { 'Set-Cookie': ownerCookie(rotatedToken, secure) });
+    }
     return json(200, { ok: true, account: updated });
   });
 

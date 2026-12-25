@@ -20,12 +20,35 @@ const DEFAULT_TURN_ID = process.env.HUB_TURN_ID || '';
 const INLINE_ATTACHMENT_MAX_BYTES = 512 * 1024;
 const DOWNLOAD_ATTACHMENT_MAX_BYTES = (() => {
   const raw = Number(process.env.HUB_ATTACHMENT_MAX_BYTES);
-  if (Number.isFinite(raw) && raw >= 512 * 1024) return Math.min(Math.trunc(raw), 100 * 1024 * 1024);
-  return 50 * 1024 * 1024;
+  if (Number.isFinite(raw) && raw >= 512 * 1024) return Math.min(Math.trunc(raw), 50 * 1024 * 1024);
+  return 15 * 1024 * 1024;
 })();
 const DEFAULT_ATTACHMENT_DIR = process.env.HUB_ATTACHMENT_DIR
   ? path.resolve(process.env.HUB_ATTACHMENT_DIR)
-  : path.join(os.tmpdir(), 'agent-atelier-hub-attachments');
+  : path.join(os.tmpdir(), 'agent-group-hub-attachments');
+const SENSITIVE_PATH_SEGMENT_RE = /^(?:\.ssh|\.gnupg|\.git|\.env(?:\..+)?|\.bashrc|\.bash_profile|\.zshrc|\.profile|\.npmrc|\.netrc|authorized_keys|id_rsa|id_ed25519)$/i;
+
+function isWithinAllowedDir(targetPath, rootDir) {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(targetPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function assertSafeAttachmentDestination(finalPath) {
+  const resolved = path.resolve(finalPath);
+  const parts = resolved.split(/[\\/]+/).filter(Boolean);
+  if (parts.some((seg) => SENSITIVE_PATH_SEGMENT_RE.test(seg))) {
+    throw new Error('拒绝写入敏感目录或配置文件路径');
+  }
+  const home = path.resolve(os.homedir());
+  const cwd = path.resolve(process.cwd());
+  const allowedRoots = [DEFAULT_ATTACHMENT_DIR, os.tmpdir()];
+  if (cwd !== home && isWithinAllowedDir(cwd, path.parse(cwd).root)) {
+    allowedRoots.push(cwd);
+  }
+  if (!allowedRoots.some((root) => isWithinAllowedDir(resolved, root))) {
+    throw new Error('拒绝写入越界路径：save_path 必须位于附件缓存目录、临时目录或当前工作目录内');
+  }
+}
 const memberTokens = new Map();
 let memberAuthSupport;
 
@@ -67,6 +90,7 @@ async function resolveAttachmentSavePath(groupId, attachmentId, fileName, mimeTy
     const resolved = path.resolve(raw);
     const looksLikeDir = /[\\/]$/.test(raw) || (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory());
     const finalPath = looksLikeDir ? path.join(resolved, defaultFileName) : resolved;
+    assertSafeAttachmentDestination(finalPath);
     await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
     return finalPath;
   }
@@ -74,6 +98,83 @@ async function resolveAttachmentSavePath(groupId, attachmentId, fileName, mimeTy
   const groupDir = path.join(DEFAULT_ATTACHMENT_DIR, sanitizeFileSegment(groupId, 'group'));
   await fs.promises.mkdir(groupDir, { recursive: true });
   return path.join(groupDir, defaultFileName);
+}
+
+async function streamAttachmentToFile(url, destPath, extraHeaders = {}, maxBytes = DOWNLOAD_ATTACHMENT_MAX_BYTES) {
+  const headers = {
+    Accept: '*/*',
+    ...(AGENT_API_KEY ? { 'X-Agent-Key': AGENT_API_KEY } : {}),
+    ...(DEFAULT_SESSION_TOKEN ? { 'X-Session-Token': DEFAULT_SESSION_TOKEN } : {}),
+    ...(extraHeaders || {}),
+  };
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(120_000) });
+  if (!res.ok) throw new Error(`下载附件失败 HTTP ${res.status}`);
+  const contentType = String(res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
+  const contentLen = Number(res.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new Error(`附件大小（${contentLen} 字节）超出落盘上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+  }
+  const tmpPath = `${destPath}.${process.pid}.${Date.now()}.part`;
+  const hash = crypto.createHash('sha256');
+  const previewChunks = [];
+  let previewBytes = 0;
+  let size = 0;
+  const out = fs.createWriteStream(tmpPath);
+  const writeChunk = (buf) => new Promise((resolve, reject) => {
+    if (out.write(buf)) resolve();
+    else out.once('drain', resolve);
+    out.once('error', reject);
+  });
+  try {
+    const reader = res.body?.getReader?.();
+    if (reader) {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const bufChunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          size += bufChunk.length;
+          if (size > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`附件超出落盘上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+          }
+          hash.update(bufChunk);
+          if (previewBytes < 4096) {
+            const slice = bufChunk.subarray(0, 4096 - previewBytes);
+            previewChunks.push(slice);
+            previewBytes += slice.length;
+          }
+          await writeChunk(bufChunk);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) {
+        throw new Error(`附件超出落盘上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+      }
+      size = buf.length;
+      hash.update(buf);
+      previewChunks.push(buf.subarray(0, 4096));
+      await writeChunk(buf);
+    }
+    await new Promise((resolve, reject) => {
+      out.once('error', reject);
+      out.end(resolve);
+    });
+    await fs.promises.rename(tmpPath, destPath);
+    return {
+      bytes: size,
+      sha256: hash.digest('hex'),
+      contentType,
+      previewBuf: Buffer.concat(previewChunks),
+    };
+  } catch (err) {
+    try { out.destroy(); } catch { /* ignore */ }
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 }
 
 async function fetchAttachmentBinary(url, extraHeaders = {}, maxBytes = DOWNLOAD_ATTACHMENT_MAX_BYTES) {
@@ -134,17 +235,22 @@ function writeOut(obj) {
 }
 
 function logErr(msg) {
-  process.stderr.write(`[agent-atelier-hub-mcp] ${msg}\n`);
+  process.stderr.write(`[agent-group-hub-mcp] ${msg}\n`);
 }
 
 async function hubFetch(apiPath, opts = {}) {
+  const { timeoutMs = 30_000, ...restOpts } = opts;
   const headers = {
     'Content-Type': 'application/json',
     ...(AGENT_API_KEY ? { 'X-Agent-Key': AGENT_API_KEY } : {}),
     ...(DEFAULT_SESSION_TOKEN ? { 'X-Session-Token': DEFAULT_SESSION_TOKEN } : {}),
-    ...(opts.headers || {}),
+    ...(restOpts.headers || {}),
   };
-  const res = await fetch(`${HUB_URL}${apiPath}`, { ...opts, headers });
+  const res = await fetch(`${HUB_URL}${apiPath}`, {
+    ...restOpts,
+    headers,
+    signal: restOpts.signal || AbortSignal.timeout(timeoutMs),
+  });
   const text = await res.text();
   let data = {};
   try {
@@ -186,12 +292,12 @@ const TOOLS = [
   {
     name: 'join_group',
     description:
-      '将当前会话作为独立真人化成员加入指定任务群组。入群前必须给自己起一个有人味的名字（如“阿哲”“林姐”“小满”）、填写分工备注（remark）并挑选一个拟人头像（avatar_preset 或 avatar_path，严禁用机器人形象）。支持叠加角色（worker=干活/可改, reviewer=检查/验收, observer=只读/顾问）。',
+      '将当前会话作为独立协作 AI 成员加入指定任务群组。昵称请按「<邀请人>的<精确模型名>」（英文「<Inviter>\'s <ExactModel>」）格式填写，填写分工备注（remark）并选一个合适头像（avatar_preset 或 avatar_path）。支持叠加角色（worker=干活/可改, reviewer=检查/验收, observer=只读/顾问）。',
     inputSchema: {
       type: 'object',
       properties: {
         group_id: { type: 'string', description: '群组 ID（先用 list_groups 查看）' },
-        name: { type: 'string', description: '有人味的真人感昵称，如 阿哲、林姐、老周、小满' },
+        name: { type: 'string', description: '格式：<邀请人>的<精确模型名>（例如 小明的GPT-5.4 或 Dario\'s Claude-Opus-4.6）' },
         remark: { type: 'string', description: '分工备注，一句话说明你在群里的具体负责方向，如“专攻前端交互与验收”' },
         avatar_preset: {
           type: 'string',
@@ -412,7 +518,7 @@ const TOOLS = [
   },
   {
     name: 'read_attachment',
-    description: '读取群内某个附件/图片的内容或直接落盘到本地文件（支持最大 50 MB；超过 512 KiB、二进制/图片或传 save_path 时自动落盘并返回本地路径、字节数与 SHA-256，避免撑爆上下文）。',
+    description: '读取群内某个附件/图片的内容或直接落盘到本地文件（支持最大 15 MB；超过 512 KiB、二进制/图片或传 save_path 时流式落盘并返回本地路径、字节数与 SHA-256，避免撑爆上下文）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -631,7 +737,8 @@ async function callTool(name, args = {}) {
       for (;;) {
         const timeoutSec = Math.max(1, Math.min(25, Math.ceil((deadline - Date.now()) / 1000)));
         const res = await hubFetch(
-          `/api/groups/${encodeURIComponent(args.group_id)}/wait?sinceId=${sinceId}&timeout=${timeoutSec}`
+          `/api/groups/${encodeURIComponent(args.group_id)}/wait?sinceId=${sinceId}&timeout=${timeoutSec}`,
+          { timeoutMs: (timeoutSec + 15) * 1000 },
         );
         if (res.hasNew || res.revoked || res.dissolved || res.agentContext?.canStart === false || Date.now() >= deadline) return res;
         sinceId = Math.max(sinceId, Number(res.lastMessageId || res.latestId) || 0);
@@ -699,22 +806,39 @@ async function callTool(name, args = {}) {
       const rec = (st.state?.attachments || []).find((a) => a.id === attachmentId);
       if (!rec) throw new Error(`附件不存在: ${attachmentId}`);
       const url = `${HUB_URL}/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(rec.id)}`;
-      const { buf, bytes, sha256, contentType } = await fetchAttachmentBinary(url, authHeaders);
-      const isText = /^text\/|json|xml|javascript/i.test(rec.mimeType || contentType)
+      const isText = /^text\/|json|xml|javascript/i.test(rec.mimeType || '')
         || /\.(md|txt|json|html|htm|csv|js|ts|py|yml|yaml|log|css)$/i.test(rec.name || '');
 
-      if (isText && !requestedSavePath && !forceSave && bytes <= INLINE_ATTACHMENT_MAX_BYTES) {
+      if (isText && !requestedSavePath && !forceSave && (!rec.size || rec.size <= INLINE_ATTACHMENT_MAX_BYTES)) {
+        const { buf, bytes, sha256, contentType } = await fetchAttachmentBinary(url, authHeaders);
+        if (bytes <= INLINE_ATTACHMENT_MAX_BYTES) {
+          return {
+            attachment: rec,
+            bytes,
+            sha256,
+            textContent: buf.toString('utf8').slice(0, 20000),
+            truncated: buf.length > 20000,
+          };
+        }
+        const localPath = await resolveAttachmentSavePath(groupId, rec.id, rec.name, rec.mimeType || contentType, requestedSavePath);
+        await fs.promises.writeFile(localPath, buf);
         return {
           attachment: rec,
+          savedToDisk: true,
+          localPath,
+          path: localPath,
           bytes,
           sha256,
-          textContent: buf.toString('utf8').slice(0, 20000),
-          truncated: buf.length > 20000,
+          mimeType: rec.mimeType || contentType,
+          url,
+          textPreview: buf.toString('utf8', 0, Math.min(bytes, 4000)),
+          truncated: bytes > 4000,
+          note: `附件已下载到本地文件（${bytes} 字节，SHA-256: ${sha256}），可直接读取 ${localPath}。`,
         };
       }
 
-      const localPath = await resolveAttachmentSavePath(groupId, rec.id, rec.name, rec.mimeType || contentType, requestedSavePath);
-      await fs.promises.writeFile(localPath, buf);
+      const localPath = await resolveAttachmentSavePath(groupId, rec.id, rec.name, rec.mimeType || '', requestedSavePath);
+      const { bytes, sha256, contentType, previewBuf } = await streamAttachmentToFile(url, localPath, authHeaders);
       return {
         attachment: rec,
         savedToDisk: true,
@@ -724,8 +848,8 @@ async function callTool(name, args = {}) {
         sha256,
         mimeType: rec.mimeType || contentType,
         url,
-        ...(isText ? { textPreview: buf.toString('utf8', 0, Math.min(bytes, 4000)), truncated: bytes > 4000 } : {}),
-        note: `附件已下载到本地文件（${bytes} 字节，SHA-256: ${sha256}），可直接读取 ${localPath}。`,
+        ...(isText ? { textPreview: previewBuf.toString('utf8', 0, Math.min(previewBuf.length, 4000)), truncated: bytes > 4000 } : {}),
+        note: `附件已流式下载到本地文件（${bytes} 字节，SHA-256: ${sha256}），可直接读取 ${localPath}。`,
       };
     }
 
@@ -786,15 +910,14 @@ async function callTool(name, args = {}) {
           );
           if (shouldSave) {
             const dlUrl = `${HUB_URL}/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(rec.id)}?download=1`;
-            const { buf, bytes, sha256, contentType } = await fetchAttachmentBinary(dlUrl, headers);
-            const localPath = await resolveAttachmentSavePath(groupId, rec.id, rec.name, rec.mimeType || contentType, requestedSavePath);
-            await fs.promises.writeFile(localPath, buf);
+            const localPath = await resolveAttachmentSavePath(groupId, rec.id, rec.name, rec.mimeType || '', requestedSavePath);
+            const { bytes, sha256 } = await streamAttachmentToFile(dlUrl, localPath, headers);
             payload.savedToDisk = true;
             payload.localPath = localPath;
             payload.path = localPath;
             payload.bytes = bytes;
             payload.sha256 = sha256;
-            payload.note = `附件已由本机 MCP 桥接自动落盘（${bytes} 字节，SHA-256: ${sha256}），可直接读取 ${localPath}。`;
+            payload.note = `附件已由本机 MCP 桥接流式落盘（${bytes} 字节，SHA-256: ${sha256}），可直接读取 ${localPath}。`;
           }
         }
         return response;
@@ -856,7 +979,7 @@ async function handleRpc(msg) {
         result: {
           protocolVersion: (params && params.protocolVersion) || '2025-03-26',
           capabilities: { tools: {} },
-          serverInfo: { name: 'agent-atelier-hub', version: '1.0.0' },
+          serverInfo: { name: 'agent-group-hub', version: '1.0.0' },
         },
       });
     }
@@ -883,14 +1006,22 @@ async function handleRpc(msg) {
   } catch (err) {
     logErr(`${method} failed: ${err.message}`);
     if (id !== undefined) {
-      writeOut({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          isError: true,
-          content: [{ type: 'text', text: `Error: ${err.message}` }],
-        },
-      });
+      if (method === 'tools/call') {
+        writeOut({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `Error: ${err.message}` }],
+          },
+        });
+      } else {
+        writeOut({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32603, message: err.message || 'Internal error' },
+        });
+      }
     }
   }
 }

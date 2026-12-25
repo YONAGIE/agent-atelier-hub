@@ -753,12 +753,33 @@ export function createGroupRoutes() {
     return json(200, waited);
   });
 
+  const activityThrottle = new Map();
+  const ACTIVITY_MIN_INTERVAL_MS = 1_500;
+
   app.post('/api/groups/:groupId/activity', async (c) => {
     const { request, service, groupId, auth, access } = await withGroupContext(c);
     const body = await readJson(request, 32 * 1024);
     const memberId = access.isGroupOwner
       ? (body.memberId && typeof body.memberId === 'string' && SAFE_ID.test(body.memberId) ? body.memberId : 'owner')
       : (access.isGroupHuman ? access.myHumanMemberId : await requireMember(request, service, groupId, body.memberId, auth.scopedSession));
+    const phase = String(body.phase || 'thinking').trim().toLowerCase();
+    const throttleKey = `${groupId}:${memberId}`;
+    const nowMs = Date.now();
+    if (phase === 'idle') {
+      activityThrottle.delete(throttleKey);
+    } else {
+      const prev = activityThrottle.get(throttleKey);
+      const minGap = prev && prev.phase !== phase ? 200 : ACTIVITY_MIN_INTERVAL_MS;
+      if (prev && nowMs - prev.ts < minGap) {
+        return json(200, { ok: true, throttled: true });
+      }
+      if (activityThrottle.size > 500) {
+        for (const [k, rec] of activityThrottle) {
+          if (nowMs - rec.ts > 60_000) activityThrottle.delete(k);
+        }
+      }
+      activityThrottle.set(throttleKey, { ts: nowMs, phase });
+    }
     const memberInfo = await service.run((hub) => {
       const coreGroup = hub.getGroupCoreReadOnly ? hub.getGroupCoreReadOnly(groupId) : requireGroup(hub, groupId);
       if (!coreGroup) throw new RouteError(404, '群组不存在');
@@ -775,7 +796,7 @@ export function createGroupRoutes() {
           memberName: memberInfo.name,
           memberAvatar: memberInfo.avatar,
           trackId: body.trackId || memberInfo.trackId || null,
-          phase: body.phase || 'thinking',
+          phase,
           text: body.text || body.statusText || '',
           toolName: body.toolName || body.tool || null,
           preview: body.preview || body.draft || '',

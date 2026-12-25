@@ -610,21 +610,23 @@ export class GroupRoomDO extends Server {
       this.roomVersion += 1;
     }
 
-    // Capture any newly written attachment bytes from chunked SQLite BEFORE R2 offload deletes chunks.
+    // Offload newly written attachments to R2 when configured; only mirror raw bytes to HubRoomDO
+    // when R2 is not bound or offload failed (avoids copying up to 15 MB over DO RPC unnecessarily).
     const mirrorAttachments = [];
     if (roomFs.writtenAttachments.size > 0) {
       for (const storedName of roomFs.writtenAttachments) {
-        const buf = this.attachments.readSqliteBytesSync(storedName);
-        if (buf != null) {
-          mirrorAttachments.push({ storedName, bytes: new Uint8Array(buf) });
-        }
-      }
-      if (this.env?.ATTACHMENTS_R2) {
-        for (const storedName of roomFs.writtenAttachments) {
+        let offloadedToR2 = false;
+        if (this.env?.ATTACHMENTS_R2) {
           try {
-            await this.attachments.offloadStoredNameToR2(storedName);
+            offloadedToR2 = Boolean(await this.attachments.offloadStoredNameToR2(storedName));
           } catch {
-            // Chunks remain safely durable in per-room SQLite fallback.
+            offloadedToR2 = false;
+          }
+        }
+        if (!offloadedToR2) {
+          const buf = this.attachments.readSqliteBytesSync(storedName);
+          if (buf != null) {
+            mirrorAttachments.push({ storedName, bytes: new Uint8Array(buf) });
           }
         }
       }

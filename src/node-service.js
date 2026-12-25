@@ -2356,9 +2356,10 @@ export class NodeHubService {
       if (this.bridgeScriptPath && fs.existsSync(this.bridgeScriptPath)) {
         const st = fs.statSync(this.bridgeScriptPath);
         if (st.mtimeMs !== this.bridgeVersionCache.mtimeMs) {
-          const head = fs.readFileSync(this.bridgeScriptPath, 'utf8').slice(0, 6000);
-          const parsed = core.extractBridgeVersion(head) || core.BRIDGE_VERSION;
-          this.bridgeVersionCache = { mtimeMs: st.mtimeMs, version: parsed };
+          const text = fs.readFileSync(this.bridgeScriptPath, 'utf8');
+          const parsed = core.extractBridgeVersion(text.slice(0, 6000)) || core.BRIDGE_VERSION;
+          const sha256 = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+          this.bridgeVersionCache = { mtimeMs: st.mtimeMs, version: parsed, sha256 };
         }
         return this.bridgeVersionCache.version;
       }
@@ -2366,6 +2367,18 @@ export class NodeHubService {
       // Fallback to canonical core version.
     }
     return core.BRIDGE_VERSION;
+  }
+
+  getLatestBridgeSha256() {
+    try {
+      if (this.bridgeScriptPath && fs.existsSync(this.bridgeScriptPath)) {
+        this.getLatestBridgeVersion();
+        return this.bridgeVersionCache.sha256 || null;
+      }
+    } catch {
+      // Ignore read errors
+    }
+    return null;
   }
 
   recordBridgeWait(groupId, memberId, meta) {

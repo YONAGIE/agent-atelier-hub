@@ -474,7 +474,7 @@ export class HubRoomDO extends DurableObject {
     this.broadcast({ groupId: result.groupId, kind: 'member_joined' });
     await this.syncRoomMembersFromGlobal(result.groupId, { groupId: result.groupId, kind: 'member_joined' });
     if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-      await this.alarmAfter(2500);
+      await this.alarmAfter(30_000);
     }
     return result;
   }
@@ -899,7 +899,7 @@ export class HubRoomDO extends DurableObject {
       await this.notifyRoomsAuthRevoked({ memberId: result.member.memberId }, result.groupId);
     }
     if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-      await this.alarmAfter(2500);
+      await this.alarmAfter(30_000);
     }
     return result;
   }
@@ -922,10 +922,33 @@ export class HubRoomDO extends DurableObject {
   allowLogin(address) {
     const now = Date.now();
     const window = now - now % 600_000;
-    this.sql.exec('DELETE FROM login_attempts WHERE window_start < ?', window);
+    if (!this._lastLoginPruneAt || now - this._lastLoginPruneAt >= 60_000) {
+      this._lastLoginPruneAt = now;
+      this.sql.exec('DELETE FROM login_attempts WHERE window_start < ?', window);
+    }
     return Boolean(first(this.sql, `INSERT INTO login_attempts(address, window_start, attempts) VALUES (?, ?, 1)
-      ON CONFLICT(address) DO UPDATE SET attempts = attempts + 1 WHERE attempts < 15
+      ON CONFLICT(address) DO UPDATE SET
+        window_start = excluded.window_start,
+        attempts = CASE WHEN login_attempts.window_start < excluded.window_start THEN 1 ELSE login_attempts.attempts + 1 END
+      WHERE login_attempts.window_start < excluded.window_start OR login_attempts.attempts < 15
       RETURNING attempts`, address, window));
+  }
+
+  async getLatestBridgeSha256(origin = '') {
+    if (this._bridgeSha256Cache) return this._bridgeSha256Cache;
+    if (!this.env?.ASSETS || typeof this.env.ASSETS.fetch !== 'function') return null;
+    try {
+      const reqUrl = `${origin || 'https://hub.local'}/hub-bridge.js`;
+      const res = await this.env.ASSETS.fetch(new Request(reqUrl, { method: 'GET' }));
+      if (!res.ok) return null;
+      const buf = await res.arrayBuffer();
+      const digestBuf = await crypto.subtle.digest('SHA-256', buf);
+      const hashHex = Array.from(new Uint8Array(digestBuf), (b) => b.toString(16).padStart(2, '0')).join('');
+      this._bridgeSha256Cache = hashHex;
+      return hashHex;
+    } catch {
+      return null;
+    }
   }
 
   getActiveWebSockets() {
@@ -1767,8 +1790,9 @@ export function matchGroupRoomRoute(pathname, effectiveMethod) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/skill.md' && request.method === 'GET') {
-      return new Response(buildSkillMarkdown(url.origin), {
+    if (url.pathname === '/skill.md' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const body = buildSkillMarkdown(url.origin);
+      return new Response(request.method === 'HEAD' ? null : body, {
         status: 200,
         headers: {
           'Content-Type': 'text/markdown; charset=utf-8',
@@ -1779,46 +1803,62 @@ export default {
     }
 
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-      const effectiveMethod = resolveEffectiveMethod(request);
-      const roomMatch = env.GROUP_DO ? matchGroupRoomRoute(url.pathname, effectiveMethod) : null;
+      try {
+        const effectiveMethod = resolveEffectiveMethod(request);
+        const roomMatch = env.GROUP_DO ? matchGroupRoomRoute(url.pathname, effectiveMethod) : null;
 
-      if (roomMatch) {
-        // PartyServer per-group WebSocket: authenticate & authorize at edge BEFORE upgrading!
-        if (roomMatch.isRoomWs) {
-          const upgrade = (request.headers.get('Upgrade') || '').toLowerCase();
-          if (upgrade !== 'websocket') {
-            return json(426, { error: '请使用 WebSocket 协议升级连接' });
+        if (roomMatch) {
+          // PartyServer per-group WebSocket: authenticate & authorize at edge BEFORE upgrading!
+          if (roomMatch.isRoomWs) {
+            const upgrade = (request.headers.get('Upgrade') || '').toLowerCase();
+            if (upgrade !== 'websocket') {
+              return json(426, { error: '请使用 WebSocket 协议升级连接' });
+            }
+            const hubStub = env.HUB_DO.getByName('global');
+            const check = await hubStub.verifyRealtimeGroupWs({
+              groupId: roomMatch.groupId,
+              urlOrigin: url.origin,
+              originHeader: request.headers.get('Origin') || '',
+              secFetchSite: request.headers.get('Sec-Fetch-Site') || '',
+              cookieHeader: request.headers.get('Cookie') || '',
+              authHeader: request.headers.get('Authorization') || '',
+              sessionTokenHeader: request.headers.get('X-Session-Token') || '',
+              agentMemberTokenHeader: request.headers.get('X-Agent-Member-Token') || '',
+              agentKeyHeader: request.headers.get('X-Agent-Key') || '',
+            });
+            if (!check || !check.ok) {
+              return json(check?.status || 401, { error: check?.error || '未认证，请先登录' });
+            }
+            const signedAuth = await signRoomAuth(
+              { ...check.auth, groupId: roomMatch.groupId, exp: Date.now() + 60_000 },
+              env,
+            );
+            const forwardHeaders = new Headers(request.headers);
+            forwardHeaders.set('X-Hub-Room-Auth', signedAuth);
+            const authedReq = new Request(request, { headers: forwardHeaders });
+            return await env.GROUP_DO.getByName(roomMatch.groupId).fetch(authedReq);
           }
-          const hubStub = env.HUB_DO.getByName('global');
-          const check = await hubStub.verifyRealtimeGroupWs({
-            groupId: roomMatch.groupId,
-            urlOrigin: url.origin,
-            originHeader: request.headers.get('Origin') || '',
-            secFetchSite: request.headers.get('Sec-Fetch-Site') || '',
-            cookieHeader: request.headers.get('Cookie') || '',
-            authHeader: request.headers.get('Authorization') || '',
-            sessionTokenHeader: request.headers.get('X-Session-Token') || '',
-            agentMemberTokenHeader: request.headers.get('X-Agent-Member-Token') || '',
-            agentKeyHeader: request.headers.get('X-Agent-Key') || '',
-          });
-          if (!check || !check.ok) {
-            return json(check?.status || 401, { error: check?.error || '未认证，请先登录' });
-          }
-          const signedAuth = await signRoomAuth(
-            { ...check.auth, groupId: roomMatch.groupId, exp: Date.now() + 60_000 },
-            env,
-          );
-          const forwardHeaders = new Headers(request.headers);
-          forwardHeaders.set('X-Hub-Room-Auth', signedAuth);
-          const authedReq = new Request(request, { headers: forwardHeaders });
-          return env.GROUP_DO.getByName(roomMatch.groupId).fetch(authedReq);
+
+          // Hot per-group HTTP routes run directly inside the group's isolated Drizzle + PartyServer DO!
+          return await env.GROUP_DO.getByName(roomMatch.groupId).fetch(request);
         }
 
-        // Hot per-group HTTP routes run directly inside the group's isolated Drizzle + PartyServer DO!
-        return env.GROUP_DO.getByName(roomMatch.groupId).fetch(request);
+        return await env.HUB_DO.getByName('global').fetch(request);
+      } catch (err) {
+        const msg = String(err?.message || err || '');
+        if (/Exceeded allowed rows read or written/i.test(msg)) {
+          return json(503, {
+            error: 'Cloudflare Durable Objects 今日免费读写配额已达上限，将于次日 00:00 UTC（北京时间 08:00）自动重置',
+            code: 'DO_QUOTA_EXCEEDED',
+            retryAfterSeconds: 60,
+          }, { 'Retry-After': '60' });
+        }
+        if (Number.isInteger(err?.status) && err.status >= 400 && err.status < 600) {
+          return json(err.status, { error: msg || '请求失败' });
+        }
+        console.error('[Worker edge fetch error]', err?.stack || msg);
+        return json(503, { error: '服务暂时不可用，请稍后重试', code: 'DO_UNAVAILABLE' });
       }
-
-      return env.HUB_DO.getByName('global').fetch(request);
     }
 
     return env.ASSETS.fetch(request);

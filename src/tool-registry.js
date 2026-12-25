@@ -768,7 +768,7 @@ export const GROUP_TOOL_DEFINITIONS = [
     },
     execute: ({ hub, group, actor, args }) => {
       const name = readRequiredString(args, ['name'], '文件名', { maxLen: 200 });
-      const base64Data = readRequiredString(args, ['base64Data', 'base64_data'], 'Base64 文件内容', { maxLen: 36 * 1024 * 1024, trim: true });
+      const base64Data = readRequiredString(args, ['base64Data', 'base64_data'], 'Base64 文件内容', { maxLen: 21 * 1024 * 1024, trim: true });
       const mimeType = readOptionalString(args, ['mimeType', 'mime_type'], { maxLen: 120 }) || 'application/octet-stream';
       const requestedTrackId = readOptionalString(args, ['trackId', 'track_id'], { maxLen: 128 }) || null;
       if (!actor.canManageGroup) {
@@ -824,14 +824,26 @@ export const GROUP_TOOL_DEFINITIONS = [
     },
     postExecute: async ({ result, service, groupId, url }) => {
       const { found, includeBase64 } = result;
-      const contents = await service.readAttachment(found);
-      if (contents == null) throw toolError(404, '附件内容不存在');
-      const bytes = contents instanceof Uint8Array ? contents : new Uint8Array(contents);
       const rec = found.record;
       const origin = url?.origin || '';
       const attachmentUrl = `${origin}/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(rec.id)}`;
       const isText = /^text\/|json|xml|javascript/i.test(String(rec.mimeType || ''))
         || /\.(md|txt|json|html|htm|csv|js|ts|py|yml|yaml|log|css)$/i.test(String(rec.name || ''));
+      if (!isText) {
+        if (!includeBase64) {
+          return { attachment: rec, url: attachmentUrl };
+        }
+        if (Number.isFinite(Number(rec.size)) && Number(rec.size) > 512 * 1024) {
+          return {
+            attachment: rec,
+            url: attachmentUrl,
+            base64SkippedReason: '附件超过 512KB，请通过 url 下载读取',
+          };
+        }
+      }
+      const contents = await service.readAttachment(found);
+      if (contents == null) throw toolError(404, '附件内容不存在');
+      const bytes = contents instanceof Uint8Array ? contents : new Uint8Array(contents);
       if (isText) {
         const fullText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
         return {

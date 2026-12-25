@@ -19,11 +19,12 @@ const { spawn, execFileSync } = require('child_process');
 const { createInterface } = require('readline');
 const { StringDecoder } = require('string_decoder');
 
-const BRIDGE_VERSION = '2.5.1';
-const ATTACHMENT_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024;
+const BRIDGE_VERSION = '2.6.0';
+const ATTACHMENT_DOWNLOAD_MAX_BYTES = 15 * 1024 * 1024;
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const AUTO_UPDATE_BACKOFF_MS = [60_000, 300_000, 900_000];
 const AUTO_UPDATE_MAX_FAILURES = 3;
+const SENSITIVE_PATH_SEGMENT_RE = /^(?:\.ssh|\.gnupg|\.git|\.env(?:\..+)?|\.bashrc|\.bash_profile|\.zshrc|\.profile|\.npmrc|\.netrc|authorized_keys|id_rsa|id_ed25519)$/i;
 
 function parseBridgeVersion(value) {
   if (typeof value !== 'string') return null;
@@ -145,6 +146,7 @@ function parseArgs(argv) {
     rpcTool: '',
     rpcJson: '',
     rpcAttachmentId: '',
+    rpcAttachmentIds: [],
     rpcOut: '',
     rpcDeliverableKind: '',
     rpcPurpose: '',
@@ -199,7 +201,11 @@ function parseArgs(argv) {
     else if (k === '--content' && v !== undefined) { out.rpcContent = v; i++; }
     else if (k === '--tool' && v) { out.rpcTool = v.trim(); i++; }
     else if (k === '--json' && v !== undefined) { out.rpcJson = v; i++; }
-    else if ((k === '--attachment' || k === '--attachment-id') && v) { out.rpcAttachmentId = v.trim(); i++; }
+    else if ((k === '--attachment' || k === '--attachment-id') && v) { out.rpcAttachmentId = v.trim(); out.rpcAttachmentIds.push(v.trim()); i++; }
+    else if (k === '--attachment-ids' && v) {
+      for (const part of String(v).split(',').map((s) => s.trim()).filter(Boolean)) out.rpcAttachmentIds.push(part);
+      i++;
+    }
     else if ((k === '--out' || k === '--save-path' || k === '--path') && v !== undefined) { out.rpcOut = v.trim(); i++; }
     else if (k === '--deliverable-kind' && v) { out.rpcDeliverableKind = v.trim().toLowerCase(); i++; }
     else if (k === '--purpose' && v !== undefined) { out.rpcPurpose = v; i++; }
@@ -407,8 +413,65 @@ const SESSION_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const MODEL_PATTERN = /^[a-zA-Z0-9._:/-]{1,128}$/;
 const CODEX_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
-function delayRetry() {
-  return new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
+function computeBackoffMs(attempt, baseMs = 2_000, maxMs = 60_000) {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, (Number(attempt) || 1) - 1)));
+  const jitter = 0.85 + Math.random() * 0.3;
+  return Math.max(500, Math.min(maxMs, Math.round(exp * jitter)));
+}
+
+function sleepAbortable(ms, signal = null) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, waitMs);
+    if (signal) signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+function delayRetry(attempt = 1) {
+  return sleepAbortable(attempt > 1 ? computeBackoffMs(attempt, 2_000, 60_000) : RETRY_DELAY);
+}
+
+function isSafeHubUpdateUrl(hubUrl) {
+  try {
+    const parsed = new URL(String(hubUrl || ''));
+    if (parsed.protocol === 'https:') return true;
+    const host = parsed.hostname.toLowerCase();
+    return parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1');
+  } catch {
+    return false;
+  }
+}
+
+async function fetchExpectedBridgeSha256(hubUrl) {
+  try {
+    const res = await fetch(`${String(hubUrl || '').replace(/\/+$/, '')}/api/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const sha = typeof data?.bridgeSha256 === 'string' ? data.bridgeSha256.trim().toLowerCase() : '';
+    return /^[0-9a-f]{64}$/.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+function isWithinAllowedDir(targetPath, rootDir) {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(targetPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 function hubApiBase(opts) {
@@ -499,6 +562,8 @@ function isAbortLikeError(error) {
 async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
   let warnedAboutOldHub = false;
   let initialFailures = 0;
+  let fastEmptyStreak = 0;
+  let errorStreak = 0;
   for (;;) {
     if (runtime.drainRequested || runtime.pendingReload) {
       return { controlInterrupt: true };
@@ -507,6 +572,7 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
     runtime.waitAbort = ac;
     try {
       const waitTimeoutSec = runtime.listening ? 25 : 1;
+      const waitStartedAt = Date.now();
       const waitHeaders = {
         'X-Bridge-Version': BRIDGE_VERSION,
         'X-Bridge-Platform': opts.platform || 'codex',
@@ -526,7 +592,14 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
         headers: waitHeaders,
       });
       if (STOPPED_STATUSES.has(wait.status) || wait.data?.revoked || wait.data?.dissolved) return null;
+      if (wait.status === 503 && wait.data?.code === 'DO_QUOTA_EXCEEDED') {
+        const pauseSec = Math.max(30, Math.min(300, Number(wait.data?.retryAfterSeconds) || 60));
+        console.error(`[hub-bridge] Hub 免费配额暂达上限，暂停轮询 ${pauseSec}s 后重试。`);
+        await sleepAbortable(pauseSec * 1000, ac.signal);
+        continue;
+      }
       if (!wait.ok) throw new Error('Hub 等待请求失败（HTTP ' + wait.status + '）');
+      errorStreak = 0;
       if (sentAckRequestId && runtime.ackRequestId === sentAckRequestId) {
         runtime.ackRequestId = null;
       }
@@ -587,9 +660,17 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
         if (runtime.drainRequested || runtime.pendingReload) {
           return { controlInterrupt: true };
         }
+        const elapsedMs = Date.now() - waitStartedAt;
+        if (waitTimeoutSec >= 5 && elapsedMs < 1_000) {
+          fastEmptyStreak += 1;
+          await sleepAbortable(computeBackoffMs(fastEmptyStreak, 5_000, 60_000), ac.signal);
+        } else {
+          fastEmptyStreak = 0;
+        }
         continue;
       }
 
+      fastEmptyStreak = 0;
       if (runtime.drainRequested || runtime.pendingReload) {
         return { controlInterrupt: true };
       }
@@ -621,23 +702,26 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
           throw new Error('交接后首轮 /wait 认证失败：' + error.message);
         }
       }
+      errorStreak += 1;
       console.error('[hub-bridge] 等待回合重试：' + error.message);
-      await delayRetry();
+      await sleepAbortable(computeBackoffMs(errorStreak, 2_000, 60_000), ac.signal);
     } finally {
       if (runtime.waitAbort === ac) runtime.waitAbort = null;
     }
   }
 }
 
-async function finishTurn(opts, token, turnId, report = null) {
-  const secrets = [token, process.env.HUB_SESSION_TOKEN];
+async function finishTurn(opts, token, turnId, report = null, { maxRetries = Infinity } = {}) {
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
   const payload = { turnId };
   if (report && typeof report === 'object') {
     if (report.outcome) payload.outcome = report.outcome;
     if (report.errorCode) payload.errorCode = report.errorCode;
     if (report.errorDetail) payload.errorDetail = redactText(report.errorDetail, secrets);
   }
+  let attempt = 0;
   for (;;) {
+    attempt += 1;
     try {
       const finish = await lifecycleRequest(opts, token, '/turns/finish', payload);
       if (STOPPED_STATUSES.has(finish.status)) return false;
@@ -648,8 +732,12 @@ async function finishTurn(opts, token, turnId, report = null) {
       }
       throw new Error('Hub 结束回合失败（HTTP ' + finish.status + '）');
     } catch (error) {
+      if (attempt >= maxRetries) {
+        console.error('[hub-bridge] 结束回合达到重试上限：' + error.message);
+        return false;
+      }
       console.error('[hub-bridge] 结束回合重试：' + error.message);
-      await delayRetry();
+      await delayRetry(attempt);
     }
   }
 }
@@ -835,9 +923,12 @@ function forkCodexSession(opts, bin, sourceSession, secrets = [], timeoutMs = 30
     let stdoutBuf = '';
     let stderrBuf = '';
     let settled = false;
+    const forkEnv = { ...process.env };
+    delete forkEnv.HUB_SESSION_TOKEN;
+    delete forkEnv.HUB_BRIDGE_AUTH;
     const child = spawn(bin, args, {
       cwd: opts.cwd,
-      env: { ...process.env },
+      env: forkEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -919,6 +1010,11 @@ function desktopPipePath(sessionId) {
   return path.join(os.tmpdir(), `atelier-hub-desktop-${clean}.sock`);
 }
 
+function desktopRpcSecretPath(sessionId) {
+  const clean = String(sessionId || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+  return path.join(os.tmpdir(), `atelier-hub-desktop-${clean}.secret`);
+}
+
 function readAllStdinUtf8(maxBytes = 512 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -948,13 +1044,19 @@ async function runDesktopRpcClient(opts) {
     throw new Error('Hub connection belongs to a different Codex conversation');
   }
   const action = String(opts.rpcAction || 'status').trim().toLowerCase();
+  let rpcSecret = '';
+  try {
+    rpcSecret = fs.readFileSync(desktopRpcSecretPath(sessionId), 'utf8').trim();
+  } catch { /* fallback if connecting to older bridge */ }
   const payload = {
     action,
+    ...(rpcSecret ? { rpcSecret } : {}),
     sourceMessageId: Number.isSafeInteger(opts.rpcSource) && opts.rpcSource >= 0 ? opts.rpcSource : 0,
     type: opts.rpcType || 'chat',
     content: opts.rpcContent || '',
     tool: opts.rpcTool || '',
     attachmentId: opts.rpcAttachmentId || '',
+    ...(Array.isArray(opts.rpcAttachmentIds) && opts.rpcAttachmentIds.length > 0 ? { attachmentIds: opts.rpcAttachmentIds } : {}),
     savePath: opts.rpcOut || '',
     deliverableKind: opts.rpcDeliverableKind || '',
     purpose: opts.rpcPurpose || '',
@@ -1043,7 +1145,7 @@ function buildDesktopWakePrompt(opts, turn) {
     '按顺序用下方单文件桌面管道命令与 Hub 交互（凭证保存在桥接内存中，禁止读取或输出凭证）：',
     `1. 读取最新上下文、主线规则与可用工具：${rpcBase} --action read --source ${src}`,
     `2. 只要处理/读文件/思考超过 5 秒，务必先声明任务并每隔 10~15 秒推送实时进度（否则群友以为你卡死）：${rpcBase} --action task --source ${src} --content "一句话任务"；推过程动态/草稿预览：${rpcBase} --action activity --phase thinking|tool|streaming --text "正在读取第1篇PDF..." --preview "阶段草稿"`,
-    `3. 下载群内附件到本地文件（最大 50 MB，自动落盘返回本地路径、字节数与 SHA-256，不撑爆上下文）：${rpcBase} --action download --attachment <附件ID> [--out <保存路径>]（调 hub_read_attachment 读取二进制或 >512 KiB 附件时也会自动落盘并返回 localPath）`,
+    `3. 下载群内附件到本地文件（最大 15 MB，流式落盘返回本地路径、字节数与 SHA-256，不撑爆上下文）：${rpcBase} --action download --attachment <附件ID> [--out <保存路径>]（调 hub_read_attachment 读取二进制或 >512 KiB 附件时也会自动落盘并返回 localPath）`,
     `4. 向群里回复或交成果：${rpcBase} --action reply --source ${src} --type chat --content "回复内容"（长文/多行中文可加 --stdin；交交付物用 --type deliverable --deliverable-kind process|final --purpose "目的"；调用任意工具用 --action tool --tool <工具名> --source ${src} --stdin）`,
     `5. 看到真实群消息编号后立刻结束本轮并恢复监听：${rpcBase} --action finish --source ${src}`,
     '',
@@ -1084,9 +1186,12 @@ function runCodexDesktopQueue(opts, bin, wakePrompt, secrets = [], timeoutMs = 2
     let stderrBuf = '';
     let settled = false;
     console.log(`[hub-bridge] queueing wake into Codex desktop thread ${opts.session} via: ${bin} queue`);
+    const queueEnv = { ...process.env };
+    delete queueEnv.HUB_SESSION_TOKEN;
+    delete queueEnv.HUB_BRIDGE_AUTH;
     const child = spawn(bin, args, {
       cwd: opts.cwd,
-      env: { ...process.env },
+      env: queueEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -1135,10 +1240,25 @@ function runCodexDesktopQueue(opts, bin, wakePrompt, secrets = [], timeoutMs = 2
 
 async function startDesktopRpcServer(opts, token, runtime) {
   const pipePath = desktopPipePath(opts.session);
+  const secretPath = desktopRpcSecretPath(opts.session);
+  const rpcSecret = crypto.randomBytes(32).toString('hex');
+  const rpcSecretBuf = Buffer.from(rpcSecret, 'utf8');
   const base = hubApiBase(opts);
-  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
+  const secrets = [token, rpcSecret, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
   if (process.platform !== 'win32') {
     try { fs.rmSync(pipePath, { force: true }); } catch { /* ignore */ }
+  }
+  fs.writeFileSync(secretPath, rpcSecret, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(secretPath, 0o600); } catch { /* ignore */ }
+  }
+  let rpcQueue = Promise.resolve();
+
+  function verifyRpcSecret(candidate) {
+    if (typeof candidate !== 'string' || !candidate) return false;
+    const candBuf = Buffer.from(candidate, 'utf8');
+    if (candBuf.length !== rpcSecretBuf.length) return false;
+    return crypto.timingSafeEqual(candBuf, rpcSecretBuf);
   }
 
   async function hubReq(suffix, { method, body, turnId } = {}) {
@@ -1195,18 +1315,32 @@ async function startDesktopRpcServer(opts, token, runtime) {
     }
     const defaultFileName = safeName.startsWith(safeId) ? safeName : `${safeId}_${safeName}`;
 
+    const baseDir = opts.attachmentDir
+      ? path.resolve(opts.attachmentDir)
+      : path.join(path.dirname(path.resolve(process.argv[1] || __filename)), 'downloads');
+
     if (requestedPath && String(requestedPath).trim()) {
       const raw = String(requestedPath).trim();
       const resolved = path.resolve(raw);
       const looksLikeDir = /[\\/]$/.test(raw) || (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory());
       const finalPath = looksLikeDir ? path.join(resolved, defaultFileName) : resolved;
+      const parts = finalPath.split(/[\\/]+/).filter(Boolean);
+      if (parts.some((seg) => SENSITIVE_PATH_SEGMENT_RE.test(seg))) {
+        throw new Error('拒绝写入敏感目录或配置文件路径');
+      }
+      const home = path.resolve(os.homedir());
+      const cwd = path.resolve(opts.cwd || process.cwd());
+      const allowedRoots = [baseDir, os.tmpdir()];
+      if (cwd !== home && isWithinAllowedDir(cwd, path.parse(cwd).root)) {
+        allowedRoots.push(cwd);
+      }
+      if (!allowedRoots.some((root) => isWithinAllowedDir(finalPath, root))) {
+        throw new Error('拒绝写入越界路径：--out 必须位于附件目录、临时目录或当前工作目录内');
+      }
       await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
       return finalPath;
     }
 
-    const baseDir = opts.attachmentDir
-      ? path.resolve(opts.attachmentDir)
-      : path.join(path.dirname(path.resolve(process.argv[1] || __filename)), 'downloads');
     const groupDir = path.join(baseDir, sanitizeAttachmentPart(opts.group, 'group'));
     await fs.promises.mkdir(groupDir, { recursive: true });
     return path.join(groupDir, defaultFileName);
@@ -1215,6 +1349,10 @@ async function startDesktopRpcServer(opts, token, runtime) {
   async function downloadDesktopAttachment(attachmentId, requestedSavePath = '', metaHint = null) {
     const cleanId = String(attachmentId || '').trim();
     if (!/^[a-z0-9_-]{1,128}$/i.test(cleanId)) throw new Error('附件 ID 格式无效');
+    // Validate requested save path BEFORE any network fetch so path traversal fails immediately.
+    if (requestedSavePath && String(requestedSavePath).trim()) {
+      await resolveDesktopAttachmentPath(cleanId, metaHint?.name || '', metaHint?.mimeType || 'application/octet-stream', requestedSavePath);
+    }
 
     let rec = metaHint && typeof metaHint === 'object' ? metaHint : null;
     if (!rec || !rec.name) {
@@ -1248,44 +1386,62 @@ async function startDesktopRpcServer(opts, token, runtime) {
       throw new Error(`附件大小（${contentLen} 字节）超出 ${Math.round(ATTACHMENT_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB 限额`);
     }
 
+    const localPath = await resolveDesktopAttachmentPath(cleanId, rec?.name || '', mediaType, requestedSavePath);
+    const tmpPath = `${localPath}.${process.pid}.${Date.now()}.part`;
     const hash = crypto.createHash('sha256');
-    const chunks = [];
     let size = 0;
-    const reader = response.body?.getReader?.();
-    if (reader) {
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const bufChunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-          size += bufChunk.length;
-          if (size > ATTACHMENT_DOWNLOAD_MAX_BYTES) {
-            await reader.cancel().catch(() => {});
-            throw new Error(`附件超出 ${Math.round(ATTACHMENT_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB 限额`);
-          }
-          hash.update(bufChunk);
-          chunks.push(bufChunk);
-        }
-      } finally {
-        reader.releaseLock();
-      }
-    } else {
-      const buf = Buffer.from(await response.arrayBuffer());
-      if (buf.length > ATTACHMENT_DOWNLOAD_MAX_BYTES) {
-        throw new Error(`附件超出 ${Math.round(ATTACHMENT_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB 限额`);
-      }
-      size = buf.length;
-      hash.update(buf);
-      chunks.push(buf);
-    }
+    const out = fs.createWriteStream(tmpPath);
+    const writeChunk = (buf) => new Promise((resolve, reject) => {
+      if (out.write(buf)) resolve();
+      else out.once('drain', resolve);
+      out.once('error', reject);
+    });
 
-    if (Number.isSafeInteger(rec?.size) && rec.size > 0 && rec.size !== size) {
-      throw new Error(`下载大小（${size}）与附件记录（${rec.size}）不一致`);
+    try {
+      const reader = response.body?.getReader?.();
+      if (reader) {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const bufChunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            size += bufChunk.length;
+            if (size > ATTACHMENT_DOWNLOAD_MAX_BYTES) {
+              await reader.cancel().catch(() => {});
+              throw new Error(`附件超出 ${Math.round(ATTACHMENT_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB 限额`);
+            }
+            hash.update(bufChunk);
+            await writeChunk(bufChunk);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } else {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.length > ATTACHMENT_DOWNLOAD_MAX_BYTES) {
+          throw new Error(`附件超出 ${Math.round(ATTACHMENT_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB 限额`);
+        }
+        size = buf.length;
+        hash.update(buf);
+        await writeChunk(buf);
+      }
+
+      if (Number.isSafeInteger(rec?.size) && rec.size > 0 && rec.size !== size) {
+        throw new Error(`下载大小（${size}）与附件记录（${rec.size}）不一致`);
+      }
+
+      await new Promise((resolve, reject) => {
+        out.once('error', reject);
+        out.end(resolve);
+      });
+      await fs.promises.rename(tmpPath, localPath);
+    } catch (err) {
+      try { out.destroy(); } catch { /* ignore */ }
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      throw err;
     }
 
     const sha256 = hash.digest('hex');
-    const localPath = await resolveDesktopAttachmentPath(cleanId, rec?.name || '', mediaType, requestedSavePath);
-    await fs.promises.writeFile(localPath, Buffer.concat(chunks, size));
     return {
       ok: true,
       attachmentId: cleanId,
@@ -1354,7 +1510,13 @@ async function startDesktopRpcServer(opts, token, runtime) {
         trackId: m.trackId || null,
         replyToId: m.replyTo?.id || null,
         content: redactText(m.content || '', secrets),
-        attachments: (m.attachments || []).map((a) => ({ id: a.id, name: a.name, isImage: Boolean(a.isImage) })),
+        attachments: (m.attachments || []).map((a) => ({
+          id: a.id,
+          name: a.name,
+          mimeType: a.mimeType || 'application/octet-stream',
+          size: Number.isFinite(Number(a.size)) ? Number(a.size) : null,
+          isImage: Boolean(a.isImage),
+        })),
       }));
       if (msgs.length) {
         const maxId = Math.max(...msgs.map((m) => Number(m.id || 0)));
@@ -1393,7 +1555,11 @@ async function startDesktopRpcServer(opts, token, runtime) {
       const turn = resolveTurn(source);
       markTurnStarted(turn);
       const content = String(cmd.content || '').trim();
-      if (!content) throw new Error('回复内容不能为空');
+      const rawAttIds = Array.isArray(cmd.attachmentIds)
+        ? cmd.attachmentIds
+        : (Array.isArray(cmd.body?.attachmentIds) ? cmd.body.attachmentIds : []);
+      const attachmentIds = rawAttIds.filter((id) => typeof id === 'string' && /^[a-z0-9_-]{1,128}$/i.test(id));
+      if (!content && attachmentIds.length === 0) throw new Error('回复内容或附件不能为空');
       const type = ['chat', 'deliverable', 'review_pass', 'review_reject', 'blocker'].includes(cmd.type) ? cmd.type : 'chat';
       const replyToId = source > 0 ? source : (turn.sourceMessageId || null);
       const trackId = turn.trackId || runtime.self?.trackId || null;
@@ -1406,6 +1572,7 @@ async function startDesktopRpcServer(opts, token, runtime) {
             purpose: String(cmd.purpose || '桌面会话阶段交付').trim(),
             content,
             replyToId,
+            ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
           },
           turnId: turn.turnId,
         });
@@ -1416,6 +1583,7 @@ async function startDesktopRpcServer(opts, token, runtime) {
             type,
             replyToId,
             content,
+            ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
             ...(cmd.contentFormat
               ? { contentFormat: cmd.contentFormat }
               : (type === 'chat' ? {} : { contentFormat: 'markdown' })),
@@ -1491,9 +1659,9 @@ async function startDesktopRpcServer(opts, token, runtime) {
       if (turn) markTurnStarted(turn);
       const rawBody = cmd.body && typeof cmd.body === 'object' ? cmd.body : {};
       const phase = String(cmd.phase || rawBody.phase || 'thinking').trim().toLowerCase();
-      const text = String(cmd.text || rawBody.text || cmd.content || '').trim();
-      const toolName = String(cmd.toolName || rawBody.toolName || rawBody.tool || '').trim() || null;
-      const preview = String(cmd.preview || rawBody.preview || '').trim();
+      const text = redactText(String(cmd.text || rawBody.text || cmd.content || '').trim(), secrets);
+      const toolName = redactText(String(cmd.toolName || rawBody.toolName || rawBody.tool || '').trim(), secrets) || null;
+      const preview = redactText(String(cmd.preview || rawBody.preview || '').trim(), secrets);
       const res = await hubReq('/activity', {
         body: {
           trackId: turn?.trackId || runtime.self?.trackId || null,
@@ -1510,7 +1678,7 @@ async function startDesktopRpcServer(opts, token, runtime) {
     if (action === 'finish') {
       const turn = resolveTurn(source);
       markTurnStarted(turn);
-      const ok = await finishTurn(opts, token, turn.turnId, { outcome: 'completed' });
+      const ok = await finishTurn(opts, token, turn.turnId, { outcome: 'completed' }, { maxRetries: 3 });
       if (!ok) throw new Error('Hub 未能释放该轮次');
       turn.finished = true;
       if (typeof turn.done === 'function') turn.done();
@@ -1539,7 +1707,15 @@ async function startDesktopRpcServer(opts, token, runtime) {
       let response;
       try {
         const parsed = JSON.parse(line);
-        response = await handleRpc(parsed);
+        if (!verifyRpcSecret(parsed?.rpcSecret)) {
+          response = { ok: false, error: '桌面管道鉴权失败：缺少或无效的本机秘钥' };
+        } else {
+          response = await new Promise((resolve, reject) => {
+            rpcQueue = rpcQueue
+              .then(() => handleRpc(parsed))
+              .then(resolve, reject);
+          });
+        }
       } catch (err) {
         response = { ok: false, error: redactText(err.message || '桌面管道处理失败', secrets) };
       }
@@ -1562,8 +1738,10 @@ async function startDesktopRpcServer(opts, token, runtime) {
 
   return {
     pipePath,
+    secretPath,
     close() {
       try { server.close(); } catch { /* ignore */ }
+      try { fs.rmSync(secretPath, { force: true }); } catch { /* ignore */ }
       if (process.platform !== 'win32') {
         try { fs.rmSync(pipePath, { force: true }); } catch { /* ignore */ }
       }
@@ -1664,6 +1842,7 @@ function stripAnsi(str) {
 
 function reportActivity(opts, token, payload = {}) {
   if (!token || !opts?.hub || !opts?.group) return Promise.resolve(false);
+  const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
   const url = `${hubApiBase(opts)}/activity`;
   return fetch(url, {
     method: 'POST',
@@ -1675,9 +1854,9 @@ function reportActivity(opts, token, payload = {}) {
     body: JSON.stringify({
       trackId: payload.trackId || null,
       phase: payload.phase || 'thinking',
-      text: payload.text || '',
-      toolName: payload.toolName || null,
-      preview: payload.preview || '',
+      text: redactText(payload.text || '', secrets),
+      toolName: payload.toolName ? redactText(payload.toolName, secrets) : null,
+      preview: redactText(payload.preview || '', secrets),
     }),
     redirect: 'error',
     signal: AbortSignal.timeout(3_000),
@@ -1694,13 +1873,16 @@ function createActivityStreamReporter(opts, token, { trackId = null, sourceMessa
   let latestTool = null;
   let dirty = false;
 
-  const THROTTLE_MS = 600;
+  const THROTTLE_MS = 2_500;
+  const PHASE_TRANSITION_MIN_MS = 250;
+  let lastSentPhase = '';
   const TOOL_LINE_RE = /^(?:exec|bash|sh|powershell|pwsh|cmd|node|npm|npx|python|pytest|git|rg|grep|read|edit|write|patch|search|running|tool|calling)\b[:\s-]*(.*)$/i;
 
   const sendNow = () => {
     if (closed || !token) return;
     dirty = false;
     lastSentAt = Date.now();
+    lastSentPhase = latestPhase;
     void reportActivity(opts, token, {
       trackId,
       phase: latestPhase,
@@ -1714,7 +1896,8 @@ function createActivityStreamReporter(opts, token, { trackId = null, sourceMessa
     if (closed || !token) return;
     dirty = true;
     const elapsed = Date.now() - lastSentAt;
-    if (elapsed >= THROTTLE_MS) {
+    const minWait = latestPhase !== lastSentPhase ? PHASE_TRANSITION_MIN_MS : THROTTLE_MS;
+    if (elapsed >= minWait) {
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
       sendNow();
       return;
@@ -1723,7 +1906,7 @@ function createActivityStreamReporter(opts, token, { trackId = null, sourceMessa
       flushTimer = setTimeout(() => {
         flushTimer = null;
         if (dirty && !closed) sendNow();
-      }, Math.max(80, THROTTLE_MS - elapsed));
+      }, Math.max(80, minWait - elapsed));
       flushTimer.unref?.();
     }
   };
@@ -2460,20 +2643,32 @@ async function performSelfReload(opts, token, runtime, request = {}) {
 
   try {
     if (request.fromHub) {
+      if (!isSafeHubUpdateUrl(opts.hub)) {
+        return { reloaded: false, reason: '拒绝通过非 HTTPS 地址执行远端自动热更（仅允许 https:// 或本机 loopback）' };
+      }
       const verTag = encodeURIComponent(request.targetVersion || 'latest');
       const downloadUrl = `${opts.hub}/hub-bridge.js?v=${verTag}&_=${Date.now()}`;
-      const res = await fetch(downloadUrl, {
-        method: 'GET',
-        headers: { 'Cache-Control': 'no-cache' },
-        redirect: 'error',
-        signal: AbortSignal.timeout(20_000),
-      });
+      const [res, expectedSha] = await Promise.all([
+        fetch(downloadUrl, {
+          method: 'GET',
+          headers: { 'Cache-Control': 'no-cache' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(12_000),
+        }),
+        fetchExpectedBridgeSha256(opts.hub),
+      ]);
       if (!res.ok) {
         return { reloaded: false, reason: `拉取新版脚本失败（HTTP ${res.status}）` };
       }
       const scriptText = await res.text();
       if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
         return { reloaded: false, reason: '下载的远端脚本内容无效，已取消热更新' };
+      }
+      if (expectedSha) {
+        const actualSha = crypto.createHash('sha256').update(scriptText, 'utf8').digest('hex');
+        if (actualSha !== expectedSha) {
+          return { reloaded: false, reason: '新版桥接脚本 SHA-256 校验不匹配，已拒绝热更新' };
+        }
       }
       const downloadedVersion = extractBridgeVersion(scriptText);
       if (request.mode === 'auto' && !request.force) {
@@ -2631,6 +2826,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   let activeWorker = null;
   let lastMemberId = null;
   let lastWorkerVersion = BRIDGE_VERSION;
+  const handledRequestIds = new Set();
   let shuttingDown = false;
   let reloading = false;
   let resolveInitialReady;
@@ -2870,6 +3066,9 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         ...(handoverExtra.ackRequestId ? { ackRequestId: handoverExtra.ackRequestId } : {}),
         ...(handoverExtra.previousVersion ? { previousVersion: handoverExtra.previousVersion } : {}),
         ...(handoverExtra.skipAutoVersion ? { skipAutoVersion: handoverExtra.skipAutoVersion } : {}),
+        ...(Array.isArray(handoverExtra.handledRequestIds) && handoverExtra.handledRequestIds.length > 0
+          ? { handledRequestIds: handoverExtra.handledRequestIds }
+          : {}),
       }) + '\n');
     } catch (err) {
       if (!exited) worker.kill();
@@ -2959,15 +3158,23 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     };
 
     try {
+      if (req.requestId) handledRequestIds.add(req.requestId);
       if (req.fromHub) {
+        if (!isSafeHubUpdateUrl(opts.hub)) {
+          await failBeforeDrain('拒绝通过非 HTTPS 地址执行远端自动热更（仅允许 https:// 或本机 loopback）');
+          return;
+        }
         const verTag = encodeURIComponent(req.targetVersion || 'latest');
         const downloadUrl = `${opts.hub}/hub-bridge.js?v=${verTag}&_=${Date.now()}`;
-        const res = await fetch(downloadUrl, {
-          method: 'GET',
-          headers: { 'Cache-Control': 'no-cache' },
-          redirect: 'error',
-          signal: AbortSignal.timeout(20_000),
-        });
+        const [res, expectedSha] = await Promise.all([
+          fetch(downloadUrl, {
+            method: 'GET',
+            headers: { 'Cache-Control': 'no-cache' },
+            redirect: 'error',
+            signal: AbortSignal.timeout(12_000),
+          }),
+          fetchExpectedBridgeSha256(opts.hub),
+        ]);
         if (!res.ok) {
           await failBeforeDrain(`拉取新版脚本失败（HTTP ${res.status}）`);
           return;
@@ -2976,6 +3183,13 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         if (!scriptText || scriptText.length < 200 || !scriptText.includes('waitForTurn')) {
           await failBeforeDrain('下载的远端脚本内容无效，已取消热更新');
           return;
+        }
+        if (expectedSha) {
+          const actualSha = crypto.createHash('sha256').update(scriptText, 'utf8').digest('hex');
+          if (actualSha !== expectedSha) {
+            await failBeforeDrain('新版桥接脚本 SHA-256 校验不匹配，已拒绝热更新');
+            return;
+          }
         }
         const downloadedVersion = extractBridgeVersion(scriptText);
         if (req.mode === 'auto' && !req.force) {
@@ -2994,6 +3208,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
           return;
         }
         candidateSource = scriptText;
+        stopWatcher();
         if (fs.existsSync(targetScript)) {
           backupPath = `${targetScript}.bak.${process.pid}.${Date.now()}`;
           fs.copyFileSync(targetScript, backupPath);
@@ -3023,6 +3238,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       const next = await spawnWorker(targetScript, drainedSinceId, {
         ackRequestId: req.requestId || null,
         previousVersion: lastWorkerVersion || BRIDGE_VERSION,
+        handledRequestIds: [...handledRequestIds],
       });
       if (next.ok) {
         if (backupPath) {
@@ -3077,6 +3293,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
           rollbackSnapshotPath = snapPath;
           rollback = await spawnWorker(snapPath, drainedSinceId, {
             skipAutoVersion: req.mode === 'auto' ? (req.targetVersion || null) : null,
+            handledRequestIds: [...handledRequestIds],
           });
         } catch (err) {
           rollback = { ok: false, reason: redactText(err.message || '写入回退快照失败', secrets) };
@@ -3096,6 +3313,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         activeWorker = rollback.worker;
         reloading = false;
         attachUnexpectedExitHandler(activeWorker);
+        startWatcher(currentScript);
         console.error('[hub-bridge] 热更新失败，已使用上一份已验证程序回退并继续监听：' + next.reason);
         emitSup({
           event: 'bridge_reload_failed',
@@ -3299,6 +3517,7 @@ async function main() {
   let handoverAckRequestId = null;
   let handoverPreviousVersion = null;
   let handoverSkipAutoVersion = null;
+  let handoverHandledRequestIds = [];
 
   if (opts.handoverIpc) {
     const payload = await readHandoverFromIpc(10_000);
@@ -3309,6 +3528,7 @@ async function main() {
     if (typeof payload.ackRequestId === 'string' && payload.ackRequestId) handoverAckRequestId = payload.ackRequestId;
     if (typeof payload.previousVersion === 'string' && payload.previousVersion) handoverPreviousVersion = payload.previousVersion;
     if (typeof payload.skipAutoVersion === 'string' && payload.skipAutoVersion) handoverSkipAutoVersion = payload.skipAutoVersion;
+    if (Array.isArray(payload.handledRequestIds)) handoverHandledRequestIds = payload.handledRequestIds.filter((s) => typeof s === 'string' && s);
   } else if (opts.handoverStdin && !opts.stdioControl) {
     stdinBroker = createStdinLineBroker();
     const firstLine = await stdinBroker.readFirstLine(10_000);
@@ -3325,6 +3545,7 @@ async function main() {
     if (typeof payload.ackRequestId === 'string' && payload.ackRequestId) handoverAckRequestId = payload.ackRequestId;
     if (typeof payload.previousVersion === 'string' && payload.previousVersion) handoverPreviousVersion = payload.previousVersion;
     if (typeof payload.skipAutoVersion === 'string' && payload.skipAutoVersion) handoverSkipAutoVersion = payload.skipAutoVersion;
+    if (Array.isArray(payload.handledRequestIds)) handoverHandledRequestIds = payload.handledRequestIds.filter((s) => typeof s === 'string' && s);
   } else if ((opts.lifecycleStdin || opts.supervise) && !opts.stdioControl) {
     stdinBroker = createStdinLineBroker();
   }
@@ -3360,7 +3581,10 @@ async function main() {
     skipAutoVersion: handoverSkipAutoVersion,
     autoFailCount: handoverSkipAutoVersion ? AUTO_UPDATE_MAX_FAILURES : 0,
     autoNextRetryAt: 0,
-    handledRequestIds: new Set(handoverAckRequestId ? [handoverAckRequestId] : []),
+    handledRequestIds: new Set([
+      ...(handoverAckRequestId ? [handoverAckRequestId] : []),
+      ...handoverHandledRequestIds,
+    ]),
     supervisorReloadWaiter: null,
   };
   const usesCustomWake = Boolean(opts.wakeCmd);
@@ -3590,7 +3814,7 @@ async function main() {
               const timer = setTimeout(() => {
                 if (runtime.supervisorReloadWaiter === done) runtime.supervisorReloadWaiter = null;
                 resolve({ timeout: true });
-              }, (opts.reloadTimeoutMs || 15_000) + 5_000);
+              }, (opts.reloadTimeoutMs || 15_000) + 15_000);
               const done = (outcome) => {
                 clearTimeout(timer);
                 resolve(outcome);
