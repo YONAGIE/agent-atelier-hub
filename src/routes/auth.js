@@ -219,7 +219,7 @@ export function createAuthRoutes() {
       existingAccountId: acc.accountId,
     });
     const groupInfo = await service.run((hub) => {
-      const g = hub.getGroup(out.groupId);
+      const g = hub.getGroupCoreReadOnly(out.groupId);
       return {
         groupName: g?.meta?.name || out.groupId,
         tracks: (g?.state?.tracks || []).map((t) => ({ id: t.id, title: t.title })),

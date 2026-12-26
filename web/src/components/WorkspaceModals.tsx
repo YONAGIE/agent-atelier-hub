@@ -133,6 +133,7 @@ export interface WorkspaceModalsProps {
   onGroupCreated: (created: GroupDetail) => Promise<void>;
   onGroupDeletedEmpty: () => void;
   onRefreshGroups: () => Promise<GroupSummary[]>;
+  onRestore: () => void;
   onRefreshActiveGroup: (groupId: string) => Promise<void>;
   onRefreshInvites: (groupId: string, canManage: boolean) => Promise<void>;
   onToast: PushToastFn;
@@ -303,7 +304,8 @@ export function WorkspaceModals(p: WorkspaceModalsProps) {
               const me = await api.me();
               p.onSetAuthMeta(me);
             }}
-            onRefreshGroups={async () => {
+            onRefreshGroups={async (restored) => {
+              if (restored) p.onRestore();
               await p.onRefreshGroups();
               if (p.activeGroupId) await p.onRefreshActiveGroup(p.activeGroupId);
             }}

@@ -454,6 +454,7 @@ async function startDesktopRpcServer(opts, token, runtime) {
   function resolveTurn(source) {
     const t = runtime.desktopTurn;
     if (!t || t.finished) throw new Error('当前没有进行中的桌面工作轮次');
+    if (t.retryFinishAt) throw new Error('Hub 配额已用尽，桥接正在等待重置后重试释放轮次。');
     if (source && t.sourceMessageId && Number(source) !== Number(t.sourceMessageId)) {
       throw new Error(`源消息 #${source} 与当前活跃轮次 #${t.sourceMessageId} 不匹配`);
     }
@@ -514,10 +515,8 @@ async function startDesktopRpcServer(opts, token, runtime) {
           isImage: Boolean(a.isImage),
         })),
       }));
-      if (msgs.length) {
-        const maxId = Math.max(...msgs.map((m) => Number(m.id || 0)));
-        if (maxId > (runtime.sinceId || 0)) runtime.sinceId = maxId;
-      }
+      // Reading context does not claim later messages. Only the listener
+      // may advance its cursor after /wait or /turns/claim.
       if (turn) markTurnStarted(turn);
       return {
         ok: true,
@@ -590,7 +589,6 @@ async function startDesktopRpcServer(opts, token, runtime) {
       const messageId = res.message?.id ?? res.result?.message?.id ?? null;
       if (Number.isSafeInteger(messageId)) {
         turn.reportId = messageId;
-        if (messageId > (runtime.sinceId || 0)) runtime.sinceId = messageId;
       }
       return { ok: true, messageId, deduplicated: Boolean(res.deduplicated || res.result?.deduplicated) };
     }
@@ -674,7 +672,17 @@ async function startDesktopRpcServer(opts, token, runtime) {
     if (action === 'finish') {
       const turn = resolveTurn(source);
       markTurnStarted(turn);
-      const ok = await finishTurn(opts, token, turn.turnId, { outcome: 'completed' }, { maxRetries: 3 });
+      const ok = await finishTurn(opts, token, turn.turnId, { outcome: 'completed' }, {
+        maxRetries: 3,
+        // Return to the short-lived RPC promptly. The resident listener owns
+        // the retry and must not misclassify a quota pause as a work timeout.
+        deferOnQuota(ms) { turn.retryFinishAt = Date.now() + ms; },
+      });
+      if (turn.retryFinishAt) {
+        turn.done();
+        return { ok: false, released: false, retryAt: new Date(turn.retryFinishAt).toISOString(),
+          error: 'Hub 配额已用尽，桥接会在重置后自动重试释放轮次。' };
+      }
       if (!ok) throw new Error('Hub 未能释放该轮次');
       turn.finished = true;
       if (typeof turn.done === 'function') turn.done();
@@ -798,6 +806,10 @@ async function runCodexDesktopTurn(opts, bin, turn, runtime, secrets, token = ''
     }, 25 * 60_000);
 
     await completion;
+    if (current.retryFinishAt) {
+      await sleepAbortable(current.retryFinishAt - Date.now());
+      return { finishedByRpc: false, wakeReport: { outcome: 'completed', errorCode: null, errorDetail: null } };
+    }
     if (current.finished) {
       return {
         finishedByRpc: true,

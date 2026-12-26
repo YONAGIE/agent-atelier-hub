@@ -211,10 +211,16 @@ export const GROUP_TOOL_DEFINITIONS = [
       const liveMembers = service?.overlayHumanPresence
         ? service.overlayHumanPresence(group.meta.id, group.members)
         : group.members;
-      const openBlockers = group.messages.filter(
+      const deliveryCounts = group.state?.messageStats?.deliveryCounts;
+      const needsTimeline = includeTimeline || !deliveryCounts;
+      const contextGroup = { ...group, messages: needsTimeline
+        ? hub.getGroupTimelineMessages(group.meta.id)
+        : hub.getGroupOpenBlockers(group.meta.id) };
+      const openBlockers = contextGroup.messages.filter(
         (m) => m.type === 'blocker' && m.blockerStatus === 'open' && (!trackId || !m.trackId || m.trackId === trackId),
       );
-      const overview = hub.buildGroupOverview(group, liveMembers);
+      const overview = hub.buildGroupOverview(contextGroup, liveMembers);
+      if (!needsTimeline) Object.assign(overview.counts, deliveryCounts);
       const ownTurn = actor.scopedSession ? group.state.agentTurns?.[actor.memberId] : null;
       return {
         result: {
@@ -223,7 +229,7 @@ export const GROUP_TOOL_DEFINITIONS = [
           overview: includeTimeline ? overview : { ...overview, timeline: undefined },
           openBlockers,
           stateSummary: hub.buildStateSummaryText(group.meta, group.state, liveMembers, openBlockers, trackId),
-          agentContext: hub.getAgentContext(group, actor.memberId),
+          agentContext: hub.getAgentContext(contextGroup, actor.memberId),
           ...(ownTurn?.active ? {
             activeTurn: { turnId: ownTurn.turnId, sourceMessageId: ownTurn.sourceMessageId, startedAt: ownTurn.startedAt },
           } : {}),
@@ -715,7 +721,7 @@ export const GROUP_TOOL_DEFINITIONS = [
         turnId: actor.turnId,
       });
       return {
-        result: { track, state: hub.publicState(hub.getGroup(group.meta.id).state) },
+        result: { track, state: hub.publicState(hub.getGroupCoreReadOnly(group.meta.id).state) },
         changed: { groupId: group.meta.id, kind: 'track_updated' },
       };
     },

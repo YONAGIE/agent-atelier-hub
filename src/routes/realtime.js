@@ -2,12 +2,29 @@ import { Hono } from 'hono';
 import {
   RouteError,
   authenticateRealtimeRequest,
+  digest,
+  hex,
+  json,
   readId,
   resolveAuthContext,
+  sessionTokenFrom,
 } from '../http/helpers.js';
 
 export function createRealtimeRoutes() {
   const app = new Hono();
+
+  // A client that cannot set headers on the WebSocket handshake can trade its
+  // scoped credential for one short-lived, room-bound, notification-only ticket.
+  app.post('/api/groups/:groupId/ws-ticket', async (c) => {
+    const { service } = c.env;
+    if (typeof service.issueWakeTicket !== 'function') throw new RouteError(501, '当前运行时不支持休眠通知');
+    const groupId = readId(c.req.param('groupId'));
+    const token = sessionTokenFrom(c.req.raw);
+    if (!token) throw new RouteError(401, '请使用单会话凭证');
+    const result = await service.issueWakeTicket(groupId, hex(await digest(token)));
+    if (!result) throw new RouteError(403, '该会话不能订阅此群');
+    return json(200, result);
+  });
 
   app.get('/api/events', async (c) => {
     const request = c.req.raw;

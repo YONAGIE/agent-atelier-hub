@@ -17,6 +17,11 @@ interface CachedGroupEntry {
 
 class HubGroupCache {
   private namespace = 'default';
+  private epoch = 0;
+
+  get generation() {
+    return this.epoch;
+  }
   private memGroups = new Map<string, GroupDetail>();
   private memGroupList: GroupSummary[] | null = null;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
@@ -24,6 +29,7 @@ class HubGroupCache {
   setNamespace(ns: string) {
     const clean = String(ns || 'default');
     if (this.namespace !== clean) {
+      this.epoch++;
       this.namespace = clean;
       this.memGroups.clear();
       this.memGroupList = null;
@@ -156,8 +162,9 @@ class HubGroupCache {
   async loadGroupFromIdb(key: string): Promise<GroupDetail | null> {
     const mem = this.getGroupMem(key);
     if (mem) return mem;
+    const epoch = this.epoch;
     const entry = await this.idbGet<CachedGroupEntry>(this.nsKey(`group:${key}`));
-    if (!entry?.detail?.meta?.id) return null;
+    if (epoch !== this.epoch || !entry?.detail?.meta?.id) return null;
     // Hydrate L1 only if still absent
     if (!this.memGroups.has(key)) {
       this.memGroups.set(key, entry.detail);
@@ -180,13 +187,15 @@ class HubGroupCache {
 
   async loadGroupListFromIdb(): Promise<GroupSummary[] | null> {
     if (this.memGroupList) return this.memGroupList;
+    const epoch = this.epoch;
     const entry = await this.idbGet<CachedGroupList>(this.nsKey('groups_list'));
-    if (!entry?.groups || !Array.isArray(entry.groups)) return null;
+    if (epoch !== this.epoch || !entry?.groups || !Array.isArray(entry.groups)) return null;
     if (!this.memGroupList) this.memGroupList = entry.groups;
     return entry.groups;
   }
 
   async clearAll(): Promise<void> {
+    this.epoch++;
     this.memGroups.clear();
     this.memGroupList = null;
     const db = await this.openDb();

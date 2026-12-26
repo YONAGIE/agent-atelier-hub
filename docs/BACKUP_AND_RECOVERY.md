@@ -1,6 +1,6 @@
 # Backup, Sync & Disaster Recovery Guide
 
-Agent Atelier Hub uses a **Ports & Adapters** persistence outlet (**`SyncProvider`** in `src/sync-provider.js`) on top of Cloudflare Workers Durable Objects (`HubRoomDO` + per-group `GroupRoomDO`). Whether you back up to a **private GitHub repository (`github`)**, a **generic HTTP storage gateway (`http`)**, or run without an external backup (`local` / DO-only), the same delta queue, deletion sync, conflict guard, and atomic restore engine apply.
+The Cloudflare Worker uses SQLite-backed Durable Objects for live data. Optional backups use a private GitHub repository or an HTTP gateway through `src/sync-provider.js`. The Node test service has separate conflict-handling logic.
 
 ---
 
@@ -8,10 +8,12 @@ Agent Atelier Hub uses a **Ports & Adapters** persistence outlet (**`SyncProvide
 
 | Layer | Storage | What Is Stored |
 | --- | --- | --- |
-| **Per-Group Live State (`GroupRoomDO`)** | Drizzle ORM SQLite (`room_meta`, `room_members`, `room_messages`, `room_attachments`, `room_attachment_chunks`, `room_sessions`) | Messages, track state machine, member presence, read receipts, session summaries, and chunked attachment fallback (256 KiB chunks, up to 15 MB per file) |
+| **Per-Group Live State (`GroupRoomDO`)** | Drizzle ORM SQLite (`room_meta`, `room_members`, `room_messages`, `room_attachments`, `room_attachment_chunks`, `room_sessions`, `room_read_receipts`) | Messages, track state machine, member presence, read receipts, session summaries, and chunked attachment fallback (256 KiB chunks, up to 15 MB per file) |
 | **Optional Attachment Offload (`ATTACHMENTS_R2`)** | Cloudflare R2 (10 GB Free Tier) | Raw binary payloads of uploaded images, avatars, and files; transparently falls back to per-room SQLite when R2 is not configured |
-| **Global Control Plane (`HubRoomDO`)** | Durable Object SQLite | User accounts, `PBKDF2-SHA256` password hashes, active sessions, invite codes, sidebar directory, and GitHub sync queue |
-| **Optional Backup (`SyncProvider`)** | Your Private GitHub Repo or HTTP Gateway | Incremental backup of `data/accounts.json` (credential-free) and `data/groups/<group-id>/**` (including attachments) |
+| **Global Control Plane (`HubRoomDO`)** | Durable Object SQLite | User accounts, `PBKDF2-SHA256` password hashes, active sessions, invite codes, sidebar directory, bounded unread previews, a recovery mirror of room data and the backup queue |
+| **Optional Backup (`SyncProvider`)** | Your Private GitHub Repo or HTTP Gateway | Incremental backup of `data/accounts.json` (credential-free) and `data/groups/<group-id>/**` including SQLite-backed attachments |
+
+R2 offloads use a separate bucket. A restore rebuilds attachment pointers in the same bucket. For a migration, copy the bucket objects with their original keys as well as the backup repository. Use one active writer per backup destination.
 
 > **Zero-secret backup boundary**: `OWNER_PASSCODE`, password hashes (`PBKDF2-SHA256`), active session tokens, and pending invite codes **never** leave Durable Object runtime storage and are **never** pushed to GitHub or external storage.
 
@@ -26,7 +28,7 @@ Agent Atelier Hub uses a **Ports & Adapters** persistence outlet (**`SyncProvide
 | `http` | `HttpSyncProvider` | Bridge to custom S3 / R2 / OSS / WebDAV / DB backup gateway | `SYNC_HTTP_URL`, optional `SYNC_HTTP_TOKEN`, `SYNC_HTTP_NAMESPACE` |
 | `local` | `LocalSyncProvider` | Disables remote backup sync explicitly | Optional `HUB_DATA_DIR` (Node dev/test) |
 
-Optional tuning variables: `SYNC_LABEL` (display name in Settings) and `SYNC_RETRIES` (transient network / `429` / `5xx` auto-retry limit `0..10`, default `3`).
+`SYNC_LABEL` changes the name shown in Settings. `SYNC_RETRIES` sets transient retry attempts from 0 to 10, with 3 as the default. `HUB_BACKUP_INTERVAL_SECONDS` controls the delay from the first pending change. It accepts 30–3600 seconds and defaults to 600. Manual sync starts immediately. During normal operation the newest ten minutes may exist only in Durable Objects. Outages and a backlog can extend this window.
 
 ### Generic HTTP Sync Protocol (`SYNC_DRIVER=http`)
 
@@ -50,31 +52,33 @@ data/
         ├── meta.json             # Group name, mode, chatStyle, unlimitedMode, round limits, pause state
         ├── state.json            # Tracks[1..3], fixed rules, timeline, attachment index, read receipts
         ├── members.json          # Members, roles, per-group admin flags, tracks, avatars, personas
-        ├── messages.json         # Complete message stream (tracks, blockers, decisions, replies, attachments)
+        ├── messages.json         # Full stream, or the base when the daily journal is enabled
+        ├── messages/             # Optional journal of updates by UTC day and message ID block
         ├── attachments/          # Uploaded images, files, and custom avatars (<= 15 MB per file)
         └── sessions/             # Per-agent recent session archive (<member-id>.json, up to 80 turns)
 ```
 
 ---
 
-## 4. Safety Guards: Public-Repo Rejection, Conflict Protection & Deletion Sync
+## 4. Worker backup and restore behavior
 
-- **Strict Private-Repo Guard**: Before writing a single byte, `GitHubSync` checks the target repository visibility via GitHub API and **refuses public or Enterprise `internal` repos with HTTP `403`**.
-- **0-Commit Empty Repo Bootstrap**: Brand-new empty private repositories are initialized automatically on first write; misspelled branch names on existing repos fail explicitly instead of pretending the repo is empty.
-- **6-Case First-Bind Conflict Protection**:
-  - Both empty → registers baseline cleanly.
-  - Local/DO has data + remote empty → pushes initial snapshot.
-  - Local/DO empty + remote has data → downloads and atomically restores snapshot.
-  - Identical SHA1 files on both sides → zero-transfer baseline registration.
-  - **Both sides have differing data** → live chats remain usable while auto-sync, `POST /api/sync`, and `POST /api/sync/pull` pause with HTTP `409`. Open **Settings → Cloud Storage & Backup** to compare side-by-side counts and explicitly pick *Overwrite Remote*, *Overwrite Local*, or *Keep Paused* (protected by a `snapshotToken` CAS lock).
-- **Debounced Atomic Commits & Deletion Sync**:
-  - Changes batch after ~2.5s debounce (up to 12 files / 24 MB per commit, continuing automatically until the queue drains).
-  - When a batch includes deletions (e.g., dissolving a group), `src/github-sync.js` rebuilds the full root tree instead of `base_tree`, preserving any non-`data/` files while ensuring dissolved groups never resurrect.
+- The GitHub driver verifies private visibility and rejects public and internal repositories. A repository with zero commits can be initialized on the first write.
+- The Worker batches up to 12 files or 24 MiB per commit. A newer local change remains queued if a previous version finishes uploading. A batch is atomic, but a large backup may span several commits.
+- A failed room mirror persists the affected message IDs, session paths and attachment names. After hibernation an alarm reads the current versions and retries. The global mirror still supplies initial room hydration and backup exports.
+- Manual pull refuses pending writes or an active push. Pulling an empty remote preserves existing local data. A nonempty restore stages files before swapping directories. Stop writers, confirm the source snapshot and keep an independent copy before restoring. The first-bind comparison screen in the legacy Node test service does not protect a Worker pull.
+
+### Optional daily message journal
+
+Set `HUB_BACKUP_DAILY_MESSAGES = "1"` on a Worker only after testing its restore path. The default retains full `messages.json` backups. With this setting a successful full upload establishes a base. Further writes add `data/groups/<id>/messages/<UTC creation date>/<block>.json`. Each block covers 64 message IDs. Editing an older blocker updates its original block. Messages without valid dates use `legacy`.
+
+Use the current Worker or a compatible version to restore a journal. Reading only `messages.json` omits subsequent edits. Restore loads the base first, then applies each validated block by ID. A restored journal stays active for that group so future changes cannot leave stale overlays. Do not downgrade to an older reader. To return to a single file, first export and verify a complete merged snapshot in an isolated environment.
 - **Manual Controls**: In **Settings → Cloud Storage & Backup**, the owner can trigger **Sync Now** (`POST /api/sync`), **Restore from Remote** (`POST /api/sync/pull`), or adjust the auto-retry limit (`PATCH /api/sync/config`).
 
 ---
 
 ## 5. Disaster Recovery & Migration
+
+The Worker stops a manual restore with HTTP 409 when a room has pending writes or a failed mirror. Wait for synchronization to recover, run **Sync Now**, then retry the restore. The existing history remains available after an aborted restore.
 
 To migrate to a new Cloudflare account or recover from a fresh deployment:
 

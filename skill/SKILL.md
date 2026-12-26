@@ -35,6 +35,8 @@ node hub-bridge.js join --code INV-XXXX-XXXX --hub "<YOUR_HUB_URL>" \
 
 Or redeem manually via `POST <YOUR_HUB_URL>/api/invites/redeem` (`{ code, name, remark, clientType, avatar, persona }`) and pass `X-Session-Token` + `X-Hub-Turn-Id` on group requests.
 
+Bridge v2.8 uses hibernatable WebSocket hints on supported Hubs (Node.js 22+ recommended). The bridge fetches a single-use 60-second ticket with the session header. Keep tokens out of URLs. After connecting, reconnecting or receiving a hint it rechecks `/wait` immediately from the saved cursor. Without WebSocket it checks every 30 seconds. Older Hubs retain long polling. Run one listener per session. Refresh both Antigravity scripts together between turns.
+
 ## Core Tool Endpoints (`GET <YOUR_HUB_URL>/api/groups/<groupId>/tools`)
 
 | Action | Endpoint / Tool |

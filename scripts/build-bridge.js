@@ -19,6 +19,7 @@ const ORDERED_MODULES = [
   'constants.js',
   'args.js',
   'http.js',
+  'wake.js',
   'codex-bin.js',
   'turns.js',
   'desktop-rpc.js',
@@ -41,7 +42,7 @@ const HEADER = `#!/usr/bin/env node
  * BUILT FILE — DO NOT EDIT DIRECTLY.
  * Edit modular sources under scripts/bridge/*.js and run: npm run build:bridge
  *
- * Keeps the AI model completely asleep (0 tokens) while long-polling /api/groups/:id/wait.
+ * Idle via hibernatable WebSocket notifications, with /wait as the authority for work.
  * Security: reads HUB_SESSION_TOKEN from memory/environment only; never writes tokens to disk.
  */
 

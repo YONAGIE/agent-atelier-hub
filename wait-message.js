@@ -36,7 +36,8 @@ async function main() {
     if (!finished) process.exitCode = 1;
     return;
   }
-  const turn = await waitForTurn(opts, token, { sinceId: opts.sinceId });
+  // A one-shot host exits to wake its caller. It cannot supervise a hot reload.
+  const turn = await waitForTurn({ ...opts, oneShot: true, autoUpdate: false }, token, { sinceId: opts.sinceId });
   if (!turn) {
     console.log(JSON.stringify({ phase: 'stopped', revoked: true, hasNew: false }));
     return;

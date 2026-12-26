@@ -21,7 +21,6 @@ import {
   readJson,
   rejectFields,
   requireGroup,
-  requireGroupWithMessages,
   requireMember,
   requireOwner,
   resolveAuthContext,
@@ -63,45 +62,13 @@ export function createGroupRoutes() {
         const liveMembers = service.overlayHumanPresence(g.id, coreGroup?.members || []);
         const onlineCount = liveMembers.filter((m) => m.status === 'online' || m.status === 'working').length;
         const viewerId = g.myMemberId;
-        let unreadCount = 0;
-        let unreadMentionCount = 0;
-        let latestUnreadMention = null;
-        if (viewerId && coreGroup) {
-          const lastReadId = Number(coreGroup.state?.readReceipts?.[viewerId]?.lastReadId || 0);
-          const latestKnownId = Number(coreGroup.state?.messageStats?.latestMessageId || g.lastMessage?.id || 0);
-          if (latestKnownId > lastReadId) {
-            const viewerMember = liveMembers.find((m) => m.memberId === viewerId) || { memberId: viewerId, name: '' };
-            const isViewerOwner = Boolean(g.isGroupOwner || viewerId === 'owner');
-            const msgs = hub.getGroupMessagesPage
-              ? hub.getGroupMessagesPage(
-                  g.id,
-                  lastReadId > 0
-                    ? { afterId: lastReadId, includeCount: false }
-                    : { limit: 100, includeCount: false },
-                ).messages
-              : (coreGroup.messages || []);
-            for (let i = msgs.length - 1; i >= 0; i--) {
-              const m = msgs[i];
-              if (m.id <= lastReadId) break;
-              if (m.memberId === viewerId || m.type === 'system') continue;
-              unreadCount += 1;
-              const hit = hub.isMessageMentioningMember(m, viewerMember, { isOwner: isViewerOwner });
-              if (hit.matched) {
-                unreadMentionCount += 1;
-                if (!latestUnreadMention) {
-                  latestUnreadMention = {
-                    id: m.id,
-                    senderName: m.senderName || m.memberId || '',
-                    content: String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
-                    createdAt: m.createdAt || '',
-                    kind: hit.kind,
-                  };
-                }
-              }
-            }
-          }
-        }
-        return { ...g, onlineCount, unreadCount, unreadMentionCount, latestUnreadMention };
+        const viewer = liveMembers.find((member) => member.memberId === viewerId);
+        const unread = hub.getUnreadSummary(g.id, viewer, {
+          lastReadId: Number(coreGroup?.state?.readReceipts?.[viewerId]?.lastReadId || 0),
+          latestId: Number(coreGroup?.state?.messageStats?.latestMessageId || g.lastMessage?.id || 0),
+          isOwner: Boolean(g.isGroupOwner || viewerId === 'owner'),
+        });
+        return { ...g, onlineCount, ...unread };
       });
       return { groups, roles: hub.ROLES, taskStates: hub.TASK_STATES };
     }));
@@ -143,7 +110,7 @@ export function createGroupRoutes() {
     if (!auth.scopedSession) throw new RouteError(403, '请用该成员的单会话凭证操作轮次');
     const body = await readJson(request, 16 * 1024);
     const memberId = await requireMember(request, service, groupId, body.memberId, auth.scopedSession);
-    const claimed = await service.run((hub) => hub.claimTurn(groupId, memberId, body.sourceMessageId), {
+    const claimed = await service.run((hub) => hub.claimTurn(groupId, memberId, body.sourceMessageId, request.headers.get('X-Bridge-Claim-Id')), {
       changed: (result) => result.replayed ? null : ({ groupId, kind: result.autoCheckpointBlocker ? 'blocker' : 'state_updated' }),
     });
     return json(200, claimed);
@@ -215,12 +182,7 @@ export function createGroupRoutes() {
     if (grantAdmin && !access.isGroupOwner) throw new RouteError(403, '仅本群群主（超级管理员）可授予管理员身份');
     const passcode = randomCode('HM', 2, 4);
     const passcodeHash = hex(await digest(passcode));
-    const joined = await service.run((hub) => {
-      const group = requireGroup(hub, groupId);
-      if (body.trackId && !group.state.tracks.some((t) => t.id === body.trackId)) {
-        throw new RouteError(404, '指定的主线不存在');
-      }
-      return hub.joinGroup(groupId, {
+    const payload = {
         name,
         remark: String(body.remark || '协作群成员').trim(),
         clientType: 'human',
@@ -231,10 +193,11 @@ export function createGroupRoutes() {
         avatar: body.avatar || undefined,
         invitedBy: access.myHumanMemberId || 'owner',
         initialStatus: 'offline',
-      });
-    }, change('member_joined'));
+    };
+    const joined = service.joinRoom
+      ? await service.joinRoom(groupId, payload)
+      : await service.run(hub => hub.joinGroup(groupId, payload), change('member_joined'));
     service.createHumanPasscode(groupId, joined.member.memberId, joined.member.name, passcodeHash);
-    await service.syncRoomMembersFromGlobal?.(groupId, { groupId, kind: 'member_joined' });
     return json(201, {
       passcode,
       member: joined.member,
@@ -291,16 +254,27 @@ export function createGroupRoutes() {
     const { service, groupId, access, searchParams } = await withGroupContext(c);
     return json(200, await service.run((hub) => {
       const rawLimit = Number(searchParams.get('limit') || 0);
-      const afterId = Number(searchParams.get('afterId') || 0);
+      const cursor = Number(searchParams.get('afterId') || 0);
       const beforeId = Number(searchParams.get('beforeId') || 0);
       const lite = searchParams.get('lite') === '1';
-      const useIndexedPage = (lite || rawLimit > 0 || afterId > 0 || beforeId > 0)
+      const useIndexedPage = (lite || rawLimit > 0 || cursor > 0 || beforeId > 0)
         && typeof hub.getGroupCoreReadOnly === 'function'
         && typeof hub.getGroupMessagesPage === 'function';
       const group = useIndexedPage
         ? hub.getGroupCoreReadOnly(groupId)
         : (hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId));
       if (!group) throw new RouteError(404, `群组不存在: ${groupId}`);
+
+      // The browser can reconnect with a very old IndexedDB cursor, or one
+      // from a newer pre-restore snapshot. Decide BEFORE reading message bodies.
+      // Return a complete latest page in either case, so older history remains
+      // reachable via beforeId. Agent /messages?sinceId and exports are separate.
+      const deltaLimit = Math.min(60, Number.isSafeInteger(rawLimit) && rawLimit > 0 ? rawLimit : 60);
+      const head = useIndexedPage ? group.state?.messageStats?.latestMessageId : group.messages?.at(-1)?.id;
+      const resetCursor = lite && cursor > 0 && (!Number.isSafeInteger(head)
+        || !Number.isSafeInteger(cursor) || cursor > head || head - cursor > deltaLimit);
+      const afterId = resetCursor ? 0 : cursor;
+      const limit = resetCursor ? deltaLimit : rawLimit > 0 ? rawLimit : lite ? 60 : 0;
 
       const liveMembers = hub.enrichMembersWithOwnership(group, service.overlayHumanPresence(groupId, group.members));
       let openBlockers;
@@ -316,9 +290,9 @@ export function createGroupRoutes() {
       if (useIndexedPage) {
         const hasMatCount = Boolean(group.state?.messageStats && Number.isSafeInteger(group.state.messageStats.messageCount));
         const page = hub.getGroupMessagesPage(groupId, {
-          limit: rawLimit,
+          limit,
           afterId,
-          beforeId,
+          beforeId: resetCursor ? 0 : beforeId,
           includeCount: !hasMatCount,
         });
         openBlockers = hub.getGroupOpenBlockers(groupId);
@@ -354,13 +328,13 @@ export function createGroupRoutes() {
           updatedBlockers = allMessages
             .slice(-120)
             .filter((m) => m.type === 'blocker' && m.id <= afterId);
-        } else if (beforeId > 0) {
+        } else if (!resetCursor && beforeId > 0) {
           const lim = Math.max(1, Math.min(500, rawLimit || 60));
           const older = allMessages.filter((m) => m.id < beforeId);
           hasMoreMessages = older.length > lim;
           messagesOut = older.slice(-lim);
-        } else if (rawLimit > 0) {
-          const lim = Math.max(1, Math.min(500, rawLimit));
+        } else if (limit > 0) {
+          const lim = Math.max(1, Math.min(500, limit));
           hasMoreMessages = allMessages.length > lim;
           messagesOut = allMessages.slice(-lim);
         }
@@ -424,7 +398,7 @@ export function createGroupRoutes() {
   app.get('/api/groups/:groupId/overview', async (c) => {
     const { service, groupId } = await withGroupContext(c);
     return json(200, await service.run((hub) => {
-      const group = requireGroupWithMessages(hub, groupId);
+      const group = { ...requireGroup(hub, groupId), messages: hub.getGroupTimelineMessages(groupId) };
       const liveMembers = service.overlayHumanPresence(groupId, group.members);
       return hub.buildGroupOverview(group, liveMembers);
     }));
@@ -578,9 +552,7 @@ export function createGroupRoutes() {
         : await requireMember(request, service, groupId, requestedMemberId, auth.scopedSession));
 
     const executed = await service.run((hub) => {
-      const group = toolName === 'hub_get_context'
-        ? requireGroupWithMessages(hub, groupId)
-        : requireGroup(hub, groupId);
+      const group = requireGroup(hub, groupId);
       const actor = buildToolActor(hub, group, {
         memberId: actorMemberId,
         isOwner: access.isGroupOwner,
@@ -664,14 +636,16 @@ export function createGroupRoutes() {
     const body = await readJson(request);
     const memberToken = newToken();
     const tokenHash = hex(await digest(memberToken));
-    const joined = await service.run((hub) => hub.joinGroup(groupId, {
+    const payload = {
       ...body,
       ...(access.isGroupOwner && !body.ownerAccountId ? { ownerAccountId: access.myAccountId || null } : {}),
-    }), {
-      ...change('member_joined'),
-      memberClaim: (result) => ({ groupId, memberId: result.member.memberId, tokenHash }),
-    });
-    await service.syncRoomMembersFromGlobal?.(groupId, { groupId, kind: 'member_joined' });
+    };
+    const joined = service.joinRoom
+      ? await service.joinRoom(groupId, payload, { tokenHash })
+      : await service.run(hub => hub.joinGroup(groupId, payload), {
+        ...change('member_joined'),
+        memberClaim: (result) => ({ groupId, memberId: result.member.memberId, tokenHash }),
+      });
     return json(201, { ...joined, memberToken, sessionToken: memberToken });
   });
 
@@ -768,7 +742,7 @@ export function createGroupRoutes() {
     const { request, service, groupId, auth, access, searchParams } = await withGroupContext(c);
     const sinceId = Number(searchParams.get('sinceId') || 0);
     const trackId = searchParams.get('trackId') || null;
-    const timeoutMs = Number(searchParams.get('timeout') || 25) * 1000;
+    const timeoutMs = searchParams.get('immediate') === '1' ? 0 : Number(searchParams.get('timeout') || 25) * 1000;
     const memberId = access.isGroupOwner
       ? 'owner'
       : (access.isGroupHuman ? access.myHumanMemberId : (auth.scopedSession?.memberId || searchParams.get('memberId') || null));
@@ -878,22 +852,28 @@ export function createGroupRoutes() {
   app.get('/api/groups/:groupId/attachments/:attId', async (c) => {
     const { service, groupId, searchParams } = await withGroupContext(c);
     const attachmentId = readId(c.req.param('attId'));
-    const found = await service.run((hub) => (
-      hub.getAttachmentFile(groupId, attachmentId)
-      || hub.getHumanAvatarAttachmentFallback(groupId, attachmentId)
-    ));
+    const { found, avatar } = await service.run((hub) => {
+      const local = hub.getAttachmentFile(groupId, attachmentId);
+      if (local) return { found: local, avatar: Boolean(local.record.isAvatar) };
+      const avatar = hub.isHumanAvatarReference(groupId, attachmentId);
+      // In split-plane mode only the directory can locate another group's file.
+      const fallback = avatar && !service.readCrossGroupAvatarFallback
+        ? hub.getHumanAvatarAttachmentFallback(groupId, attachmentId) : null;
+      return { found: fallback, avatar };
+    });
     if (found) {
       const contents = await service.readAttachment(found);
       if (contents != null) {
         return responseAttachment(found, contents, searchParams.get('download') === '1');
       }
     }
-    if (typeof service.readCrossGroupAvatarFallback === 'function') {
+    if (avatar && typeof service.readCrossGroupAvatarFallback === 'function') {
       const fallback = await service.readCrossGroupAvatarFallback(groupId, attachmentId);
       if (fallback && fallback.bytes != null) {
         return responseAttachment({ record: fallback.record }, fallback.bytes, searchParams.get('download') === '1');
       }
     }
+    if (avatar) return json(404, { error: '附件不存在' }, { 'Cache-Control': 'private, max-age=300' });
     throw new RouteError(404, '附件不存在');
   });
 

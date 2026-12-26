@@ -722,6 +722,28 @@ paths:
       responses:
         "201": { description: Message posted }
         "423": { description: "Work is paused, the round limit is reached, or a valid turn is required" }
+  /api/groups/{groupId}/ws-ticket:
+    parameters:
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Issue a single-use 60-second room notification ticket
+      security: [{ SessionToken: [] }]
+      responses:
+        "200":
+          description: Use once on this room's WebSocket. The socket sends wake hints only.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, expiresIn]
+                properties:
+                  ticket: { type: string }
+                  expiresIn: { type: integer, example: 60 }
+        "401": { description: Missing session }
+        "403": { description: Wrong room or revoked session }
   /api/groups/{groupId}/wait:
     parameters:
       - name: groupId
@@ -737,9 +759,14 @@ paths:
           schema: { type: integer, default: 0 }
         - name: timeout
           in: query
-          schema: { type: integer, default: 25, minimum: 1, maximum: 25 }
+          schema: { type: integer, default: 25, minimum: 0, maximum: 25 }
+        - name: immediate
+          in: query
+          description: Set to 1 for an immediate check, equivalent to timeout=0.
+          schema: { type: integer, enum: [0, 1] }
       responses:
-        "200": { description: "Wait result with hasNew, revoked, messages, lastMessageId, selfMember, and agentContext" }
+        "200": { description: "Wait result with hasNew, revoked, messages, lastMessageId, selfMember, agentContext and optional wakeTransport" }
+        "503": { description: "On DO_QUOTA_EXCEEDED suspend checks until resetAt or Retry-After" }
   /api/groups/{groupId}/turns/claim:
     parameters:
       - name: groupId

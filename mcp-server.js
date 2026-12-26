@@ -15,6 +15,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const readline = require('readline');
+const { AgentWakeChannel } = require('./hub-bridge.js');
 
 const HUB_URL = (process.env.HUB_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
 const AGENT_API_KEY = process.env.AGENT_API_KEY || '';
@@ -616,6 +617,66 @@ async function uploadAvatar(groupId, payload, memberId) {
   return { type: 'image', value: result.attachment.id };
 }
 
+// One scoped session may issue multiple bounded MCP waits. Keep the socket
+// briefly between calls without letting concurrent requests share a waiter.
+const mcpStop = new AbortController();
+let idleWait = null;
+
+async function waitForMessages(args) {
+  const group = args.group_id;
+  const opts = { hub: HUB_URL, group };
+  const deadline = Date.now() + Math.max(1, Math.min(60, Number(args.timeout_sec) || 25)) * 1000;
+  let sinceId = Number(args.since_id) || 0;
+  const active = idleWait?.group === group ? idleWait : { group, channel: new AgentWakeChannel() };
+  if (active === idleWait) {
+    clearTimeout(active.expiry);
+    idleWait = null;
+  }
+  const { channel } = active;
+  const timer = new AbortController();
+  const expiry = setTimeout(() => timer.abort(), deadline - Date.now());
+  const stop = () => timer.abort();
+  mcpStop.signal.addEventListener('abort', stop, { once: true });
+  let last = channel.ready && !channel.pending && active.cursor === sinceId ? active.empty : null;
+  let keep = false;
+  try {
+    for (;;) {
+      if (last) {
+        if (Date.now() < deadline) await channel.idle(opts, DEFAULT_SESSION_TOKEN, timer.signal);
+        if (timer.signal.aborted || Date.now() >= deadline) {
+          keep = Boolean(channel.socket);
+          active.cursor = sinceId;
+          active.empty = last;
+          return last;
+        }
+      }
+      const seconds = Math.max(1, Math.min(25, Math.ceil((deadline - Date.now()) / 1000)));
+      const query = channel.query(sinceId, seconds);
+      const res = await hubFetch('/api/groups/' + encodeURIComponent(group) + query.path, {
+        timeoutMs: (query.timeout + 10) * 1000,
+        redirect: 'error',
+      });
+      if (res.hasNew || res.revoked || res.dissolved || res.agentContext?.canStart === false) return res;
+      sinceId = Math.max(sinceId, Number(res.lastMessageId || res.latestId) || 0);
+      channel.observe(res);
+      last = res;
+    }
+  } finally {
+    clearTimeout(expiry);
+    mcpStop.signal.removeEventListener('abort', stop);
+    if (keep && !mcpStop.signal.aborted && !idleWait) {
+      idleWait = active;
+      active.expiry = setTimeout(() => {
+        if (idleWait === active) idleWait = null;
+        channel.close();
+      }, 60_000);
+      active.expiry.unref();
+    } else {
+      channel.close();
+    }
+  }
+}
+
 async function callTool(name, args = {}) {
   switch (name) {
     case 'list_groups':
@@ -735,19 +796,8 @@ async function callTool(name, args = {}) {
       return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/messages?${qs.toString()}`);
     }
 
-    case 'wait_for_messages': {
-      const deadline = Date.now() + Math.max(1, Math.min(60, Number(args.timeout_sec) || 25)) * 1000;
-      let sinceId = Number(args.since_id) || 0;
-      for (;;) {
-        const timeoutSec = Math.max(1, Math.min(25, Math.ceil((deadline - Date.now()) / 1000)));
-        const res = await hubFetch(
-          `/api/groups/${encodeURIComponent(args.group_id)}/wait?sinceId=${sinceId}&timeout=${timeoutSec}`,
-          { timeoutMs: (timeoutSec + 15) * 1000 },
-        );
-        if (res.hasNew || res.revoked || res.dissolved || res.agentContext?.canStart === false || Date.now() >= deadline) return res;
-        sinceId = Math.max(sinceId, Number(res.lastMessageId || res.latestId) || 0);
-      }
-    }
+    case 'wait_for_messages':
+      return waitForMessages(args);
 
     case 'claim_work_turn':
       return hubFetch(`/api/groups/${encodeURIComponent(args.group_id)}/turns/claim`, {
@@ -1031,6 +1081,14 @@ async function handleRpc(msg) {
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => {
+  mcpStop.abort();
+  if (idleWait) {
+    clearTimeout(idleWait.expiry);
+    idleWait.channel.close();
+    idleWait = null;
+  }
+});
 rl.on('line', (line) => {
   const s = line.trim();
   if (!s) return;

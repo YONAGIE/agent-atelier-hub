@@ -28,12 +28,34 @@ function formatLastMessagePreview(raw) {
   };
 }
 
+function countByTrack(list, previous = {}) {
+  const counts = Object.assign(Object.create(null), previous);
+  for (const msg of list) {
+    const key = msg.trackId || '';
+    counts[key] = Number(counts[key] || 0) + 1;
+  }
+  return counts;
+}
+
+function countDeliveries(list, previous = {}) {
+  const counts = { deliverables: 0, finalDeliverables: 0, processDeliverables: 0, ...previous };
+  for (const msg of list) {
+    if (msg.type !== 'deliverable') continue;
+    counts.deliverables += 1;
+    if (msg.deliverableKind === 'process') counts.processDeliverables += 1;
+    if (msg.deliverableKind === 'final') counts.finalDeliverables += 1;
+  }
+  return counts;
+}
+
 function buildMessageStatsFromList(allMessages) {
   const list = Array.isArray(allMessages) ? allMessages : [];
   const openBlockers = list.filter((m) => m && m.type === 'blocker' && m.blockerStatus === 'open');
   const lastRaw = list.length > 0 ? list[list.length - 1] : null;
   return {
     messageCount: list.length,
+    trackCounts: countByTrack(list),
+    deliveryCounts: countDeliveries(list),
     latestMessageId: lastRaw ? Number(lastRaw.id || 0) : 0,
     openBlockerCount: openBlockers.length,
     latestBlocker: openBlockers.length > 0 ? openBlockers[openBlockers.length - 1] : null,
@@ -52,6 +74,8 @@ function updateMessageStatsOnAppend(prevStats, appendedMsgs, openBlockersAfter =
   const addedOpen = added.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
   return {
     messageCount: prevCount + added.length,
+    ...(prevStats?.trackCounts ? { trackCounts: countByTrack(added, prevStats.trackCounts) } : {}),
+    ...(prevStats?.deliveryCounts ? { deliveryCounts: countDeliveries(added, prevStats.deliveryCounts) } : {}),
     latestMessageId: nextLatest,
     openBlockerCount: openList ? openList.length : (Number(prevStats?.openBlockerCount || 0) + addedOpen.length),
     latestBlocker: openList

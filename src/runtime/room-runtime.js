@@ -161,7 +161,7 @@ export class BridgeCoordinator {
         force: Boolean(force),
       });
     }
-    if (pushed.length > 0) this.emitEvent({ groupId, kind: 'bridge_push' });
+    if (pushed.length > 0) this.emitEvent({ groupId, kind: 'bridge_push', memberIds: pushed.map((p) => p.memberId) });
     return { latestVersion, pushed };
   }
 
@@ -213,19 +213,22 @@ export class PresenceTracker {
     this.lastSeen.set(this.key(groupId, memberId), Date.now());
   }
 
-  touch(groupId, memberId) {
+  #notify(groupId, memberId, status) {
+    const scope = this.resolveBroadcastGroupId(groupId, memberId);
+    this.emitEvent({ groupId: scope, kind: 'presence_updated', ...(scope && scope !== '*' ? { memberId, status } : {}) });
+  }
+
+  touch(groupId, memberId, firstConnection = false) {
     if (!memberId) return;
     const wasLive = this.isLive(groupId, memberId);
     this.lastSeen.set(this.key(groupId, memberId), Date.now());
-    if (!wasLive) {
-      this.emitEvent({ groupId: this.resolveBroadcastGroupId(groupId, memberId), kind: 'presence_updated' });
-    }
+    if (!wasLive || firstConnection) this.#notify(groupId, memberId, 'online');
   }
 
   clear(groupId, memberId) {
     if (!memberId) return;
     this.lastSeen.delete(this.key(groupId, memberId));
-    this.emitEvent({ groupId: this.resolveBroadcastGroupId(groupId, memberId), kind: 'presence_updated' });
+    this.#notify(groupId, memberId, 'offline');
   }
 
   clearAll() {
@@ -328,15 +331,9 @@ export class WaiterHub {
       const gForCtx = { ...coreGroup, messages: openBlockers };
       const agentContext = isAgent ? hub.getAgentContext(gForCtx, memberId) : null;
       const available = page.messages || [];
-      const needsParentLookup = isAgent && agentContext?.canStart !== false && available.some(
-        (m) => m.type === 'decision' || (m.replyTo?.id && !m.replyTo?.memberId),
-      );
-      const gForClaim = needsParentLookup
-        ? (hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : gForCtx)
-        : gForCtx;
       const actionable = agentContext?.canStart === false ? [] : available.filter((m) => {
         if (m.id <= effectiveAfter || (trackId && m.trackId && m.trackId !== trackId)) return false;
-        if (isAgent) return hub.canClaimFromMessage(gForClaim, memberId, m);
+        if (isAgent) return hub.canClaimFromMessage(gForCtx, memberId, m);
         if (m.type === 'system') {
           const kind = m.eventMeta?.eventKind;
           if (!kind || !GLOBAL_SYSTEM_EVENTS.has(kind)) return false;
@@ -369,7 +366,8 @@ export class WaiterHub {
 
     const startVersion = typeof getVersion === 'function' ? getVersion() : null;
     const firstCheck = await readNew();
-    if (firstCheck.hasNew || firstCheck.revoked || Boolean(firstCheck.bridgeUpdate)) return firstCheck;
+    if (timeoutMs === 0 || firstCheck.hasNew || firstCheck.revoked || Boolean(firstCheck.bridgeUpdate)) return firstCheck;
+    if (startVersion !== null && getVersion() !== startVersion) return readNew();
     cursor = firstCheck.lastMessageId;
 
     const clamped = Math.max(this.minTimeoutMs, Math.min(this.maxTimeoutMs, Number(timeoutMs) || this.maxTimeoutMs));

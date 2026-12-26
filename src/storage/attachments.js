@@ -1,9 +1,25 @@
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { asc, eq } from 'drizzle-orm';
 import { roomAttachmentChunks, roomAttachments } from '../db/room-schema.js';
 
 export const ATTACHMENT_CHUNK_BYTES = 256 * 1024;
+
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+// Older global instances can only return raw bytes. A new instance includes
+// the original file digest, so verify it even for pre-upgrade manifests.
+export function verifyLegacySource(payload, record) {
+  if (payload == null) return null;
+  const source = payload.bytes ?? payload;
+  const bytes = Buffer.isBuffer(source) ? source : Buffer.from(source);
+  if (record?.size && record.size !== bytes.byteLength) return null;
+  const digest = sha256(bytes);
+  if ((record?.digest && record.digest !== digest) || (payload.digest && payload.digest !== digest)) return null;
+  return { bytes, digest };
+}
 
 function toExactArrayBuffer(buf) {
   const u8 = buf instanceof Uint8Array ? buf : Buffer.from(buf);
@@ -33,12 +49,14 @@ export class RoomAttachmentStore {
     return `groups/${this.groupId}/attachments/${storedName}`;
   }
 
-  async stageUpload({ storedName, attachmentId, name, mimeType, bytes }) {
+  async stageUpload({ storedName, attachmentId, name, mimeType, bytes, migration = false }) {
     const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-    const digest = createHash('sha256').update(buf).digest('hex');
+    const digest = sha256(buf);
     const size = buf.byteLength;
     if (this.r2Bucket) {
-      const r2Key = this.r2KeyFor(storedName);
+      // A restore or an on-demand fetch can race a slow copy. Never replace
+      // another transfer's R2 object or clean up a key we don't own.
+      const r2Key = this.r2KeyFor(migration ? 'migrated/' + randomUUID() : storedName);
       await this.r2Bucket.put(r2Key, buf, {
         httpMetadata: {
           contentType: mimeType || 'application/octet-stream',
@@ -65,6 +83,34 @@ export class RoomAttachmentStore {
       size,
       bytes: buf,
     };
+  }
+
+  async promoteLegacy(record, source, transactionSync, isCurrent) {
+    const staged = await this.stageUpload({ ...record, bytes: source.bytes, migration: true });
+    let committed = false;
+    try {
+      if (staged.r2Key) {
+        const obj = await this.r2Bucket.get(staged.r2Key);
+        if (!obj || sha256(new Uint8Array(await obj.arrayBuffer())) !== source.digest) {
+          throw new Error('Legacy R2 copy checksum mismatch');
+        }
+      }
+      committed = transactionSync(() => {
+        if (!isCurrent()) return false;
+        const live = this.getRecordSync(record.storedName);
+        if (live?.storageBackend !== 'legacy_hub' || live.attachmentId !== record.attachmentId
+          || live.digest !== record.digest || live.size !== record.size) return false;
+        this.saveRecordSync({ ...record, ...staged });
+        if (!staged.r2Key) {
+          const check = this.readSqliteBytesSync(record.storedName);
+          if (!check || sha256(check) !== source.digest) throw new Error('Legacy SQLite copy checksum mismatch');
+        }
+        return true;
+      });
+      return committed;
+    } finally {
+      if (!committed && staged.r2Key) await this.cleanupStagedR2(staged.r2Key);
+    }
   }
 
   /**

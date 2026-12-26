@@ -9,10 +9,16 @@ import { posix } from 'node:path';
 import core from '../hub-core.js';
 import { createSyncProvider, listSyncDrivers, normalizeSyncRetries } from './sync-provider.js';
 import { createSchema, createFileCache, first, SqlFiles } from './storage.js';
+import { basePath, stageBackupFile } from './storage/message-days.js';
 import { routeRequest, buildSkillMarkdown, buildPlatformSkillMarkdown } from './routes.js';
 import {
   authenticateRealtimeRequest,
+  checkRealtimeOrigin,
+  digest,
+  hex,
   json,
+  newToken,
+  quotaResponse,
   readId,
   resolveAuthContext,
   resolveEffectiveMethod,
@@ -48,12 +54,20 @@ export class HubRoomDO extends DurableObject {
     this.liveActivities = this.roomRuntime.activities.entries;
     this.bridgeRegistry = this.roomRuntime.bridge.registry;
     this.activeRoomIds = new Set();
+    this.inviteClaims = new Set();
+    const interval = Number(env.HUB_BACKUP_INTERVAL_SECONDS);
+    this.backupDelay = Number.isFinite(interval) && interval >= 30 && interval <= 3600 ? interval * 1000 : 600_000;
+    this.dailyBackup = env.HUB_BACKUP_DAILY_MESSAGES === '1';
     this.liveCache = createFileCache();
     this.metaCache = new Map();
     this.syncProvider = createSyncProvider(env);
     this.github = this.syncProvider;
     this.local = env.HUB_LOCAL_TEST === '1';
     createSchema(this.sql);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS wake_tickets (
+      ticket_hash TEXT PRIMARY KEY, token_hash TEXT NOT NULL, expires_at INTEGER NOT NULL
+    )`);
+    this.sql.exec('CREATE INDEX IF NOT EXISTS wake_expiry ON wake_tickets(expires_at)');
     if (typeof globalThis.WebSocketRequestResponsePair === 'function' && typeof ctx?.setWebSocketAutoResponse === 'function') {
       try {
         ctx.setWebSocketAutoResponse(new globalThis.WebSocketRequestResponsePair('ping', 'pong'));
@@ -111,11 +125,14 @@ export class HubRoomDO extends DurableObject {
 
   async alarmAfter(ms) {
     const when = Date.now() + ms;
+    if (this.alarmDeadline > Date.now() && this.alarmDeadline <= when) return;
     const current = await this.ctx.storage.getAlarm();
     if (current === null || current > when) await this.ctx.storage.setAlarm(when);
+    this.alarmDeadline = current === null ? when : Math.min(when, current);
   }
 
   async alarm() {
+    this.alarmDeadline = 0;
     if (!this.syncProvider.enabled) return;
     if (!this.meta('ready') || this.meta('restoring')) await this.restore();
     else await this.push();
@@ -132,6 +149,7 @@ export class HubRoomDO extends DurableObject {
       mode,
       driver: this.syncProvider.driver,
       providerLabel: this.syncProvider.label,
+      backupIntervalSeconds: this.backupDelay / 1000,
       target: this.syncProvider.target,
       displayTarget: this.syncProvider.displayTarget,
       digestAlgorithm: this.syncProvider.digestAlgorithm,
@@ -206,6 +224,7 @@ export class HubRoomDO extends DurableObject {
           this.ctx.storage.transactionSync(() => {
             this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
             this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
+            this.sql.exec("DELETE FROM group_index WHERE scope = 'incoming'");
             this.sql.exec('DELETE FROM restore_files');
             if (!localHasData) {
               this.sql.exec("DELETE FROM files WHERE scope = 'live'");
@@ -226,6 +245,7 @@ export class HubRoomDO extends DurableObject {
         this.ctx.storage.transactionSync(() => {
           this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
           this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
+          this.sql.exec("DELETE FROM group_index WHERE scope = 'incoming'");
           this.sql.exec('DELETE FROM restore_files');
           for (const { path, sha, size } of files) {
             const safeSize = Number.isInteger(size) && size >= 0 ? size : -1;
@@ -240,7 +260,7 @@ export class HubRoomDO extends DurableObject {
         const bytes = await this.syncProvider.readFile(sha, path);
         if (size >= 0 && bytes.byteLength !== size) throw new Error('远端文件大小不符');
         this.ctx.storage.transactionSync(() => {
-          incoming.writeFileSync(path, bytes);
+          stageBackupFile(incoming, path, bytes);
           this.sql.exec('DELETE FROM restore_files WHERE path = ?', path);
         });
       }
@@ -250,14 +270,48 @@ export class HubRoomDO extends DurableObject {
         return { restored: false, remaining };
       }
       const incomingHub = this.hub('incoming');
-      if (!incomingHub.listGroupIds().length && !incomingHub.listAccounts().length) {
+      const restoredIds = new Set(incomingHub.listGroupIds());
+      if (!restoredIds.size && !incomingHub.listAccounts().length) {
         throw new Error('恢复的备份文件无法读取');
+      }
+      const previousIds = this.hub('live').listGroupIds();
+      const journals = new Set();
+      for (const gid of restoredIds) {
+        const prefix = 'data/groups/' + gid;
+        if (incoming.readdirSync(prefix + '/messages').length) journals.add(gid);
+        // An interrupted multi-file backup can otherwise produce a valid
+        // JSON snapshot with missing history. Check only at restore time.
+        if (!incoming.existsSync(prefix + '/state.json')) continue;
+        const stats = JSON.parse(incoming.readFileSync(prefix + '/state.json', 'utf8')).messageStats;
+        if (!stats || !Number.isSafeInteger(stats.messageCount)) continue;
+        const { n, last } = first(this.sql,
+          "SELECT COUNT(*) AS n, MAX(msg_id) AS last FROM group_messages WHERE scope='incoming' AND group_id=?", gid);
+        if (n < stats.messageCount || Number(last || 0) < Number(stats.latestMessageId || 0)) {
+          throw Error('备份中的消息数量或末条编号与群状态不符，已中止恢复');
+        }
+      }
+      // Freeze the old room snapshots before the swap. A room that has already
+      // acknowledged a write must finish mirroring it before a pull is allowed.
+      // Clean rooms rehydrate through #ensureReady on either commit or abort.
+      const targets = [...new Set([...this.activeRoomIds, ...previousIds, ...restoredIds])];
+      if (this.meta('ready') && this.env?.GROUP_DO) {
+        const checks = await Promise.allSettled(targets.map(async (gid) =>
+          this.#getGroupRoomStub(gid).invalidateForRehydration({ prepare: true })));
+        if (checks.some(r => r.status !== 'fulfilled' || !r.value?.ok)) {
+          throw unavailable('群内仍有操作或未同步消息，已保留本地数据，请稍后再拉取', 409);
+        }
+      }
+      if (this.pushing || first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+        throw unavailable('恢复期间产生了本地变更，已中止拉取，请先同步', 409);
       }
       this.ctx.storage.transactionSync(() => {
         this.sql.exec("DELETE FROM files WHERE scope = 'live'");
         this.sql.exec("DELETE FROM group_messages WHERE scope = 'live'");
         this.sql.exec("DELETE FROM group_index WHERE scope = 'live'");
+        this.sql.exec("DELETE FROM metadata WHERE key LIKE 'daily-base:%'");
+        for (const gid of journals) this.setMeta('daily-base:' + gid, true);
         this.sql.exec("INSERT INTO files SELECT 'live', path, size, digest FROM files WHERE scope = 'incoming'");
+        this.sql.exec("INSERT INTO group_unread_tails SELECT 'live', path, digest, items FROM group_unread_tails WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO chunks SELECT 'live', path, part, bytes FROM chunks WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO group_messages SELECT 'live', group_id, msg_id, type, blocker_status, track_id, member_id, payload FROM group_messages WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO group_index SELECT 'live', group_id FROM group_index WHERE scope = 'incoming'");
@@ -272,21 +326,34 @@ export class HubRoomDO extends DurableObject {
         this.setMeta('lastError', null);
       });
       this.invalidateLiveCache();
+      // Hibernation empties activeRoomIds. Include the pre-swap directory so a
+      // room missing from the restored snapshot cannot keep serving old data.
+      for (const gid of previousIds) {
+        if (!restoredIds.has(gid)) this.revokeGroupAccess(gid);
+      }
+      this.#scheduleBackground(this.#notifyRestoredRooms(targets, restoredIds));
       this.broadcast({ groupId: '*', kind: 'github_pulled' });
-      this.#scheduleBackground(this.#invalidateAllGroupRoomsForRehydration());
       return { restored: true, emptyRemote: false, remaining: 0 };
     } catch (error) {
+      this.invalidateLiveCache();
       this.ctx.storage.transactionSync(() => {
         this.setMeta('lastError', error.message);
+        // A completed but inconsistent manifest won't improve by replaying
+        // the same blobs. Re-inspect on cold-start validation failure too.
+        if (this.meta('ready') || !first(this.sql, 'SELECT 1 FROM restore_files LIMIT 1')) {
+          this.setMeta('manifest', false);
+        }
         if (this.meta('ready')) {
           this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
           this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
+          this.sql.exec("DELETE FROM group_index WHERE scope = 'incoming'");
           this.sql.exec('DELETE FROM restore_files');
-          this.setMeta('manifest', false);
           this.setMeta('restoring', false);
         }
       });
       if (!this.meta('ready')) await this.alarmAfter(30_000);
+      else if (first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) await this.alarmAfter(this.backupDelay);
+      if (error.status === 409) throw error;
       return { restored: false, error: error.message };
     }
   }
@@ -311,12 +378,12 @@ export class HubRoomDO extends DurableObject {
     const rows = this.sql.exec(`SELECT pending.path, pending.digest, pending.deleted, COALESCE(files.size, 0) AS size, files.path AS live_path
       FROM pending
       LEFT JOIN files ON files.path = pending.path AND files.scope = 'live'
-      ORDER BY queued_at, pending.path LIMIT 12`).toArray();
+      ORDER BY queued_at, pending.path LIMIT 13`).toArray();
     if (!rows.length) return { changed: 0, uploaded: 0, deleted: 0 };
     try {
       let total = 0;
       const batch = [];
-      for (const row of rows) {
+      for (const row of rows.slice(0, 12)) {
         if (batch.length && total + row.size > PUSH_BYTES) break;
         batch.push(row);
         total += row.size;
@@ -329,13 +396,22 @@ export class HubRoomDO extends DurableObject {
       const result = await this.syncProvider.pushFiles(payload);
       this.ctx.storage.transactionSync(() => {
         // A file can change while the remote storage provider is committing the previous version.
-        for (const { path, digest } of batch) this.sql.exec('DELETE FROM pending WHERE path = ? AND digest = ?', path, digest);
+        for (const { path, digest, deleted } of batch) {
+          this.sql.exec('DELETE FROM pending WHERE path = ? AND digest = ?', path, digest);
+          const base = basePath.exec(path);
+          if (base && !deleted && this.dailyBackup &&
+            !first(this.sql, 'SELECT 1 FROM pending WHERE path = ?', path)) {
+            this.setMeta('daily-base:' + base[1], true);
+          }
+        }
         this.setMeta('lastSyncAt', new Date().toISOString());
         this.setMeta('lastError', null);
-        if (this.hub('live').listGroupIds().length > 0) this.setMeta('emptyRemote', false);
-        else this.setMeta('emptyRemote', true);
+        const empty = !first(this.sql, "SELECT 1 FROM group_index WHERE scope='live' LIMIT 1");
+        if (this.meta('emptyRemote') !== empty) this.setMeta('emptyRemote', empty);
       });
-      if (first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) await this.alarmAfter(1500);
+      if (first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+        await this.alarmAfter(rows.length > batch.length ? 1500 : this.backupDelay);
+      }
       return result;
     } catch (error) {
       this.setMeta('lastError', error.message);
@@ -374,8 +450,8 @@ export class HubRoomDO extends DurableObject {
       const event = typeof changed === 'function' ? changed(result) : changed;
       if (event) this.broadcast(event);
     }
-    if (this.syncProvider.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-      await this.alarmAfter(30_000);
+    if (this.syncProvider.enabled && !(this.alarmDeadline > Date.now()) && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+      await this.alarmAfter(this.backupDelay);
     }
     return result;
   }
@@ -392,6 +468,30 @@ export class HubRoomDO extends DurableObject {
   lookupMemberToken(tokenHash) {
     const row = first(this.sql, 'SELECT group_id, member_id FROM member_tokens WHERE token = ?', tokenHash);
     return row ? { groupId: row.group_id, memberId: row.member_id } : null;
+  }
+
+  async issueWakeTicket(groupId, tokenHash) {
+    const ticket = newToken();
+    const ticketHash = hex(await digest(ticket));
+    const session = this.lookupMemberToken(tokenHash);
+    if (!session || session.groupId !== groupId) return null;
+    const now = Date.now();
+    this.sql.exec('DELETE FROM wake_tickets WHERE expires_at <= ?', now);
+    this.sql.exec('INSERT INTO wake_tickets VALUES (?, ?, ?)', ticketHash, tokenHash, now + 60_000);
+    return { ticket, expiresIn: 60 };
+  }
+
+  async consumeWakeTicket(groupId, ticket) {
+    if (!/^[a-f0-9]{64}$/.test(ticket)) return { ok: false, status: 401 };
+    const hash = hex(await digest(ticket));
+    return this.ctx.storage.transactionSync(() => {
+      const row = first(this.sql, 'SELECT token_hash, expires_at FROM wake_tickets WHERE ticket_hash = ?', hash);
+      if (!row) return { ok: false, status: 401 };
+      this.sql.exec('DELETE FROM wake_tickets WHERE ticket_hash = ?', hash);
+      const session = row.expires_at > Date.now() && this.lookupMemberToken(row.token_hash);
+      if (!session || session.groupId !== groupId) return { ok: false, status: 403 };
+      return { ok: true, auth: { memberId: session.memberId, sessionType: 'agent-wake', sessionTokenHash: row.token_hash } };
+    });
   }
 
   revokeMemberToken(groupId, memberId) {
@@ -427,82 +527,83 @@ export class HubRoomDO extends DurableObject {
     this.#scheduleBackground(this.notifyRoomsAuthRevoked({ memberId }, groupId));
   }
 
-  async redeemHumanInviteCard(code, opts = {}) {
-    if (!this.meta('ready') || this.meta('restoring')) {
-      if (!this.github.enabled) {
-        this.setMeta('ready', true);
-      } else {
-        const restored = await this.restore();
-        if (!restored.restored) throw unavailable(restored.error || '正在从 GitHub 私库初始化或恢复，请稍后重试');
-      }
+  // All membership events (including the system message and timeline entry)
+  // are assigned by the same SQLite writer that assigns regular chat IDs.
+  async joinRoom(groupId, payload, { reconnectId = null, tokenHash = null } = {}) {
+    const room = this.#getGroupRoomStub(groupId);
+    const action = reconnectId ? 'member_updated' : 'member_joined';
+    const joined = room
+      ? await room.commitMembership(payload, reconnectId, this.hub().listAccounts())
+      : await this.run(hub => reconnectId
+        ? hub.reconnectMember(groupId, reconnectId, payload)
+        : hub.joinGroup(groupId, payload), { changed: { groupId, kind: action } });
+    if (tokenHash) {
+      this.sql.exec(
+        `INSERT INTO member_tokens(group_id, member_id, token) VALUES (?, ?, ?)
+         ON CONFLICT(group_id, member_id) DO UPDATE SET token = excluded.token`,
+        groupId, joined.member.memberId, tokenHash,
+      );
     }
-    const cleanCode = String(code || '').trim().toUpperCase();
-    const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
-    let result;
-    this.ctx.storage.transactionSync(() => {
-      const card = this.getHumanInviteCard(cleanCode, nowMs);
-      if (!card) throw Object.assign(new Error('邀请卡片无效、已过期或已用完'), { status: 410 });
+    if (reconnectId) await this.notifyRoomsAuthRevoked({ memberId: reconnectId }, groupId);
+    return joined;
+  }
+
+  async #withInviteClaim(code, execute) {
+    const clean = String(code || '').trim().toUpperCase();
+    await this.#ensureReady();
+    // This DO is the sole issuer. Never let a second RPC spend the same use
+    // while awaiting the room. Keep validation failures retryable.
+    if (this.inviteClaims.has(clean)) throw unavailable('该邀请正在使用中，请稍后重试', 409);
+    this.inviteClaims.add(clean);
+    try {
+      return await execute(clean);
+    } finally {
+      this.inviteClaims.delete(clean);
+    }
+  }
+
+  async redeemHumanInviteCard(code, opts = {}) {
+    return this.#withInviteClaim(code, async (clean) => {
+      const now = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+      const card = this.getHumanInviteCard(clean, now);
+      if (!card) throw unavailable('邀请卡片无效、已过期或已用完', 410);
       const hub = this.hub();
-      const group = hub.getGroup(card.groupId);
-      if (!group) throw Object.assign(new Error('目标群组不存在或已解散'), { status: 404 });
-
+      if (!hub.getGroupCoreReadOnly(card.groupId)) throw unavailable('目标群组不存在或已解散', 404);
+      let account;
       if (opts.mode === 'register') {
-        if (hub.findAccountByUsername(opts.username)) {
-          throw Object.assign(new Error(`账号「${opts.username}」已被占用，若这是你的账号请切换「已有账号登录入群」`), { status: 409 });
-        }
-        const acc = hub.createAccount({
-          username: opts.username,
-          role: 'member',
-          profile: { name: opts.displayName, avatar: opts.avatar || null, remark: opts.remark || '' },
+        if (hub.findAccountByUsername(opts.username)) throw unavailable('该账号已存在，请使用已有账号登录入群', 409);
+        this.ctx.storage.transactionSync(() => {
+          account = hub.createAccount({
+            username: opts.username, role: 'member',
+            profile: { name: opts.displayName, avatar: opts.avatar || null, remark: opts.remark || '' },
+          });
+          this.setAccountPasswordHash(account.accountId, opts.passwordHash);
         });
-        const joined = hub.joinGroup(card.groupId, {
-          accountId: acc.accountId,
-          name: acc.profile.name,
-          avatar: acc.profile.avatar,
-          remark: acc.profile.remark || '协作群成员',
-          clientType: 'human',
-          isHuman: true,
-          isGroupAdmin: card.isGroupAdmin,
-          roles: ['worker'],
-          invitedBy: card.createdBy || 'owner',
-          initialStatus: 'online',
-        });
-        this.setAccountPasswordHash(acc.accountId, opts.passwordHash);
-        this.consumeHumanInviteCard(cleanCode, nowMs);
-        result = { groupId: card.groupId, account: acc, member: joined.member };
-        return;
+      } else {
+        account = hub.getAccount(opts.existingAccountId);
+        if (!account) throw unavailable('账号不存在', 401);
       }
-
-      const acc = hub.getAccount(opts.existingAccountId);
-      if (!acc) throw Object.assign(new Error('账号不存在'), { status: 401 });
       let member = null;
-      if (acc.role !== 'owner') {
-        const joined = hub.joinGroup(card.groupId, {
-          accountId: acc.accountId,
-          name: acc.profile?.name || acc.username,
-          avatar: acc.profile?.avatar || null,
-          remark: acc.profile?.remark || '协作群成员',
-          clientType: 'human',
-          isHuman: true,
-          isGroupAdmin: card.isGroupAdmin,
-          roles: ['worker'],
-          invitedBy: card.createdBy || 'owner',
-          initialStatus: 'online',
+      if (account.role !== 'owner') {
+        const joined = await this.joinRoom(card.groupId, {
+          accountId: account.accountId,
+          name: account.profile?.name || account.username,
+          avatar: account.profile?.avatar || null,
+          remark: account.profile?.remark || '协作群成员',
+          clientType: 'human', isHuman: true, isGroupAdmin: card.isGroupAdmin,
+          roles: ['worker'], invitedBy: card.createdBy || 'owner', initialStatus: 'online',
         });
         member = joined.member;
       }
-      this.consumeHumanInviteCard(cleanCode, nowMs);
-      result = { groupId: card.groupId, account: acc, member };
+      this.consumeHumanInviteCard(clean, now);
+      if (this.syncProvider.enabled) await this.alarmAfter(this.backupDelay);
+      return { groupId: card.groupId, account, member };
     });
-    this.broadcast({ groupId: result.groupId, kind: 'member_joined' });
-    await this.syncRoomMembersFromGlobal(result.groupId, { groupId: result.groupId, kind: 'member_joined' });
-    if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-      await this.alarmAfter(30_000);
-    }
-    return result;
   }
 
   revokeGroupAccess(groupId) {
+    this.sql.exec('DELETE FROM metadata WHERE key = ?', 'daily-base:' + groupId);
+    this.metaCache.delete('daily-base:' + groupId);
     this.sql.exec('DELETE FROM member_tokens WHERE group_id = ?', groupId);
     this.sql.exec('DELETE FROM invites WHERE group_id = ?', groupId);
     this.sql.exec('DELETE FROM human_invite_cards WHERE group_id = ?', groupId);
@@ -695,7 +796,7 @@ export class HubRoomDO extends DurableObject {
     this.ctx.storage.transactionSync(() => {
       const hp = this.lookupHumanPasscode(passcodeHash);
       if (!hp) return;
-      const g = this.hub().getGroup(hp.groupId);
+      const g = this.hub().getGroupMetaAndMembers(hp.groupId);
       const mem = g?.members?.find((m) => m.memberId === hp.memberId);
       if (!mem || mem.accountId) {
         this.sql.exec('DELETE FROM human_passcodes WHERE group_id = ? AND member_id = ?', hp.groupId, hp.memberId);
@@ -856,75 +957,34 @@ export class HubRoomDO extends DurableObject {
   }
 
   async redeemInvite(code, joinPayload, tokenHash) {
-    if (!this.meta('ready') || this.meta('restoring')) {
-      if (!this.github.enabled) {
-        this.setMeta('ready', true);
-      } else {
-        const restored = await this.restore();
-        if (!restored.restored) throw unavailable(restored.error || '正在从 GitHub 私库初始化或恢复，请稍后重试');
-      }
-    }
-    const cleanCode = String(code || '').trim().toUpperCase();
-    let result;
-    let eventKind = 'member_joined';
-    this.ctx.storage.transactionSync(() => {
-      const inv = first(
-        this.sql,
-        'SELECT code, group_id, track_id, roles, max_uses, used_count, expires_at, created_by, created_by_account_id, created_by_name, reconnect_member_id FROM invites WHERE code = ?',
-        cleanCode,
-      );
-      if (!inv) throw Object.assign(new Error('邀请码无效或已被吊销'), { status: 404 });
+    return this.#withInviteClaim(code, async (clean) => {
+      const inv = first(this.sql, 'SELECT * FROM invites WHERE code = ?', clean);
+      if (!inv) throw unavailable('邀请码无效或已被吊销', 404);
       if (inv.expires_at <= Date.now()) {
-        this.sql.exec('DELETE FROM invites WHERE code = ?', cleanCode);
-        throw Object.assign(new Error('邀请码已过期，请让邀请人重新生成'), { status: 410 });
+        this.sql.exec('DELETE FROM invites WHERE code = ?', clean);
+        throw unavailable('邀请码已过期，请让邀请人重新生成', 410);
       }
-      if (inv.used_count >= inv.max_uses) {
-        throw Object.assign(new Error('邀请码已达使用上限，请让邀请人重新生成'), { status: 410 });
+      if (inv.used_count >= inv.max_uses) throw unavailable('邀请码已达使用上限', 410);
+      const { name, remark, avatar, persona, replyMode, sessionLabel, clientType } = joinPayload;
+      const payload = inv.reconnect_member_id
+        ? { retireActiveTurn: joinPayload?.retireActiveTurn !== false }
+        : {
+          name, remark, avatar, persona, replyMode, sessionLabel,
+          clientType: String(clientType || '').trim().toLowerCase() === 'human' ? 'agent' : clientType,
+          trackId: inv.track_id || joinPayload.trackId || null,
+          roles: JSON.parse(inv.roles),
+          invitedBy: inv.created_by || 'owner',
+          ownerAccountId: inv.created_by_account_id || null,
+          ownerNameSnapshot: inv.created_by_name || '', isHuman: false,
+        };
+      const joined = await this.joinRoom(inv.group_id, payload, { reconnectId: inv.reconnect_member_id, tokenHash });
+      if (inv.used_count + 1 >= inv.max_uses || inv.reconnect_member_id) {
+        this.sql.exec('DELETE FROM invites WHERE code = ?', clean);
+      } else {
+        this.sql.exec('UPDATE invites SET used_count = used_count + 1 WHERE code = ?', clean);
       }
-      if (inv.reconnect_member_id) {
-        const reconnected = this.hub().reconnectMember(inv.group_id, inv.reconnect_member_id, {
-          retireActiveTurn: joinPayload?.retireActiveTurn !== false,
-        });
-        this.sql.exec('DELETE FROM invites WHERE code = ?', cleanCode);
-        this.sql.exec(
-          `INSERT INTO member_tokens(group_id, member_id, token) VALUES (?, ?, ?)
-           ON CONFLICT(group_id, member_id) DO UPDATE SET token = excluded.token`,
-          inv.group_id, reconnected.member.memberId, tokenHash,
-        );
-        eventKind = 'member_updated';
-        result = { groupId: inv.group_id, ...reconnected };
-        return;
-      }
-      const lockedRoles = JSON.parse(inv.roles);
-      const joined = this.hub().joinGroup(inv.group_id, {
-        ...joinPayload,
-        trackId: inv.track_id || joinPayload.trackId || null,
-        roles: lockedRoles,
-        invitedBy: inv.created_by || 'owner',
-        ownerAccountId: inv.created_by_account_id || null,
-        ownerNameSnapshot: inv.created_by_name || '',
-        isHuman: false,
-      });
-      this.sql.exec('UPDATE invites SET used_count = used_count + 1 WHERE code = ?', cleanCode);
-      if (inv.used_count + 1 >= inv.max_uses) {
-        this.sql.exec('DELETE FROM invites WHERE code = ?', cleanCode);
-      }
-      this.sql.exec(
-        `INSERT INTO member_tokens(group_id, member_id, token) VALUES (?, ?, ?)
-         ON CONFLICT(group_id, member_id) DO UPDATE SET token = excluded.token`,
-        inv.group_id, joined.member.memberId, tokenHash,
-      );
-      result = { groupId: inv.group_id, ...joined };
+      return { groupId: inv.group_id, ...joined };
     });
-    this.broadcast({ groupId: result.groupId, kind: eventKind });
-    await this.syncRoomMembersFromGlobal(result.groupId, { groupId: result.groupId, kind: eventKind });
-    if (eventKind === 'member_updated' && result.member?.memberId) {
-      await this.notifyRoomsAuthRevoked({ memberId: result.member.memberId }, result.groupId);
-    }
-    if (this.github.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-      await this.alarmAfter(30_000);
-    }
-    return result;
   }
 
   createSession(tokenHash, expiresAt) {
@@ -1348,10 +1408,18 @@ export class HubRoomDO extends DurableObject {
     // Ship ONLY lightweight attachment manifest pointers (ZERO binary bytes!) so groups with 100+ MB
     // of historical images hydrate in <50ms without exceeding Workers RAM or 32 MiB RPC limits.
     const attachmentManifest = [];
-    for (const storedName of live.readdirSync(`${prefix}/attachments`)) {
+    const legacyNames = new Set(live.readdirSync(`${prefix}/attachments`));
+    const names = new Set(legacyNames);
+    if (this.env?.ATTACHMENTS_R2) {
+      for (const name of attMetaByDisk.keys()) {
+        if (typeof name === 'string' && name && !/[\\/\0]/.test(name) && name !== '.' && name !== '..') names.add(name);
+      }
+    }
+    for (const storedName of names) {
       const meta = attMetaByDisk.get(storedName);
       attachmentManifest.push({
         storedName,
+        ...(legacyNames.has(storedName) ? {} : { storageBackend: 'r2' }),
         attachmentId: meta?.id || storedName.split('_')[0] || storedName,
         name: meta?.name || storedName,
         mimeType: meta?.mimeType || null,
@@ -1372,29 +1440,43 @@ export class HubRoomDO extends DurableObject {
     };
   }
 
-  async readLegacyAttachmentRpc(groupId, storedName) {
+  async readLegacyAttachmentRpc(groupId, storedName, verify = false) {
     await this.#ensureReady();
     const live = new SqlFiles(this.sql, 'live', false, this.liveCache);
     const key = `data/groups/${groupId}/attachments/${storedName}`;
     if (!live.existsSync(key)) return null;
     const buf = live.readFileSync(key);
+    if (verify === true) {
+      const digest = first(this.sql, 'SELECT digest FROM files WHERE scope = ? AND path = ?', 'live', key)?.digest || null;
+      return { bytes: new Uint8Array(buf), digest };
+    }
     return new Uint8Array(buf);
   }
 
   async mirrorGroupDelta(groupId, delta = {}) {
-    await this.#ensureReady();
-    this.activeRoomIds.add(groupId);
+    // Continue writing to the old live scope while incoming is being staged.
+    // The final pending check will abort the restore, never replay this delta
+    // against an unrelated message with the same id after the swap.
+    if (!this.meta('ready')) await this.#ensureReady();
     const prefix = `data/groups/${groupId}`;
     const live = new SqlFiles(this.sql, 'live', !this.local && this.syncProvider.enabled, this.liveCache);
+    // An in-flight retry may arrive after dissolution. Only group creation
+    // or an explicit restore can introduce a new group into the directory.
+    if (!live.existsSync(`${prefix}/meta.json`)) return { ok: false, discarded: 'group_deleted' };
+    this.activeRoomIds.add(groupId);
     try {
       this.ctx.storage.transactionSync(() => {
         if (delta.metaJson) live.writeFileSync(`${prefix}/meta.json`, delta.metaJson);
         if (delta.stateJson) live.writeFileSync(`${prefix}/state.json`, delta.stateJson);
         if (delta.membersJson) live.writeFileSync(`${prefix}/members.json`, delta.membersJson);
         if (delta.fullMessagesJson) {
+          if (this.meta('daily-base:' + groupId)) {
+            live.rmSync(prefix + '/messages');
+            this.setMeta('daily-base:' + groupId, false);
+          }
           live.writeFileSync(`${prefix}/messages.json`, delta.fullMessagesJson);
         } else if (Array.isArray(delta.upsertedMessages) && delta.upsertedMessages.length > 0) {
-          live.upsertGroupMessages(groupId, delta.upsertedMessages);
+          live.upsertGroupMessages(groupId, delta.upsertedMessages, { daily: live.queue && this.meta('daily-base:' + groupId) === true });
         }
         if (delta.sessions && typeof delta.sessions === 'object') {
           for (const [mid, payload] of Object.entries(delta.sessions)) {
@@ -1416,8 +1498,8 @@ export class HubRoomDO extends DurableObject {
     if (delta.broadcastEvent) {
       this.broadcast(delta.broadcastEvent);
     }
-    if (this.syncProvider.enabled && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-      await this.alarmAfter(30_000);
+    if (this.syncProvider.enabled && !(this.alarmDeadline > Date.now()) && first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+      await this.alarmAfter(this.backupDelay);
     }
     return { ok: true };
   }
@@ -1562,14 +1644,13 @@ export class HubRoomDO extends DurableObject {
     );
   }
 
-  async #invalidateAllGroupRoomsForRehydration() {
+  async #notifyRestoredRooms(targets, restoredIds) {
     if (!this.env?.GROUP_DO) return;
-    const targets = [...new Set([...this.activeRoomIds, ...this.hub('live').listGroupIds()])];
     await Promise.allSettled(
       targets.map(async (gid) => {
         const stub = this.#getGroupRoomStub(gid);
-        if (stub && typeof stub.invalidateForRehydration === 'function') {
-          await stub.invalidateForRehydration();
+        if (stub && typeof stub.notifyRestored === 'function') {
+          await stub.notifyRestored({ removed: !restoredIds.has(gid) });
         }
       }),
     );
@@ -1598,6 +1679,7 @@ export function matchGroupRoomRoute(pathname, effectiveMethod) {
   // Control-plane routes owned by global HubRoomDO (invites, member tokens, group dissolution):
   if (sub === '' && effectiveMethod === 'DELETE') return null;
   if (sub === 'join') return null;
+  if (sub === 'ws-ticket') return null;
   if (sub === 'invites' || sub.startsWith('invites/')) return null;
   if (sub === 'human-invites') return null;
   if (sub === 'human-invite-cards' || sub.startsWith('human-invite-cards/')) return null;
@@ -1648,7 +1730,10 @@ export default {
               return json(426, { error: '请使用 WebSocket 协议升级连接' });
             }
             const hubStub = env.HUB_DO.getByName('global');
-            const check = await hubStub.verifyRealtimeGroupWs({
+            checkRealtimeOrigin(request, url);
+            const check = url.searchParams.has('ticket')
+              ? await hubStub.consumeWakeTicket(roomMatch.groupId, url.searchParams.get('ticket'))
+              : await hubStub.verifyRealtimeGroupWs({
               groupId: roomMatch.groupId,
               urlOrigin: url.origin,
               originHeader: request.headers.get('Origin') || '',
@@ -1668,7 +1753,8 @@ export default {
             );
             const forwardHeaders = new Headers(request.headers);
             forwardHeaders.set('X-Hub-Room-Auth', signedAuth);
-            const authedReq = new Request(request, { headers: forwardHeaders });
+            url.searchParams.delete('ticket');
+            const authedReq = new Request(url.toString(), { method: 'GET', headers: forwardHeaders });
             return await env.GROUP_DO.getByName(roomMatch.groupId).fetch(authedReq);
           }
 
@@ -1679,13 +1765,8 @@ export default {
         return await env.HUB_DO.getByName('global').fetch(request);
       } catch (err) {
         const msg = String(err?.message || err || '');
-        if (/Exceeded allowed rows read or written|free tier limit.*rows_(?:read|written)|DO_QUOTA_EXCEEDED/i.test(msg)) {
-          return json(503, {
-            error: 'Cloudflare Durable Objects 今日免费读写配额已达上限，将于次日 00:00 UTC（北京时间 08:00）自动重置',
-            code: 'DO_QUOTA_EXCEEDED',
-            retryAfterSeconds: 60,
-          }, { 'Retry-After': '60' });
-        }
+        const quota = quotaResponse(err);
+        if (quota) return quota;
         if (Number.isInteger(err?.status) && err.status >= 400 && err.status < 600) {
           return json(err.status, { error: msg || '请求失败' });
         }

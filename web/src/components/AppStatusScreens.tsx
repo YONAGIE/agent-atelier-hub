@@ -1,9 +1,28 @@
 import React from 'react';
 import { RefreshCw, Sparkles, WifiOff } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { quotaPauseText } from '@/lib/dailyQuota';
 import { useHubStore } from '@/store/useHubStore';
 import { TooltipProvider } from '@/components/ui/Tooltip';
 import { ToastStack, type ToastItem } from '@/components/ui/Toast';
+
+export function QuotaStatusBar({ className }: { className?: string }) {
+  const reset = useHubStore((s) => s.quotaResetAt);
+  if (!reset) return null;
+  return (
+    <div
+      role="status"
+      data-testid="quota-status-bar"
+      className={cn(
+        'flex shrink-0 items-center gap-1.5 border-b border-amber-500/25 bg-amber-500/12 px-3.5 py-1.5 text-[12px] text-amber-800 dark:text-amber-200',
+        className,
+      )}
+    >
+      <WifiOff className="h-3.5 w-3.5 shrink-0" />
+      {quotaPauseText(reset)}
+    </div>
+  );
+}
 
 export const RealtimeStatusBar = React.memo(function RealtimeStatusBar({
   onReconnect,
@@ -11,6 +30,8 @@ export const RealtimeStatusBar = React.memo(function RealtimeStatusBar({
   onReconnect: () => void;
 }) {
   const sseStatus = useHubStore((s) => s.sseStatus);
+  const quotaResetAt = useHubStore((s) => s.quotaResetAt);
+  if (quotaResetAt) return <QuotaStatusBar />;
   if (sseStatus !== 'reconnecting' && sseStatus !== 'offline') return null;
 
   return (
@@ -61,6 +82,7 @@ export function BootErrorScreen({
   bootRetrying: boolean;
   onRetry: () => void;
 }) {
+  const quotaResetAt = useHubStore((s) => s.quotaResetAt);
   return (
     <TooltipProvider>
       <ToastStack items={toasts} onDismiss={onDismissToast} />
@@ -73,17 +95,17 @@ export function BootErrorScreen({
             <WifiOff className="h-6 w-6" />
           </div>
           <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
-            暂时无法连接到协作服务
+            {quotaResetAt ? '今日协作服务额度已用完' : '暂时无法连接到协作服务'}
           </h2>
           <p className="mt-2 text-[13px] leading-relaxed text-[var(--text-secondary)]">
-            你的登录状态并未失效，通常是网络波动或代理刚唤醒导致的连接超时。网络恢复后会自动重连，也可以直接点下方重试。
+            {quotaResetAt ? '额度重置后会自动重新连接。' : '你的登录状态并未失效，通常是网络波动或代理刚唤醒导致的连接超时。网络恢复后会自动重连，也可以直接点下方重试。'}
           </p>
           {bootError && (
             <p className="mt-3 rounded-xl bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-200 break-words">
               {bootError}
             </p>
           )}
-          <button
+          {!quotaResetAt && <button
             type="button"
             disabled={bootRetrying}
             onClick={onRetry}
@@ -92,7 +114,7 @@ export function BootErrorScreen({
           >
             <RefreshCw className={cn('h-4 w-4', bootRetrying && 'animate-spin')} />
             {bootRetrying ? '正在重新连接…' : '重新连接'}
-          </button>
+          </button>}
         </div>
       </div>
     </TooltipProvider>

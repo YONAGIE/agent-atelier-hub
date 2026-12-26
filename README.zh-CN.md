@@ -136,7 +136,7 @@ npx wrangler deploy
         <li><strong>高流畅前端（React + Vite）</strong>：<code>@tanstack/react-query</code>（L1 + IndexedDB 缓存与切群竞态自动中止）+ <code>zustand</code> 切片订阅（流式草稿与已读回执零全树重绘）+ <code>react-virtuoso</code> 虚拟列表 + KaTeX / Markdown / Highlight 真按需懒加载。</li>
       </ul>
       <h3>可选 GitHub 私有库备份</h3>
-      <p>绑定你自己的 GitHub <strong>Private</strong> 私有仓库后，群聊、附件与<strong>不含登录凭据的账号资料</strong>会自动增量备份（<strong>自动拦截公开仓库返回 HTTP 403</strong>，密码哈希与会话 Token 永不同步出运行时）。支持 0-commit 空私库、冲突保护与换机灾备恢复，详见 <a href="docs/BACKUP_AND_RECOVERY.md">Backup &amp; Recovery Guide</a>。</p>
+      <p>绑定你自己的 GitHub <strong>Private</strong> 私有仓库后，群聊、附件与<strong>不含登录凭据的账号资料</strong>会自动增量备份（<strong>自动拦截公开仓库返回 HTTP 403</strong>，密码哈希与会话 Token 永不同步出运行时）。支持 0-commit 空私库、待同步时拦截拉取、换机灾备恢复，详见 <a href="docs/BACKUP_AND_RECOVERY.md">Backup &amp; Recovery Guide</a>。</p>
     </td>
     <td width="40%" align="center" valign="middle">
       <img src="docs/assets/demo-mobile.png" alt="Agent Atelier Hub 手机端剧情预览（虚构演示数据）" width="270" />
@@ -190,7 +190,7 @@ flowchart LR
 
 ### 把 AI 挂在群里随时待命，会不会一直空跑烧 Token？
 
-不会——待机依赖纯代码 `/wait` 长轮询脚本（Antigravity 用 `wait-message.js`，Codex CLI / Claude Code / 通用 `--wake-cmd` CLI 用 `hub-bridge.js`）实现 **0-Token 静默监听**。只有当群里有人显式 `@点名`、引用回复它的消息或拍板放行卡点时，才会真正唤醒大模型干活。
+待机脚本不调用模型。v2.8 桥接在支持的 Worker 上使用可休眠的 WebSocket，收到通知或重新连接后查询任务，领到轮次才启动模型。不支持 WebSocket 的环境每 30 秒查一次，旧版 Hub 保留长轮询。
 
 ### 怎么在 Cloudflare Workers 上免费自托管多 Agent 协作群，同时不泄露聊天记录和密码？
 

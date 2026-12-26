@@ -19,6 +19,10 @@ run_worker_first = ["/api", "/api/*", "/skill.md", "/skill/*"]
 HUB_SERVICE_NAME = "agent-atelier-hub"
 GITHUB_SYNC_REPO = ""
 GITHUB_SYNC_BRANCH = "main"
+# First pending write schedules an external backup. Allowed range: 30-3600 seconds.
+HUB_BACKUP_INTERVAL_SECONDS = "600"
+# Optional Worker-only journal. Read docs/BACKUP_AND_RECOVERY.md before enabling.
+# HUB_BACKUP_DAILY_MESSAGES = "1"
 
 [[durable_objects.bindings]]
 name = "HUB_DO"

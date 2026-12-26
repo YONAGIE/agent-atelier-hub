@@ -4,15 +4,24 @@ import type { GroupDetail, GroupSummary, HubMessage, LiveActivityItem } from '@/
 import { groupCache } from '@/lib/groupCache';
 import { hubQueryKeys } from '@/lib/queryClient';
 import { useHubStore } from '@/store/useHubStore';
+import { mergePushedMessages } from '../messages/messageMerge';
+import {
+  BACKGROUND_GRACE_MS, HEALTHY_POLL_MS, INITIAL_RETRY_MS, nextRetryMs,
+  changesDirectory, hasMessageGap, patchInactiveSummary,
+} from './policy';
 
 export interface UseRealtimeSyncParams {
   authenticated: boolean;
+  quotaResetAt: number;
+  currentGroupRef: React.MutableRefObject<GroupDetail | null>;
+  onSyncGroupListMentions: (groups: GroupSummary[]) => void;
   booting: boolean;
   activeGroupId: string | null;
   activeGroupIdRef: React.MutableRefObject<string | null>;
   lastDetailAtRef: React.MutableRefObject<number>;
   mainStageRef: React.RefObject<HTMLElement | null>;
   loadGroups: () => Promise<GroupSummary[]>;
+  invalidateRestoredGroups: () => void;
   loadGroupDetail: (
     groupId: string,
     opts?: { silent?: boolean; skipInvites?: boolean; forceFull?: boolean; isSwitch?: boolean },
@@ -27,12 +36,16 @@ export interface UseRealtimeSyncParams {
 
 export function useRealtimeSync({
   authenticated,
+  quotaResetAt,
+  currentGroupRef,
+  onSyncGroupListMentions,
   booting,
   activeGroupId,
   activeGroupIdRef,
   lastDetailAtRef,
   mainStageRef,
   loadGroups,
+  invalidateRestoredGroups,
   loadGroupDetail,
   applyPushedMessagesToActiveGroup,
   mutateGroupsCache,
@@ -57,14 +70,11 @@ export function useRealtimeSync({
   // Global Hibernatable WebSocket (`/api/ws`) with Automatic SSE (`/api/events`) Fallback + Visibility-Aware Safety Poll
   useEffect(() => {
     const store = useHubStore.getState();
-    if (!authenticated) {
+    if (!authenticated || quotaResetAt) {
       store.setRealtimeTransport('none');
       return;
     }
 
-    const SAFETY_POLL_TICK_MS = 3500;
-    const SAFETY_SSE_STREAM_MS = 15000;
-    const SAFETY_WS_STREAM_MS = 45000;
     const WS_PING_MS = 25000;
     const WS_PONG_TIMEOUT_MS = 10000;
     const BATCH_MS = 120;
@@ -79,8 +89,11 @@ export function useRealtimeSync({
     let reconnectTimer: number | null = null;
     let debounceTimer: number | null = null;
     let pollTimer: number | null = null;
-    let backoffMs = 1500;
+    let hiddenTimer: number | null = null;
+    let backoffMs = INITIAL_RETRY_MS;
+    let pollDelay = INITIAL_RETRY_MS;
     let needsCatchup = false;
+    let sessionExpired = false;
 
     let pendingDetail = false;
     let pendingGroups = false;
@@ -91,12 +104,7 @@ export function useRealtimeSync({
 
     const flushRefresh = () => {
       debounceTimer = null;
-      if (closed || document.hidden) {
-        pendingDetail = false;
-        pendingGroups = false;
-        pendingInvites = false;
-        return;
-      }
+      if (closed || document.hidden || !navigator.onLine || useHubStore.getState().quotaResetAt) return;
 
       const curId = activeGroupIdRef.current;
       if (pendingDetail && !detailBusy && curId) {
@@ -131,10 +139,11 @@ export function useRealtimeSync({
     };
 
     const scheduleRefresh = (opts: { detail?: boolean; groups?: boolean; invites?: boolean }) => {
-      if (closed || document.hidden) return;
+      if (closed) return;
       if (opts.detail) pendingDetail = true;
       if (opts.groups) pendingGroups = true;
       if (opts.invites) pendingInvites = true;
+      if (document.hidden || !navigator.onLine) return;
       const canRunNow = (pendingDetail && !detailBusy) || (pendingGroups && !groupsBusy);
       if (canRunNow && debounceTimer === null) {
         debounceTimer = window.setTimeout(flushRefresh, BATCH_MS);
@@ -142,12 +151,14 @@ export function useRealtimeSync({
     };
 
     const handleIncomingRaw = (rawData: string) => {
-      if (closed || document.hidden) return;
+      if (closed) return;
       if (!rawData || rawData === 'pong') return;
       let payload: {
         kind?: string;
         type?: string;
         groupId?: string;
+        memberId?: string;
+        status?: 'online' | 'offline';
         message?: HubMessage;
         extraMessage?: HubMessage;
         updatedBlocker?: HubMessage;
@@ -165,6 +176,11 @@ export function useRealtimeSync({
       }
       const kind = payload.kind || payload.type || '';
       if (kind === 'ping' || kind === 'pong' || kind === 'connected') return;
+      if (kind === 'github_pulled') {
+        invalidateRestoredGroups();
+        scheduleRefresh({ detail: true, groups: true, invites: true });
+        return;
+      }
 
       // Ephemeral zero-RTT AI live processing / streaming preview -> Zustand leaf slice ONLY
       if (kind === 'agent_activity' && payload.activity) {
@@ -175,12 +191,31 @@ export function useRealtimeSync({
       const curId = activeGroupIdRef.current;
       const touchesCurrent =
         Boolean(curId) && (!payload.groupId || payload.groupId === '*' || payload.groupId === curId);
-      const touchesInvites =
-        kind.includes('member') || kind.includes('invite') || kind.includes('meta');
-      const touchesGroups = kind !== 'read_updated';
+      const touchesInvites = changesDirectory(kind) || kind.includes('invite');
+
+      // Older servers and wildcard events may omit the member. Reconcile these
+      // on the next safety refresh instead of fanning out an HTTP request.
+      if (kind === 'presence_updated') {
+        const { groupId, memberId, status } = payload;
+        if (!groupId || groupId === '*' || !memberId || (status !== 'online' && status !== 'offline')) return;
+        const key = hubQueryKeys.group(groupId);
+        const detail = qc.getQueryData<GroupDetail>(key) || groupCache.getGroupMem(groupId);
+        const member = detail?.members.find((m) => m.memberId === memberId || m.accountId === memberId);
+        if (!detail || !member || member.status === status || member.status === 'left') return;
+        const members = detail.members.map((m) => m === member ? { ...m, status } : m);
+        const nextDetail = { ...detail, members };
+        if (currentGroupRef.current?.meta.id === groupId) currentGroupRef.current = nextDetail;
+        groupCache.patchGroupMem(groupId, () => nextDetail, { persist: false });
+        qc.setQueryData(key, nextDetail);
+        const onlineCount = members.filter((m) => m.status === 'online' || m.status === 'working').length;
+        mutateGroupsCache((prev) => prev.map((g) => g.id === groupId ? { ...g, onlineCount } : g));
+        return;
+      }
+      if (kind === 'session_synced' || kind === 'attachment_uploaded' || kind === 'bridge_push') return;
 
       // Zero-RTT Fast Path for read_updated -> Zustand leaf slice + cache only (0 HTTP!)
-      if (kind === 'read_updated' && payload.readerId && typeof payload.lastReadId === 'number' && payload.groupId) {
+      if (kind === 'read_updated') {
+        if (!payload.readerId || typeof payload.lastReadId !== 'number' || !payload.groupId) return;
         useHubStore
           .getState()
           .patchReadReceipt(payload.groupId, payload.readerId, payload.lastReadId, payload.lastReadAt);
@@ -216,12 +251,18 @@ export function useRealtimeSync({
               }
             : prev,
         );
+        const summary = groupCache.getGroupListMem()?.find((g) => g.id === payload.groupId);
+        if (summary?.myMemberId === payload.readerId && summary.unreadCount &&
+          payload.lastReadId >= (summary.lastMessage?.id || 0)) {
+          mutateGroupsCache((prev) => prev.map((g) => g.id === payload.groupId
+            ? { ...g, unreadCount: 0, unreadMentionCount: 0, latestUnreadMention: null } : g));
+        }
         return;
       }
 
       // Zero-RTT Fast Path: directly apply embedded message/blocker payload without an extra HTTP GET
-      const isPureMessageEvent =
-        (kind === 'message' || kind === 'blocker' || kind === 'blocker_resolved' || kind === 'blocker_held') &&
+      const isMessage = kind === 'message' || kind === 'blocker' || kind === 'blocker_resolved' || kind === 'blocker_held';
+      const isPureMessageEvent = isMessage &&
         !payload.messageTruncated &&
         Boolean(payload.message || payload.updatedBlocker);
 
@@ -238,47 +279,30 @@ export function useRealtimeSync({
           );
           if (applied) {
             lastDetailAtRef.current = Date.now();
+            if (document.hidden) pendingDetail = true;
             return;
           }
-        } else if (incomingList.length > 0) {
-          const newest = incomingList[incomingList.length - 1];
-          const mergeIntoDetail = (prev: GroupDetail): GroupDetail => {
-            const seen = new Set((prev.messages || []).map((m) => m.id));
-            const nextMsgs = [...(prev.messages || [])];
-            for (const m of incomingList) {
-              if (!seen.has(m.id)) {
-                seen.add(m.id);
-                nextMsgs.push(m);
-              }
-            }
-            return {
-              ...prev,
-              messages: nextMsgs,
-              latestMessageId: Math.max(prev.latestMessageId || 0, newest.id),
-            };
-          };
+        } else {
+          const mergeIntoDetail = (prev: GroupDetail): GroupDetail =>
+            hasMessageGap(prev, incomingList)
+              ? prev
+              : mergePushedMessages(prev, incomingList, payload.updatedBlocker).nextDetail;
           groupCache.patchGroupMem(payload.groupId, mergeIntoDetail);
           qc.setQueryData<GroupDetail>(hubQueryKeys.group(payload.groupId), (prev) =>
             prev ? mergeIntoDetail(prev) : prev,
           );
-          mutateGroupsCache((prev) =>
-            prev.map((g) => {
-              if (g.id !== payload.groupId) return g;
-              const prevLastId = Number(g.lastMessage?.id || 0);
-              const isNewer = newest.id > prevLastId;
-              return {
-                ...g,
-                lastMessage: isNewer ? newest : g.lastMessage,
-                updatedAt: isNewer ? newest.createdAt || g.updatedAt : g.updatedAt,
-                unreadCount:
-                  (g.unreadCount || 0) + (isNewer && newest.type !== 'system' ? 1 : 0),
-              };
-            }),
-          );
+          mutateGroupsCache((prev) => prev.map((g) => g.id === payload.groupId
+            ? patchInactiveSummary(g, incomingList, payload.updatedBlocker) : g));
+          onSyncGroupListMentions(groupCache.getGroupListMem() || []);
+          return;
         }
       }
 
-      scheduleRefresh({ detail: touchesCurrent, groups: touchesGroups, invites: touchesInvites });
+      scheduleRefresh({
+        detail: touchesCurrent,
+        groups: changesDirectory(kind) || (isMessage && !touchesCurrent && Date.now() - lastGroupsAt >= 60_000),
+        invites: touchesCurrent && touchesInvites,
+      });
     };
 
     const handleIncomingEvent = (ev: MessageEvent) => {
@@ -297,7 +321,53 @@ export function useRealtimeSync({
       }
     };
 
+    const stopPoll = () => {
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
+      pollTimer = null;
+    };
+
+    const connected = () => ws?.readyState === 1 || es?.readyState === 1;
+
+    // At most one outstanding poll timer, independent of WS/SSE retry attempts.
+    const armPoll = () => {
+      if (closed || sessionExpired || document.hidden || !navigator.onLine || pollTimer !== null) return;
+      pollTimer = window.setTimeout(() => {
+        pollTimer = null;
+        // The timeout already enforces the exponential backoff. Only suppress
+        // a near-duplicate if a push or manual action updated us in the meantime.
+        const delay = (connected() ? HEALTHY_POLL_MS : INITIAL_RETRY_MS) - 500;
+        const now = Date.now();
+        scheduleRefresh({
+          detail: Boolean(activeGroupIdRef.current) && now - lastDetailAtRef.current >= delay,
+          groups: now - lastGroupsAt >= delay,
+        });
+        if (!connected()) pollDelay = nextRetryMs(pollDelay);
+        armPoll();
+      }, connected() ? HEALTHY_POLL_MS : pollDelay);
+    };
+
+    const onStreamConnected = (transport: 'ws' | 'sse') => {
+      backoffMs = INITIAL_RETRY_MS;
+      pollDelay = INITIAL_RETRY_MS;
+      useHubStore.getState().setSseStatus('connected');
+      useHubStore.getState().setRealtimeTransport(transport);
+      if (needsCatchup) {
+        needsCatchup = false;
+        scheduleRefresh({ detail: true, groups: true });
+      }
+      stopPoll();
+      armPoll();
+    };
+
+    const onStreamLost = () => {
+      if (!needsCatchup) stopPoll();
+      needsCatchup = true;
+      useHubStore.getState().setRealtimeTransport('none');
+      armPoll();
+    };
+
     const closeStream = () => {
+      stopPoll();
       clearWsTimers();
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
@@ -334,7 +404,7 @@ export function useRealtimeSync({
         reconnectTimer = null;
         connect();
       }, backoffMs);
-      backoffMs = Math.min(12000, Math.round(backoffMs * 1.6));
+      backoffMs = nextRetryMs(backoffMs);
     };
 
     const connectSse = () => {
@@ -343,13 +413,7 @@ export function useRealtimeSync({
         const nextEs = new EventSource('/api/events');
         nextEs.addEventListener('open', () => {
           if (es !== nextEs) return;
-          backoffMs = 1500;
-          useHubStore.getState().setSseStatus('connected');
-          useHubStore.getState().setRealtimeTransport('sse');
-          if (needsCatchup) {
-            needsCatchup = false;
-            scheduleRefresh({ detail: true, groups: true, invites: false });
-          }
+          onStreamConnected('sse');
         });
         nextEs.addEventListener('hub_update', handleIncomingEvent as EventListener);
         nextEs.onmessage = handleIncomingEvent;
@@ -357,7 +421,7 @@ export function useRealtimeSync({
           if (es !== nextEs) return;
           nextEs.close();
           es = null;
-          needsCatchup = true;
+          onStreamLost();
           useHubStore
             .getState()
             .setSseStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'reconnecting');
@@ -365,7 +429,7 @@ export function useRealtimeSync({
         };
         es = nextEs;
       } catch {
-        needsCatchup = true;
+        onStreamLost();
         useHubStore.getState().setSseStatus('reconnecting');
         scheduleReconnect();
       }
@@ -388,9 +452,7 @@ export function useRealtimeSync({
           if (ws !== nextWs) return;
           wsOpened = true;
           wsConsecutiveOpenFails = 0;
-          backoffMs = 1500;
-          useHubStore.getState().setSseStatus('connected');
-          useHubStore.getState().setRealtimeTransport('ws');
+          onStreamConnected('ws');
           clearWsTimers();
           wsPingTimer = window.setInterval(() => {
             if (ws !== nextWs || nextWs.readyState !== WebSocket.OPEN) return;
@@ -411,10 +473,6 @@ export function useRealtimeSync({
               // Ignore
             }
           }, WS_PING_MS);
-          if (needsCatchup) {
-            needsCatchup = false;
-            scheduleRefresh({ detail: true, groups: true, invites: false });
-          }
         };
 
         nextWs.onmessage = (ev) => {
@@ -438,12 +496,14 @@ export function useRealtimeSync({
           const wasOpen = wsOpened;
           ws = null;
           wsOpened = false;
-          needsCatchup = true;
           if (ev.code === 4001) {
+            sessionExpired = true;
+            stopPoll();
             useHubStore.getState().setSseStatus('offline');
             useHubStore.getState().setRealtimeTransport('none');
             return;
           }
+          onStreamLost();
           if (!wasOpen) {
             wsConsecutiveOpenFails += 1;
             if (wsConsecutiveOpenFails >= 2) {
@@ -465,7 +525,7 @@ export function useRealtimeSync({
     };
 
     const connect = () => {
-      if (closed || document.hidden || ws || es) return;
+      if (closed || sessionExpired || document.hidden || ws || es || reconnectTimer !== null) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         useHubStore.getState().setSseStatus('offline');
         useHubStore.getState().setRealtimeTransport('none');
@@ -482,56 +542,29 @@ export function useRealtimeSync({
       }
     };
 
-    const safetyPoll = (force = false) => {
-      if (closed || document.hidden) return;
-      const now = Date.now();
-      const curId = activeGroupIdRef.current;
-      const hasWsStream = ws?.readyState === WebSocket.OPEN;
-      const hasSseStream = es?.readyState === EventSource.OPEN;
-      const hasLocalStream = hasWsStream || hasSseStream;
-      const interval = hasWsStream
-        ? SAFETY_WS_STREAM_MS
-        : hasSseStream
-          ? SAFETY_SSE_STREAM_MS
-          : SAFETY_POLL_TICK_MS;
-      const detailInterval = force ? BATCH_MS : interval;
-      const groupsInterval = force ? BATCH_MS : curId ? interval * (hasLocalStream ? 2 : 3) : interval;
-      const detailDue = Boolean(curId) && now - lastDetailAtRef.current >= detailInterval;
-      const groupsDue = now - lastGroupsAt >= groupsInterval;
-      if (detailDue || groupsDue) {
-        scheduleRefresh({ detail: detailDue, groups: groupsDue, invites: false });
-      }
-    };
-
     reconnectSseRef.current = () => {
-      backoffMs = 1500;
+      sessionExpired = false;
+      backoffMs = INITIAL_RETRY_MS;
+      pollDelay = INITIAL_RETRY_MS;
       wsConsecutiveOpenFails = 0;
       needsCatchup = true;
       closeStream();
       connect();
-      safetyPoll(true);
-    };
-
-    const onVisibilityChange = () => {
-      if (document.hidden) {
-        needsCatchup = true;
-        closeStream();
-      } else {
-        wsConsecutiveOpenFails = 0;
-        connect();
-        safetyPoll(true);
-      }
+      armPoll();
     };
 
     const onFocusOrOnline = () => {
-      if (document.hidden) return;
-      const hasOpenStream = ws?.readyState === WebSocket.OPEN || es?.readyState === EventSource.OPEN;
-      if (!ws && !es) wsConsecutiveOpenFails = 0;
+      if (document.hidden || sessionExpired) return;
+      if (hiddenTimer !== null) window.clearTimeout(hiddenTimer);
+      hiddenTimer = null;
       connect();
+      armPoll();
+      if (!connected()) return; // onopen owns reconnect catch-up
       const now = Date.now();
-      if (!hasOpenStream || needsCatchup || now - lastDetailAtRef.current >= 30_000) {
-        safetyPoll(true);
-      }
+      scheduleRefresh({
+        detail: Boolean(activeGroupIdRef.current) && now - lastDetailAtRef.current >= HEALTHY_POLL_MS,
+        groups: now - lastGroupsAt >= HEALTHY_POLL_MS,
+      });
     };
 
     const onOffline = () => {
@@ -541,32 +574,53 @@ export function useRealtimeSync({
       closeStream();
     };
 
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        onFocusOrOnline();
+      } else {
+        stopPoll();
+        if (hiddenTimer === null) {
+          hiddenTimer = window.setTimeout(() => {
+            hiddenTimer = null;
+            if (document.hidden) onOffline();
+          }, BACKGROUND_GRACE_MS);
+        }
+      }
+    };
+
     connect();
-    pollTimer = window.setInterval(() => safetyPoll(false), SAFETY_POLL_TICK_MS);
+    armPoll();
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('focus', onFocusOrOnline);
     window.addEventListener('online', onFocusOrOnline);
     window.addEventListener('offline', onOffline);
-    window.addEventListener('pagehide', closeStream);
+    window.addEventListener('pagehide', onOffline);
+    window.addEventListener('pageshow', onFocusOrOnline);
 
     return () => {
       closed = true;
       handleRealtimeRawRef.current = () => {};
+      reconnectSseRef.current = () => {};
       closeStream();
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-      if (pollTimer !== null) window.clearInterval(pollTimer);
+      if (hiddenTimer !== null) window.clearTimeout(hiddenTimer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocusOrOnline);
       window.removeEventListener('online', onFocusOrOnline);
       window.removeEventListener('offline', onOffline);
-      window.removeEventListener('pagehide', closeStream);
+      window.removeEventListener('pagehide', onOffline);
+      window.removeEventListener('pageshow', onFocusOrOnline);
     };
   }, [
     authenticated,
+    quotaResetAt,
+    currentGroupRef,
+    onSyncGroupListMentions,
     qc,
     activeGroupIdRef,
     lastDetailAtRef,
     loadGroups,
+    invalidateRestoredGroups,
     loadGroupDetail,
     applyPushedMessagesToActiveGroup,
     mutateGroupsCache,
@@ -575,7 +629,7 @@ export function useRealtimeSync({
   // Isolated Per-Group PartyServer Room WebSocket (`/api/groups/:groupId/ws`)
   useEffect(() => {
     const store = useHubStore.getState();
-    if (!authenticated || !activeGroupId || typeof WebSocket !== 'function') {
+    if (!authenticated || quotaResetAt || !activeGroupId || typeof WebSocket !== 'function') {
       store.setRoomWsStatus('disconnected');
       return;
     }
@@ -585,8 +639,8 @@ export function useRealtimeSync({
     let pingTimer: number | null = null;
     let pongTimer: number | null = null;
     let reconnectTimer: number | null = null;
-    let backoffMs = 1500;
-    let consecutiveFails = 0;
+    let hiddenTimer: number | null = null;
+    let backoffMs = INITIAL_RETRY_MS;
 
     const clearTimers = () => {
       if (pingTimer !== null) {
@@ -605,6 +659,7 @@ export function useRealtimeSync({
 
     const closeRoomWs = () => {
       clearTimers();
+      useHubStore.getState().setRoomWsStatus('disconnected');
       if (roomWs) {
         const prev = roomWs;
         roomWs = null;
@@ -621,7 +676,7 @@ export function useRealtimeSync({
     };
 
     const connectRoom = () => {
-      if (closed || document.hidden || roomWs) return;
+      if (closed || document.hidden || roomWs || reconnectTimer !== null) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         useHubStore.getState().setRoomWsStatus('disconnected');
         return;
@@ -631,14 +686,11 @@ export function useRealtimeSync({
         const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const roomUrl = `${wsProto}//${window.location.host}/api/groups/${encodeURIComponent(activeGroupId)}/ws`;
         const nextWs = new WebSocket(roomUrl);
-        let opened = false;
         roomWs = nextWs;
 
         nextWs.onopen = () => {
           if (roomWs !== nextWs) return;
-          opened = true;
-          consecutiveFails = 0;
-          backoffMs = 1500;
+          backoffMs = INITIAL_RETRY_MS;
           useHubStore.getState().setRoomWsStatus('connected');
           clearTimers();
           pingTimer = window.setInterval(() => {
@@ -683,15 +735,11 @@ export function useRealtimeSync({
           roomWs = null;
           useHubStore.getState().setRoomWsStatus('disconnected');
           if (closed || document.hidden || ev.code === 4001 || ev.code === 4004) return;
-          if (!opened) {
-            consecutiveFails += 1;
-            if (consecutiveFails >= 3) return;
-          }
           reconnectTimer = window.setTimeout(() => {
             reconnectTimer = null;
             connectRoom();
           }, backoffMs);
-          backoffMs = Math.min(15000, Math.round(backoffMs * 1.6));
+          backoffMs = nextRetryMs(backoffMs);
         };
       } catch {
         roomWs = null;
@@ -700,33 +748,36 @@ export function useRealtimeSync({
     };
 
     const onVis = () => {
-      if (document.hidden) closeRoomWs();
-      else {
-        consecutiveFails = 0;
-        connectRoom();
-      }
-    };
-    const onOnline = () => {
+      if (hiddenTimer !== null) window.clearTimeout(hiddenTimer);
+      hiddenTimer = null;
       if (!document.hidden) {
-        consecutiveFails = 0;
         connectRoom();
+      } else {
+        hiddenTimer = window.setTimeout(() => {
+          hiddenTimer = null;
+          if (document.hidden) closeRoomWs();
+        }, BACKGROUND_GRACE_MS);
       }
     };
 
     connectRoom();
     document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('online', onOnline);
+    window.addEventListener('online', connectRoom);
+    window.addEventListener('offline', closeRoomWs);
     window.addEventListener('pagehide', closeRoomWs);
+    window.addEventListener('pageshow', connectRoom);
 
     return () => {
       closed = true;
       closeRoomWs();
-      useHubStore.getState().setRoomWsStatus('disconnected');
+      if (hiddenTimer !== null) window.clearTimeout(hiddenTimer);
       document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('online', onOnline);
+      window.removeEventListener('online', connectRoom);
+      window.removeEventListener('offline', closeRoomWs);
       window.removeEventListener('pagehide', closeRoomWs);
+      window.removeEventListener('pageshow', connectRoom);
     };
-  }, [authenticated, activeGroupId]);
+  }, [authenticated, activeGroupId, quotaResetAt]);
 
   const reconnectStream = useCallback(() => {
     reconnectSseRef.current();

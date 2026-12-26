@@ -17,6 +17,8 @@ import type {
   TrackItem,
   UserAccount,
 } from '@/types/hub';
+import { isDailyQuotaError, nextQuotaReset, quotaPauseText } from '@/lib/dailyQuota';
+import { useHubStore } from '@/store/useHubStore';
 
 export class ApiError extends Error {
   status: number;
@@ -57,9 +59,14 @@ async function requestJson<T>(
     body?: unknown;
     signal?: AbortSignal;
     timeoutMs?: number;
+    keepalive?: boolean;
   } = {},
 ): Promise<T> {
   const rawMethod = opts.method || 'GET';
+  const { quotaResetAt } = useHubStore.getState();
+  if (rawMethod === 'GET' && quotaResetAt > Date.now()) {
+    throw new ApiError(503, quotaPauseText(quotaResetAt), { code: 'DO_QUOTA_EXCEEDED' });
+  }
   const headers: Record<string, string> = {};
   let fetchMethod: string = rawMethod;
 
@@ -102,6 +109,7 @@ async function requestJson<T>(
       headers,
       body: bodyStr,
       credentials: 'same-origin',
+      keepalive: opts.keepalive,
       signal: controller.signal,
     });
   } catch (err) {
@@ -124,6 +132,11 @@ async function requestJson<T>(
     }
   }
   if (!res.ok) {
+    if (isDailyQuotaError(res.status, data)) {
+      const reset = nextQuotaReset(Date.now(), data);
+      useHubStore.getState().setQuotaResetAt(reset);
+      throw new ApiError(res.status, quotaPauseText(reset), data);
+    }
     const errMsg =
       (data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
@@ -376,6 +389,7 @@ export const api = {
     requestJson<{ receipt: unknown }>(`/api/groups/${encodeURIComponent(groupId)}/read`, {
       method: 'POST',
       body: { upToMessageId },
+      keepalive: true,
     }),
 
   resolveBlocker: (

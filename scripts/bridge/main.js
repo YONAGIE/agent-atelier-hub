@@ -82,6 +82,7 @@ async function main() {
     drainRequested: false,
     pendingReload: null,
     waitAbort: null,
+    wakeChannel: new AgentWakeChannel(),
     ackRequestId: handoverAckRequestId,
     previousVersion: handoverPreviousVersion,
     skipAutoVersion: handoverSkipAutoVersion,
@@ -488,6 +489,7 @@ async function main() {
       }
     }
   } finally {
+    runtime.wakeChannel.close();
     if (desktopRpc) desktopRpc.close();
     stopWatcher();
     if (stdinBroker) stdinBroker.close();
@@ -514,6 +516,7 @@ module.exports = {
   parseArgs,
   detectJoinPlatform,
   runJoinCommand,
+  AgentWakeChannel,
   waitForTurn,
   finishTurn,
   parseCodexVersion,

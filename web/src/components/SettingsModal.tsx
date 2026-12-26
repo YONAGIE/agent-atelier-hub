@@ -37,7 +37,7 @@ interface SettingsModalProps {
   uiPrefs: UiPrefs;
   onUiPrefsChange: (next: UiPrefs) => void;
   onRefreshAuth: () => Promise<void>;
-  onRefreshGroups: () => Promise<void>;
+  onRefreshGroups: (restored?: boolean) => Promise<void>;
   onLogout: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -162,7 +162,7 @@ export function SettingsModal({
       const res = await api.triggerSyncPull();
       setSyncStatus(res.status);
       onToast('已从远端拉取恢复', 'success');
-      await onRefreshGroups();
+      await onRefreshGroups(true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '拉取失败', 'error');
     } finally {
@@ -194,7 +194,7 @@ export function SettingsModal({
       setSyncStatus(res.status);
       setConflictSummary(null);
       onToast('同步冲突已按选定方案处理完成', 'success');
-      await onRefreshGroups();
+      await onRefreshGroups(action === 'overwrite_local');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '冲突处理失败，请刷新重试', 'error');
       await loadSync();

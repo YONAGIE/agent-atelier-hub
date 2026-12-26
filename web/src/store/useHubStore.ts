@@ -9,6 +9,8 @@ export const EMPTY_ACTIVITIES: LiveActivityItem[] = [];
 export const EMPTY_RECEIPTS: Record<string, ReadReceiptEntry> = {};
 
 interface HubRuntimeState {
+  quotaResetAt: number;
+  setQuotaResetAt: (timestamp: number) => void;
   sseStatus: RealtimeStatus;
   realtimeTransport: RealtimeTransport;
   roomWsStatus: RoomWsStatus;
@@ -42,6 +44,8 @@ interface HubRuntimeState {
 }
 
 export const useHubStore = create<HubRuntimeState>((set) => ({
+  quotaResetAt: 0,
+  setQuotaResetAt: (timestamp) => set({ quotaResetAt: timestamp }),
   sseStatus: 'connecting',
   realtimeTransport: 'none',
   roomWsStatus: 'disconnected',

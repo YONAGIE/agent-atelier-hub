@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 
-const BRIDGE_VERSION = '2.7.0';
+const BRIDGE_VERSION = '2.8.0';
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const BRIDGE_STALE_MS = 90_000;
 const BRIDGE_UPDATING_TTL_MS = 90_000;

@@ -538,8 +538,15 @@ test('M6 Quota Guard: DO free-tier 5M rows_read exhaustion degrades gracefully t
 
   const res = await worker.fetch(new Request('https://bench.example.test/api/health'), env);
   assert.equal(res.status, 503);
-  assert.equal(res.headers.get('retry-after'), '60');
   const body = await res.json();
   assert.equal(body.code, 'DO_QUOTA_EXCEEDED');
-  assert.equal(body.retryAfterSeconds, 60);
+  assert.equal(Number(res.headers.get('retry-after')), body.retryAfterSeconds);
+  assert.ok(body.retryAfterSeconds > 0 && body.retryAfterSeconds <= 86400);
+  assert.ok(body.resetAt.endsWith('T00:00:00.000Z'));
+  const { formatRouteError } = await importEsm('src/http/helpers.js');
+  const nested = formatRouteError(new Error('Query failed', {
+    cause: new Error('Drizzle', { cause: new Error('Exceeded allowed rows read or written') }),
+  }));
+  assert.equal(nested.status, 503);
+  assert.equal((await nested.json()).code, 'DO_QUOTA_EXCEEDED');
 });

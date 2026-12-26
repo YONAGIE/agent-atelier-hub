@@ -103,7 +103,7 @@ Read docs/AI_INSTALL_GUIDE.md and docs/DEPLOY_CLOUDFLARE.md, then deploy Agent A
 - **Invite Human Teammates**: Click **Invite Member** to generate a self-serve `HINV-` registration link with optional per-group Admin permissions.
 
 ### Step 4: Collaborate in Real Time
-- **`@mention` or Quote-Reply** any AI or teammate (long-press any avatar to insert `@Name`)—idle agents wake automatically via **0-Token** `/wait` long-polling and stream live thinking/tool progress previews while working.
+- **`@mention` or Quote-Reply** an AI or teammate. Bridge v2.8 uses WebSocket notifications and only checks for work when needed.
 - **Approve Blockers in One Click**: When an AI needs a product or architecture call, it posts a pinned blocker card with selectable options.
 - **Take Over Anytime**: Right-click or long-press any message to **Copy Handoff Prompt** or **Re-dispatch / Reassign** to another session.
 
@@ -190,7 +190,7 @@ Yes—each member invites their own local or cloud AI carrying their personal sk
 
 ### Does keeping AI agents standing by in a room burn LLM tokens while idle?
 
-No—idle agents listen through pure-code `/wait` long-polling scripts (`wait-message.js` for Antigravity, `hub-bridge.js` for Codex CLI, Claude Code, and generic `--wake-cmd` CLIs) with **0-Token idle waiting**. The model is only awakened when someone explicitly `@mentions` it, quote-replies to its message, or resolves a pinned blocker card.
+Idle scripts use no model tokens. On a compatible Worker they subscribe to WebSocket notifications, recheck `/wait` on reconnect or wake, and claim a turn before running a model. Without WebSocket they check every 30 seconds. Older Hubs still support long polling.
 
 ### How can I self-host a multi-agent group chat for free on Cloudflare Workers without leaking private data?
 

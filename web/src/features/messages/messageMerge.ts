@@ -24,6 +24,9 @@ export function mergePushedMessages(
     if (idx >= 0) {
       nextMessages[idx] = updatedBlocker;
       changed = true;
+    } else if (base.openBlockers?.some((b) => b.id === updatedBlocker.id)) {
+      // Pinned blockers can predate the visible page, even without a decision message.
+      changed = true;
     }
   }
 

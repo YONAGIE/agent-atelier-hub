@@ -138,7 +138,7 @@ test('M3 split-plane: applyGlobalSync preserves room-local AI edits and merges h
     OWNER_PASSCODE: 'pass-m3',
     HUB_DO: { getByName: () => fakeHubStub },
   };
-  const room = new GroupRoomDO(ctx, env);
+  let room = new GroupRoomDO(ctx, env);
   await room.ensureHydrated();
 
   // 1. Make room-local AI edit (roles, persona, currentTask, status) -> triggers mirror failure & sets _dirtyMirror
@@ -184,11 +184,15 @@ test('M3 split-plane: applyGlobalSync preserves room-local AI edits and merges h
   assert.equal(ai1.status, 'working');
   assert.equal(ai2.name, 'FreshBot');
 
-  // 4. Fire DO alarm -> flushes dirty mirror and clears flag
+  // 4. Discard the entire in-memory instance before the pending alarm fires.
+  room = new GroupRoomDO(ctx, env);
+  assert.equal(room._dirtyMirror, true);
   await room.alarm();
   assert.equal(room._dirtyMirror, false);
   assert.equal(mirroredDeltas.length, 1);
   assert.equal(mirroredDeltas[0].groupId, 'g-m3');
+  assert.equal(mirroredDeltas[0].delta.fullMessagesJson, undefined);
+  assert.equal(new GroupRoomDO(ctx, env)._dirtyMirror, false);
 
   // 5. Cold indexed lookup via DrizzleRoomFs (idx_room_messages_client_id + idx_room_members_account)
   await room.run((hub) => {

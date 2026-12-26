@@ -98,6 +98,8 @@ export interface GroupSummary {
   unreadMentionCount?: number;
   latestUnreadMention?: UnreadMentionSummary | null;
   openBlockerCount?: number;
+  /** Local deduplication window for resolution events with no new message ID. */
+  recentResolvedBlockerIds?: number[];
   lastMessage?: {
     id?: number;
     memberId?: string;

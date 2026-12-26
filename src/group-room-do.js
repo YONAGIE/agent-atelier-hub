@@ -9,6 +9,7 @@ import { eq } from 'drizzle-orm';
 import { Buffer } from 'node:buffer';
 import { posix } from 'node:path';
 import core from '../hub-core.js';
+import mentions from './core/mentions.cjs';
 import {
   ensureRoomSchema,
   roomAttachmentChunks,
@@ -16,17 +17,22 @@ import {
   roomMembers,
   roomMessages,
   roomMeta,
+  roomReadReceipts,
   roomSchema,
   roomSessions,
 } from './db/room-schema.js';
 import { DrizzleRoomFs, createRoomRamCache } from './db/drizzle-room-fs.js';
-import { RoomAttachmentStore } from './storage/attachments.js';
-import { createRoomRuntime } from './runtime/room-runtime.js';
+import { RoomAttachmentStore, verifyLegacySource } from './storage/attachments.js';
+import { createRoomRuntime, WAKE_KINDS } from './runtime/room-runtime.js';
 import { routeRequest } from './app.js';
 import { digest, hex, verifyRoomAuth } from './http/helpers.js';
 
 const AUTH_CACHE_TTL_MS = 60_000;
 const AUTH_CACHE_MAX_ENTRIES = 256;
+const LEGACY_BATCH_FILES = 8;
+const LEGACY_BATCH_BYTES = 4 * 1024 * 1024;
+const LEGACY_DELAY_MS = 30_000;
+const LEGACY_MAX_PASSES = 5;
 
 /**
  * Isolated per-group Durable Object built on Cloudflare PartyServer (`Server`) + Drizzle ORM (`drizzle-orm/durable-sqlite`).
@@ -45,12 +51,20 @@ export class GroupRoomDO extends Server {
     this.runtime = 'workers';
     this.rawSql = ctx.storage.sql;
     ensureRoomSchema(this.rawSql);
+    // The partial index becomes empty once the last pointer is copied.
+    this.rawSql.exec(`CREATE INDEX IF NOT EXISTS idx_room_legacy_pending
+      ON room_attachments(stored_name) WHERE storage_backend = 'legacy_hub'`);
+    this._legacyEpoch = 0;
     this.db = drizzle(ctx.storage, { schema: roomSchema });
     this.authCache = new Map();
     this.accountsSnapshot = [];
     this.roomCache = createRoomRamCache();
     this.roomVersion = 0;
-    this._dirtyMirror = false;
+    this._dirtyMirror = Boolean(this.#getMetaRow('mirror_dirty'));
+    this._mirrorChain = Promise.resolve();
+    this._pendingMirrors = 0;
+    this._activeOps = 0;
+    this.avatarLookups = new Map();
     this._fallbackGroupId = ctx.id?.name || '';
     this._hydratingPromise = null;
     this.roomRuntime = createRoomRuntime({
@@ -78,7 +92,7 @@ export class GroupRoomDO extends Server {
   getGroupId() {
     if (this.ctx?.id?.name) return this.ctx.id.name;
     try {
-      return this.name;
+      return this.name || this._fallbackGroupId || '';
     } catch {
       return this._fallbackGroupId || '';
     }
@@ -93,7 +107,7 @@ export class GroupRoomDO extends Server {
     }
   }
 
-  async #scheduleMirrorRetryAlarm(delayMs = 15_000) {
+  async #scheduleRoomAlarm(delayMs) {
     if (typeof this.ctx?.storage?.setAlarm !== 'function') return;
     try {
       const when = Date.now() + delayMs;
@@ -104,35 +118,133 @@ export class GroupRoomDO extends Server {
     } catch { /* ignore outside Workers alarm runtime */ }
   }
 
+  // Serialize outbound writes in commit order. Persist only failed paths/IDs,
+  // never a second copy of the message log or binary payloads.
+  #enqueueMirror(job) {
+    this._pendingMirrors++;
+    const queued = this._mirrorChain.then(job, job).finally(() => { this._pendingMirrors--; });
+    this._mirrorChain = queued.catch(() => {});
+    return queued;
+  }
+
   async alarm() {
-    if (!this._dirtyMirror) return;
-    const gid = this.getGroupId();
+    // Alarms can wake a hibernated instance before its first HTTP request.
+    const gid = this.getGroupId() || JSON.parse(this.#getMetaRow('meta') || '{}').id;
     if (!gid) return;
-    await this.#flushDirtyMirror(gid);
+    this._fallbackGroupId = gid;
+    this.attachments.groupId = gid;
+    if (this._dirtyMirror) await this.#enqueueMirror(() => this.#flushDirtyMirror(gid));
+    await this.#migrateLegacyBatch();
+  }
+
+  #legacyPending(after = '', limit = 1) {
+    return this.rawSql.exec(`SELECT stored_name, size FROM room_attachments
+      WHERE storage_backend = 'legacy_hub' AND stored_name > ? ORDER BY stored_name LIMIT ?`,
+    after, limit).toArray();
+  }
+
+  async #resumeLegacy() {
+    const progress = JSON.parse(this.#getMetaRow('legacy_progress') || '{}');
+    if (progress.pass >= LEGACY_MAX_PASSES) return;
+    await this.#scheduleRoomAlarm(Math.max(0, (progress.due || Date.now() + LEGACY_DELAY_MS) - Date.now()));
+  }
+
+  async #migrateLegacyBatch() {
+    if (this.#getMetaRow('hydrated') !== '1') return;
+    const epoch = this._legacyEpoch;
+    const { after = '', pass = 0, due = 0 } = JSON.parse(this.#getMetaRow('legacy_progress') || '{}');
+    if (pass >= LEGACY_MAX_PASSES) return;
+    if (due > Date.now()) return this.#scheduleRoomAlarm(due - Date.now());
+    const queue = this.#legacyPending(after, LEGACY_BATCH_FILES);
+    let cursor = after;
+    let bytes = 0;
+    for (const item of queue) {
+      if (cursor !== after && bytes + item.size > LEGACY_BATCH_BYTES) break;
+      cursor = item.stored_name;
+      const record = this.attachments.getRecordSync(cursor);
+      if (record?.storageBackend !== 'legacy_hub') continue;
+      try {
+        const source = await this.#legacySource(cursor, record);
+        if (epoch !== this._legacyEpoch) return;
+        if (source) {
+          bytes += source.bytes.byteLength;
+          await this.#promoteLegacy(record, source, epoch);
+        }
+      } catch {
+        // Keep the pointer. Other files can progress before this one is retried.
+      }
+      if (epoch !== this._legacyEpoch) return;
+      if (bytes >= LEGACY_BATCH_BYTES) break;
+    }
+    const more = cursor !== after && this.#legacyPending(cursor).length > 0;
+    if (!more && !this.#legacyPending().length) {
+      if (after || pass) this.db.delete(roomMeta).where(eq(roomMeta.key, 'legacy_progress')).run();
+      return;
+    }
+    const nextPass = more ? pass : pass + 1;
+    const delay = LEGACY_DELAY_MS * (more ? 1 : 2 ** nextPass);
+    this.#setMetaRow('legacy_progress', JSON.stringify({
+      after: more ? cursor : '', pass: nextPass, due: Date.now() + delay,
+    }));
+    if (nextPass >= LEGACY_MAX_PASSES) {
+      console.warn('[GroupRoomDO] Remaining legacy attachments will be retried on demand');
+      return;
+    }
+    await this.#scheduleRoomAlarm(delay);
+  }
+
+  #rememberFailedDelta(delta) {
+    const dirty = JSON.parse(this.#getMetaRow('mirror_dirty') || '{}');
+    const merge = (key, values) => { dirty[key] = [...new Set([...(dirty[key] || []), ...values])]; };
+    merge('sessions', Object.keys(delta.sessions || {}));
+    merge('attachments', (delta.attachments || []).map(a => a.storedName));
+    merge('messageIds', (delta.upsertedMessages || []).map(m => m.id));
+    if (delta.fullMessagesJson || dirty.messageIds.length > 1024) {
+      dirty.full = true;
+      dirty.messageIds = [];
+    }
+    this.#setMetaRow('mirror_dirty', JSON.stringify(dirty));
+    this._dirtyMirror = true;
   }
 
   async #flushDirtyMirror(groupId) {
-    const hubStub = this.#getHubStub();
-    if (!hubStub || typeof hubStub.mirrorGroupDelta !== 'function') {
-      this._dirtyMirror = false;
-      return;
-    }
-    const metaJson = this.#getMetaRow('meta');
-    const stateJson = this.#getMetaRow('state');
-    if (!metaJson) {
-      this._dirtyMirror = false;
-      return;
-    }
-    const memberRows = this.db.select({ payload: roomMembers.payload }).from(roomMembers).all();
-    const membersJson = JSON.stringify(memberRows.map((r) => JSON.parse(r.payload)), null, 2) + '\n';
-    const msgRows = this.db.select({ payload: roomMessages.payload }).from(roomMessages).all();
-    const fullMessagesJson = '[' + msgRows.map((r) => r.payload).join(',') + ']\n';
+    if (!this._dirtyMirror || !groupId) return;
     try {
-      await hubStub.mirrorGroupDelta(groupId, { metaJson, stateJson, membersJson, fullMessagesJson });
+      const stub = this.#getHubStub();
+      if (!stub) throw Error('Missing global binding');
+      const dirty = JSON.parse(this.#getMetaRow('mirror_dirty') || '{}');
+      const fs = new DrizzleRoomFs({ db: this.db, groupId, cache: this.roomCache });
+      const prefix = 'data/groups/' + groupId + '/';
+      const delta = {
+        metaJson: fs.readFileSync(prefix + 'meta.json', 'utf8'),
+        stateJson: fs.readFileSync(prefix + 'state.json', 'utf8'),
+        membersJson: fs.readFileSync(prefix + 'members.json', 'utf8'),
+      };
+      if (dirty.full) {
+        delta.fullMessagesJson = fs.readFileSync(prefix + 'messages.json', 'utf8');
+      } else {
+        delta.upsertedMessages = (dirty.messageIds || []).map(id => {
+          const row = this.db.select({ payload: roomMessages.payload }).from(roomMessages).where(eq(roomMessages.msgId, id)).get();
+          return row ? JSON.parse(row.payload) : null;
+        }).filter(Boolean);
+      }
+      // Keep each binary/session RPC below the transport size limit even if
+      // several uploads failed while the hub was unavailable.
+      for (const storedName of dirty.attachments || []) {
+        const bytes = this.attachments.readSqliteBytesSync(storedName);
+        if (!bytes) throw Error('Missing pending attachment');
+        await stub.mirrorGroupDelta(groupId, { attachments: [{ storedName, bytes: new Uint8Array(bytes) }] });
+      }
+      for (const mid of dirty.sessions || []) {
+        const payload = fs.readFileSync(prefix + 'sessions/' + mid + '.json', 'utf8');
+        await stub.mirrorGroupDelta(groupId, { sessions: { [mid]: payload } });
+      }
+      await stub.mirrorGroupDelta(groupId, delta);
+      this.db.delete(roomMeta).where(eq(roomMeta.key, 'mirror_dirty')).run();
       this._dirtyMirror = false;
     } catch (err) {
-      console.error(`[GroupRoomDO dirty-mirror retry failed] group=${groupId}`, err?.message || err);
-      await this.#scheduleMirrorRetryAlarm(30_000);
+      console.error('[GroupRoomDO mirror retry failed]', err?.message || err);
+      await this.#scheduleRoomAlarm(30_000);
     }
   }
 
@@ -189,9 +301,13 @@ export class GroupRoomDO extends Server {
       return true;
     }
 
-    if (this.#getMetaRow('hydrated') === '1') {
+    const [state] = this.rawSql.exec(`SELECT value, EXISTS(
+      SELECT 1 FROM room_attachments WHERE storage_backend = 'legacy_hub' AND stored_name > ''
+    ) AS legacy FROM room_meta WHERE key = 'hydrated'`).toArray();
+    if (state?.value === '1') {
       if (this.accountsSnapshot.length === 0) this.#loadAccountsFromMeta();
       this.roomCache.hydrated = true;
+      if (state.legacy) await this.#resumeLegacy();
       return true;
     }
 
@@ -208,17 +324,18 @@ export class GroupRoomDO extends Server {
     if (!hubStub || typeof hubStub.exportGroupSnapshot !== 'function') {
       return false;
     }
+    const epoch = this._legacyEpoch;
     const snapshot = await hubStub.exportGroupSnapshot(groupId);
+    if (epoch !== this._legacyEpoch) return false;
     if (!snapshot) return false;
     if (Array.isArray(snapshot.accounts)) {
       this.accountsSnapshot = snapshot.accounts;
     }
     if (!snapshot.exists) return false;
-    await this.#applyFullSnapshot(snapshot);
-    return true;
+    return this.#applyFullSnapshot(snapshot, epoch);
   }
 
-  async #applyFullSnapshot(snapshot) {
+  async #applyFullSnapshot(snapshot, epoch = this._legacyEpoch) {
     const gid = snapshot.groupId || this.getGroupId();
     this.attachments.groupId = gid;
 
@@ -255,6 +372,7 @@ export class GroupRoomDO extends Server {
     }
     for (const manifest of snapshot.attachmentManifest || []) {
       if (!manifest?.storedName) continue;
+      const fromBucket = manifest.storageBackend === 'r2' && this.env?.ATTACHMENTS_R2;
       stagedAttachments.push({
         storedName: manifest.storedName,
         attachmentId: manifest.attachmentId || manifest.storedName.split('_')[0] || manifest.storedName,
@@ -262,15 +380,17 @@ export class GroupRoomDO extends Server {
         mimeType: manifest.mimeType || null,
         size: Number(manifest.size) || 0,
         digest: manifest.digest || null,
-        storageBackend: 'legacy_hub',
-        r2Key: null,
+        storageBackend: fromBucket ? 'r2' : 'legacy_hub',
+        r2Key: fromBucket ? this.attachments.r2KeyFor(manifest.storedName) : null,
         bytes: null,
       });
     }
 
+    if (epoch !== this._legacyEpoch) return false;
     const now = new Date().toISOString();
     this.ctx.storage.transactionSync(() => {
       this.db.delete(roomMeta).run();
+      this.db.delete(roomReadReceipts).run();
       this.db.delete(roomMembers).run();
       this.db.delete(roomMessages).run();
       this.db.delete(roomAttachmentChunks).run();
@@ -345,6 +465,9 @@ export class GroupRoomDO extends Server {
 
     this.roomCache.clear();
     this.roomCache.hydrated = true;
+    this._legacyEpoch++;
+    this.avatarLookups.clear();
+    this._dirtyMirror = false;
     if (snapshot.metaJson) this.roomCache.metaJson = snapshot.metaJson;
     if (snapshot.stateJson) this.roomCache.stateJson = snapshot.stateJson;
     const hydratedMembers = snapshot.membersJson ? JSON.parse(snapshot.membersJson) : (snapshot.members || []);
@@ -358,6 +481,8 @@ export class GroupRoomDO extends Server {
     if (Array.isArray(snapshot.accounts)) {
       this.accountsSnapshot = snapshot.accounts;
     }
+    if (stagedAttachments.some(a => a.storageBackend === 'legacy_hub')) await this.#resumeLegacy();
+    return true;
   }
 
   // ===== Control-Plane RPCs called by HubRoomDO =====
@@ -366,6 +491,22 @@ export class GroupRoomDO extends Server {
     if (!snapshot || !snapshot.exists) return { ok: false };
     await this.#applyFullSnapshot(snapshot);
     return { ok: true };
+  }
+
+  async commitMembership(payload, reconnectId, accounts) {
+    const groupId = this.getGroupId();
+    if (!await this.ensureHydrated()) throw new Error('群组不存在或已解散');
+    if (Array.isArray(accounts)) {
+      this.accountsSnapshot = accounts;
+      this.#setMetaRow('accounts_snapshot', JSON.stringify(accounts));
+    }
+    const joined = await this.run(hub => reconnectId
+      ? hub.reconnectMember(groupId, reconnectId, payload)
+      : hub.joinGroup(groupId, payload), {
+      changed: { groupId, kind: reconnectId ? 'member_updated' : 'member_joined' },
+    });
+    await this._mirrorChain;
+    return joined;
   }
 
   /**
@@ -517,18 +658,37 @@ export class GroupRoomDO extends Server {
   /**
    * Forces lazy re-hydration on next request (e.g. after full GitHub `POST /api/sync/pull` restore).
    */
-  async invalidateForRehydration() {
+  async invalidateForRehydration({ removed = false, prepare = false } = {}) {
+    // Do not wait for a mirror which can itself be waiting on the global restore.
+    // Once invalidated, new operations must fetch a snapshot via the global barrier.
+    if (this._dirtyMirror || this._pendingMirrors || (prepare && this._activeOps)) {
+      return { ok: false, reason: 'room_busy' };
+    }
+    this._legacyEpoch++;
     this.authCache.clear();
     this.roomCache.clear();
     this.roomVersion += 1;
     this.ctx.storage.transactionSync(() => {
       this.db.delete(roomMeta).where(eq(roomMeta.key, 'hydrated')).run();
     });
-    this.emitRoomEvent({ groupId: this.getGroupId(), kind: 'github_pulled' });
+    if (prepare) return { ok: true };
+    return this.notifyRestored({ removed });
+  }
+
+  async notifyRestored({ removed = false } = {}) {
+    this.emitRoomEvent({ groupId: this.getGroupId(), kind: removed ? 'group_dissolved' : 'github_pulled' });
+    if (removed) {
+      for (const conn of this.getConnections()) {
+        try { conn.close(4004, 'group_dissolved'); } catch { /* closing */ }
+      }
+    }
     return { ok: true };
   }
 
   async dissolveRoom() {
+    await this._mirrorChain;
+    this._legacyEpoch++;
+    this._dirtyMirror = false;
     const gid = this.getGroupId();
     this.roomCache.clear();
     this.roomVersion += 1;
@@ -543,6 +703,7 @@ export class GroupRoomDO extends Server {
     await this.attachments.deleteAll();
     this.ctx.storage.transactionSync(() => {
       this.db.delete(roomMeta).run();
+      this.db.delete(roomReadReceipts).run();
       this.db.delete(roomMembers).run();
       this.db.delete(roomMessages).run();
       this.db.delete(roomSessions).run();
@@ -592,9 +753,6 @@ export class GroupRoomDO extends Server {
       sessionTokenHash: verified.sessionTokenHash || null,
     };
     connection.setState(state);
-    if (state.memberId) {
-      this.touchHumanPresence(gid, state.memberId);
-    }
     try {
       connection.send(JSON.stringify({
         kind: 'connected',
@@ -604,12 +762,15 @@ export class GroupRoomDO extends Server {
         groupId: gid,
       }));
     } catch { /* ignore */ }
+    if (state.memberId && state.sessionType !== 'agent-wake') {
+      this.roomRuntime.presence.touch(gid, state.memberId, !this.hasActiveRoomConnection(gid, state.memberId, connection.id));
+    }
   }
 
   async onMessage(connection, message) {
     const state = connection.state || null;
     const gid = this.getGroupId();
-    if (state?.memberId) {
+    if (state?.memberId && state.sessionType !== 'agent-wake') {
       this.humanPresence.set(this.presenceKey(gid, state.memberId), Date.now());
     }
     const text = typeof message === 'string' ? message : '';
@@ -627,8 +788,14 @@ export class GroupRoomDO extends Server {
     }
   }
 
-  async onClose(connection) {
+  async onClose(connection, code) {
+    // A peer can close without a status. 1005 is a sentinel, not a legal
+    // response code, so PartyServer cannot simply echo it back.
+    if (code === 1005) {
+      try { connection.close(1000); } catch { /* already closed */ }
+    }
     const state = connection.state || null;
+    if (state?.sessionType === 'agent-wake') return;
     const gid = this.getGroupId();
     if (state?.memberId && !this.hasActiveRoomConnection(gid, state.memberId, connection.id)) {
       this.clearHumanPresence(gid, state.memberId);
@@ -637,6 +804,7 @@ export class GroupRoomDO extends Server {
 
   async onError(connection) {
     const state = connection.state || null;
+    if (state?.sessionType === 'agent-wake') return;
     const gid = this.getGroupId();
     if (state?.memberId && !this.hasActiveRoomConnection(gid, state.memberId, connection.id)) {
       this.clearHumanPresence(gid, state.memberId);
@@ -646,7 +814,31 @@ export class GroupRoomDO extends Server {
   emitRoomEvent(change) {
     if (!change) return;
     const payloadJson = JSON.stringify({ ...change, ts: new Date().toISOString() });
-    super.broadcast(payloadJson);
+    if (['member_joined', 'member_updated', 'member_removed', 'member_left', 'github_pulled', 'group_dissolved', 'attachment_uploaded'].includes(change.kind)) {
+      this.avatarLookups.clear();
+    }
+    for (const conn of this.getConnections()) {
+      const state = conn.state;
+      if (!state?.memberId) continue;
+      try {
+        if (state.sessionType === 'agent-wake') {
+          // Never put chat, activity previews, or other members' details on this channel.
+          if ((!WAKE_KINDS.has(change.kind) && change.kind !== 'github_pulled')
+            || change.kind === 'turn_finished' || change.kind === 'state_updated') continue;
+          if (change.kind === 'bridge_push' && change.memberIds && !change.memberIds.includes(state.memberId)) continue;
+          // Plain chat cannot start a turn. Keep the conservative wake-up
+          // for truncated events, legacy replies and all non-chat changes.
+          const msg = change.message;
+          if (change.kind === 'message' && msg?.type === 'chat' && !change.extraMessage && !change.messageTruncated
+            && !mentions.hasExplicitAllMention(msg)
+            && !msg.mentionMemberIds?.includes(state.memberId)
+            && !(msg.replyTo?.id && (!msg.replyTo.memberId || msg.replyTo.memberId === state.memberId))) continue;
+          conn.send('{"kind":"wake"}');
+        } else {
+          conn.send(payloadJson);
+        }
+      } catch { /* a closing connection must not interrupt other subscribers */ }
+    }
     this.roomRuntime.waiters.wakeForChange(change);
   }
 
@@ -714,8 +906,14 @@ export class GroupRoomDO extends Server {
 
   // ===== Drizzle-Backed Transactional `run()` + R2 Offload + Async Global Delta Mirror =====
 
-  async run(operation, { changed } = {}) {
-    await this.ensureHydrated();
+  async run(operation, options = {}) {
+    this._activeOps++;
+    try { return await this.#runOperation(operation, options); }
+    finally { this._activeOps--; }
+  }
+
+  async #runOperation(operation, { changed } = {}) {
+    if (!await this.ensureHydrated()) throw Object.assign(new Error('群组不存在或已解散'), { status: 404 });
     const gid = this.getGroupId();
     const roomFs = new DrizzleRoomFs({
       db: this.db,
@@ -772,10 +970,9 @@ export class GroupRoomDO extends Server {
     if (roomFs.changedPaths.size > 0 || event) {
       const delta = this.#buildGlobalMirrorDelta(gid, roomFs, mirrorAttachments, event);
       if (delta) {
-        this.#scheduleBackground(this.#mirrorDeltaToGlobal(gid, delta), 'mirrorDelta');
+        const job = this.#enqueueMirror(() => this.#mirrorDeltaToGlobal(gid, delta));
+        this.#scheduleBackground(job, 'mirrorDelta');
       }
-    } else if (this._dirtyMirror) {
-      this.#scheduleBackground(this.#flushDirtyMirror(gid), 'flushDirtyMirror');
     }
     return result;
   }
@@ -787,7 +984,7 @@ export class GroupRoomDO extends Server {
       delta.metaJson = this.roomCache.metaJson !== undefined ? this.roomCache.metaJson : this.#getMetaRow('meta');
     }
     if (roomFs.changedPaths.has(`${prefix}state.json`)) {
-      delta.stateJson = this.roomCache.stateJson !== undefined ? this.roomCache.stateJson : this.#getMetaRow('state');
+      delta.stateJson = roomFs.readFileSync(prefix + 'state.json', 'utf8');
     }
     if (roomFs.changedPaths.has(`${prefix}members.json`)) {
       if (typeof this.roomCache.membersJson === 'string') {
@@ -829,20 +1026,29 @@ export class GroupRoomDO extends Server {
 
   async #mirrorDeltaToGlobal(groupId, delta) {
     const hubStub = this.#getHubStub();
-    if (!hubStub || typeof hubStub.mirrorGroupDelta !== 'function') return;
     try {
+      if (!hubStub) throw Error('Missing global binding');
       await hubStub.mirrorGroupDelta(groupId, delta);
-      if (this._dirtyMirror) {
-        await this.#flushDirtyMirror(groupId);
-      }
     } catch (err) {
-      this._dirtyMirror = true;
+      this.#rememberFailedDelta(delta);
       console.error(`[GroupRoomDO mirror failed] group=${groupId}`, err?.message || err);
-      await this.#scheduleMirrorRetryAlarm(15_000);
+      await this.#scheduleRoomAlarm(15_000);
     }
   }
 
   // ===== Attachments, Auth Delegation & Control-Plane Helpers =====
+
+  async #legacySource(storedName, record) {
+    const hubStub = this.#getHubStub();
+    if (!hubStub || typeof hubStub.readLegacyAttachmentRpc !== 'function') return null;
+    const result = await hubStub.readLegacyAttachmentRpc(this.getGroupId(), storedName, true);
+    return verifyLegacySource(result, record);
+  }
+
+  #promoteLegacy(record, source, epoch) {
+    return this.attachments.promoteLegacy(record, source,
+      fn => this.ctx.storage.transactionSync(fn), () => this._legacyEpoch === epoch);
+  }
 
   async readAttachment(found) {
     const storedName = found?.record?.diskName || (found?.fullPath ? posix.basename(found.fullPath) : null);
@@ -853,35 +1059,38 @@ export class GroupRoomDO extends Server {
     // Lazy on-demand fetch for pre-v2 `legacy_hub` attachments (one single file at a time, never OOMs!).
     const record = this.attachments.getRecordSync(storedName);
     if (record?.storageBackend === 'legacy_hub' || !record) {
-      const hubStub = this.#getHubStub();
-      if (hubStub && typeof hubStub.readLegacyAttachmentRpc === 'function') {
-        const legacyBytes = await hubStub.readLegacyAttachmentRpc(this.getGroupId(), storedName);
-        if (legacyBytes != null) {
-          const buf = Buffer.isBuffer(legacyBytes) ? legacyBytes : Buffer.from(legacyBytes);
-          // If R2 is enabled, lazily migrate this accessed attachment into R2 in the background!
-          if (this.env?.ATTACHMENTS_R2 && record) {
-            this.#scheduleBackground((async () => {
-              const staged = await this.attachments.stageUpload({
-                storedName,
-                attachmentId: record.attachmentId,
-                name: record.name,
-                mimeType: record.mimeType,
-                bytes: buf,
-              });
-              this.attachments.saveRecordSync({ ...record, ...staged });
-            })());
-          }
-          return buf;
-        }
-      }
+      const epoch = this._legacyEpoch;
+      const source = await this.#legacySource(storedName, record);
+      if (!source || epoch !== this._legacyEpoch) return null;
+      if (record) this.#scheduleBackground(this.#promoteLegacy(record, source, epoch), 'legacy copy');
+      return source.bytes;
     }
     return null;
   }
 
   async readCrossGroupAvatarFallback(groupId, attachmentId) {
+    if (groupId !== this.getGroupId()) return null;
     const hubStub = this.#getHubStub();
     if (!hubStub || typeof hubStub.readCrossGroupAvatarFallbackRpc !== 'function') return null;
-    return hubStub.readCrossGroupAvatarFallbackRpc(groupId, attachmentId);
+    // The route checks current membership and the avatar reference on every
+    // request. Share simultaneous lookups, then retain at most 4 MiB per room.
+    const cache = this.avatarLookups;
+    let entry = cache.get(attachmentId);
+    if (!entry || entry.expires <= Date.now()) {
+      cache.delete(attachmentId);
+      if (cache.size >= 32) cache.delete(cache.keys().next().value);
+      entry = { expires: Date.now() + 300_000, lookup: Promise.resolve(hubStub.readCrossGroupAvatarFallbackRpc(groupId, attachmentId)) };
+      cache.set(attachmentId, entry);
+    }
+    try {
+      const found = await entry.lookup;
+      if (!found) return null;
+      if (found.bytes.byteLength > 128 * 1024 && cache.get(attachmentId) === entry) cache.delete(attachmentId);
+      return { ...found, bytes: new Uint8Array(found.bytes) };
+    } catch (error) {
+      if (cache.get(attachmentId) === entry) cache.delete(attachmentId);
+      throw error;
+    }
   }
 
   async hasMember(groupId, memberId, tokenHash) {
@@ -963,7 +1172,7 @@ export class GroupRoomDO extends Server {
   }
 
   async waitForMessages(groupId, { sinceId = 0, memberId = null, trackId = null, timeoutMs = 25_000, request } = {}) {
-    return this.roomRuntime.waiters.waitForMessages({
+    const result = await this.roomRuntime.waiters.waitForMessages({
       groupId,
       sinceId,
       memberId,
@@ -974,6 +1183,20 @@ export class GroupRoomDO extends Server {
       bridgeCoordinator: this.roomRuntime.bridge,
       getVersion: () => this.roomVersion,
     });
+    if (memberId && request && !result.revoked) {
+      const meta = this.roomRuntime.bridge.extractHeaders(request);
+      if (meta.hasAny) {
+        const { version, platform, mode, autoUpdate, skipAutoVersion } = meta;
+        const bridge = { version, platform, mode, autoUpdate, skipAutoVersion };
+        for (const conn of this.getConnections()) {
+          const s = conn.state;
+          if (s?.sessionType === 'agent-wake' && s.memberId === memberId && JSON.stringify(s.bridge) !== JSON.stringify(bridge)) {
+            conn.setState({ ...s, bridge });
+          }
+        }
+      }
+    }
+    return { ...result, wakeTransport: 'ws-ticket' };
   }
 
   presenceKey(groupId, memberId) {
@@ -1004,6 +1227,15 @@ export class GroupRoomDO extends Server {
   }
 
   overlayHumanPresence(groupId, members) {
+    // Hibernation discards the registry, not PartyServer's serialized connection state.
+    for (const conn of this.getConnections()) {
+      const s = conn.state;
+      if (s?.sessionType !== 'agent-wake' || !s.memberId) continue;
+      const key = this.bridgeRegistry.key(groupId, s.memberId);
+      const entry = this.bridgeRegistry.entries.get(key);
+      if (entry) entry.lastSeenAt = Date.now();
+      else this.bridgeRegistry.recordWait(groupId, s.memberId, s.bridge || {});
+    }
     return this.roomRuntime.presence.overlayMembers(groupId, members);
   }
 

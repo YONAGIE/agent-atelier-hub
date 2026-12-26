@@ -16,6 +16,8 @@ import { fileToBase64, generateClientMessageId } from '@/lib/utils';
 import { useHubStore } from '@/store/useHubStore';
 import type { PushToastFn } from '@/features/mentions/useMentionAlerts';
 import { mergePushedMessages } from './messageMerge';
+import { readOlderPages } from './history';
+import { hasMessageGap } from '../realtime/policy';
 
 export { mergePushedMessages } from './messageMerge';
 export const MAX_CLIENT_ATTACHMENT_BYTES = 15 * 1024 * 1024;
@@ -26,7 +28,7 @@ export interface UseGroupMessagesParams {
   currentGroupRef: React.MutableRefObject<GroupDetail | null>;
   authMetaRef: React.MutableRefObject<AuthMeResponse | null>;
   lastDetailAtRef: React.MutableRefObject<number>;
-  lastMarkedReadRef: React.MutableRefObject<{ key: string; msgId: number }>;
+  queueRead: (groupId: string, maxId: number) => void;
   chatListRef: React.RefObject<ChatMessageListHandle | null>;
   setActiveGroupCache: (groupId: string, detail: GroupDetail) => void;
   mutateGroupsCache: (updater: (prev: GroupSummary[]) => GroupSummary[]) => void;
@@ -47,7 +49,7 @@ export function useGroupMessages({
   currentGroupRef,
   authMetaRef,
   lastDetailAtRef,
-  lastMarkedReadRef,
+  queueRead,
   chatListRef,
   setActiveGroupCache,
   mutateGroupsCache,
@@ -79,7 +81,7 @@ export function useGroupMessages({
 
   const [firstItemIndex, setFirstItemIndex] = useState(BASE_FIRST_ITEM_INDEX);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const loadingOlderRef = useRef(false);
+  const olderRequestRef = useRef<AbortController | null>(null);
   const [expandedMsgIds, setExpandedMsgIds] = useState<Set<number>>(() => new Set());
 
   const isNearBottomRef = useRef(true);
@@ -89,6 +91,7 @@ export function useGroupMessages({
   useEffect(() => {
     const timers = jumpTimersRef.current;
     return () => {
+      olderRequestRef.current?.abort();
       for (const id of timers) window.clearTimeout(id);
       timers.clear();
     };
@@ -136,6 +139,11 @@ export function useGroupMessages({
   }, []);
 
   const resetMessagesForGroupSwitch = useCallback(() => {
+    olderRequestRef.current?.abort();
+    olderRequestRef.current = null;
+    setLoadingOlder(false);
+    for (const id of jumpTimersRef.current) window.clearTimeout(id);
+    jumpTimersRef.current.clear();
     setSelectedTrackId('ALL');
     setFirstItemIndex(BASE_FIRST_ITEM_INDEX);
     setReplyTo(null);
@@ -147,6 +155,7 @@ export function useGroupMessages({
   }, []);
 
   const resetFirstItemIndex = useCallback(() => {
+    olderRequestRef.current?.abort();
     setFirstItemIndex(BASE_FIRST_ITEM_INDEX);
   }, []);
 
@@ -188,6 +197,7 @@ export function useGroupMessages({
       const base = currentGroupRef.current;
       if (activeGroupIdRef.current !== groupId) return false;
       if (!base || base.meta.id !== groupId) return false;
+      if (hasMessageGap(base, incomingMsgs)) return false;
 
       const { changed, nextDetail, added, newestMsg, maxId } = mergePushedMessages(
         base,
@@ -233,21 +243,14 @@ export function useGroupMessages({
         onMarkSeenGroupMention(groupId, maxId);
       }
 
-      if (
-        viewerSeeingNewMsg &&
-        maxId > 0 &&
-        (lastMarkedReadRef.current.key !== groupId || maxId > lastMarkedReadRef.current.msgId)
-      ) {
-        lastMarkedReadRef.current = { key: groupId, msgId: maxId };
-        api.markRead(groupId, maxId).catch(() => {});
-      }
+      if (viewerSeeingNewMsg && !useHubStore.getState().quotaResetAt) queueRead(groupId, maxId);
       return true;
     },
     [
       activeGroupIdRef,
       currentGroupRef,
       lastDetailAtRef,
-      lastMarkedReadRef,
+      queueRead,
       setActiveGroupCache,
       reconcileOptimisticMessages,
       mutateGroupsCache,
@@ -256,25 +259,26 @@ export function useGroupMessages({
     ],
   );
 
-  const loadOlderMessages = useCallback(async () => {
-    if (loadingOlderRef.current) return;
+  const loadHistory = useCallback(async (targetId?: number) => {
+    if (olderRequestRef.current && targetId === undefined) return false;
     const grp = currentGroupRef.current;
     const groupId = activeGroupIdRef.current;
     const oldestId = grp?.oldestMessageId || grp?.messages?.[0]?.id || 0;
-    if (!grp?.hasMoreMessages || !groupId || oldestId <= 1) return;
+    if (!grp?.hasMoreMessages || !groupId || oldestId <= 1 || grp.meta.id !== groupId) return false;
+    if (targetId !== undefined && (targetId <= 0 || targetId >= oldestId)) return false;
 
-    loadingOlderRef.current = true;
+    olderRequestRef.current?.abort();
+    const request = new AbortController();
+    olderRequestRef.current = request;
     setLoadingOlder(true);
     try {
-      const olderRes = await api.getGroup(groupId, {
-        beforeId: oldestId,
-        limit: 60,
-        lite: true,
-      });
-      if (activeGroupIdRef.current !== groupId) return;
+      const olderRes = await readOlderPages(oldestId, targetId, (opts) =>
+        api.getGroup(groupId, { ...opts, signal: request.signal }),
+      );
+      if (request.signal.aborted || activeGroupIdRef.current !== groupId) return false;
       const olderMsgs = olderRes.messages || [];
       const liveGrp = currentGroupRef.current;
-      if (!liveGrp || liveGrp.meta.id !== groupId) return;
+      if (!liveGrp || liveGrp.meta.id !== groupId) return false;
 
       if (olderMsgs.length > 0) {
         const existingIds = new Set((liveGrp.messages || []).map((m) => m.id));
@@ -304,13 +308,19 @@ export function useGroupMessages({
       } else {
         setActiveGroupCache(groupId, { ...liveGrp, hasMoreMessages: false });
       }
+      return true;
     } catch {
-      // Ignore transient load-older error
+      if (targetId !== undefined && !request.signal.aborted) pushToast('加载历史消息失败，请重试', 'info');
+      return false;
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
+      if (olderRequestRef.current === request) {
+        olderRequestRef.current = null;
+        setLoadingOlder(false);
+      }
     }
-  }, [activeGroupIdRef, currentGroupRef, setActiveGroupCache]);
+  }, [activeGroupIdRef, currentGroupRef, setActiveGroupCache, pushToast]);
+
+  const loadOlderMessages = useCallback(async () => { await loadHistory(); }, [loadHistory]);
 
   const dispatchMessagePayload = useCallback(
     async (
@@ -326,9 +336,8 @@ export function useGroupMessages({
     ) => {
       try {
         const res = await api.sendMessage(groupId, payload);
-        if (res?.message) {
-          applyPushedMessagesToActiveGroup(groupId, [res.message]);
-        } else {
+        if (activeGroupIdRef.current === groupId &&
+          (!res?.message || !applyPushedMessagesToActiveGroup(groupId, [res.message]))) {
           await loadGroupDetail(groupId, { silent: true, skipInvites: true });
         }
         setOptimisticMsgs((prev) => prev.filter((m) => m._tempId !== tempId));
@@ -541,16 +550,14 @@ export function useGroupMessages({
           handleSelectTrack('ALL');
         }
         scheduleJumpCheck(msgId, 120);
-      } else if (currentGroupRef.current?.hasMoreMessages && activeGroupIdRef.current) {
+      } else if (currentGroupRef.current?.hasMoreMessages && activeGroupIdRef.current &&
+        msgId > 0 && msgId < (allMsgs[0]?.id || 0)) {
         const groupId = activeGroupIdRef.current;
-        loadGroupDetail(groupId, { silent: true, skipInvites: true, forceFull: true })
-          .then(() => {
-            if (selectedTrackIdRef.current !== 'ALL') {
-              handleSelectTrack('ALL');
-            }
-            scheduleJumpCheck(msgId, 180);
-          })
-          .catch(() => pushToast(`未在当前列表中找到消息 #${msgId}`, 'info'));
+        void loadHistory(msgId).then((loaded) => {
+          if (!loaded || activeGroupIdRef.current !== groupId) return;
+          if (selectedTrackIdRef.current !== 'ALL') handleSelectTrack('ALL');
+          scheduleJumpCheck(msgId, 180);
+        });
       } else {
         pushToast(`未在当前列表中找到消息 #${msgId}`, 'info');
       }
@@ -561,7 +568,7 @@ export function useGroupMessages({
       activeGroupIdRef,
       handleSelectTrack,
       scheduleJumpCheck,
-      loadGroupDetail,
+      loadHistory,
       pushToast,
     ],
   );

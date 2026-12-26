@@ -176,21 +176,26 @@ function addRoundCheckpoint(group, track, ts, { blockerNextStep }) {
   return checkpoint;
 }
 
-function canClaimFromMessage(group, memberId, message) {
+function canClaimFromMessage(group, memberId, message, lookupMessage = null) {
   if (!message || message.memberId === memberId || message.type === 'system' || message.type === 'blocker') return false;
   const member = group.members.find((m) => m.memberId === memberId);
   if (!member?.trackId) return false;
+  let parent;
+  function quotedMessage() {
+    if (parent === undefined) {
+      parent = group.messages?.find((entry) => entry.id === message.replyTo.id)
+        || lookupMessage?.(message.replyTo.id) || null;
+    }
+    return parent;
+  }
   if (message.type === 'decision' && message.replyTo?.id) {
-    const decisionTarget = group.messages.find((m) => m.id === message.replyTo.id);
+    const decisionTarget = quotedMessage();
     if (decisionTarget?.blockerKind === 'progress_checkpoint') return false;
     if (decisionTarget?.memberId === memberId) return true;
   }
   if (message.mentionMemberIds?.includes(memberId)) return true;
-  if (message.replyTo?.id) {
-    if (message.replyTo.memberId && message.replyTo.memberId === memberId) return true;
-    const quoted = group.messages.find((item) => item.id === message.replyTo.id);
-    if (quoted?.memberId === memberId) return true;
-  }
+  // Current replies embed their author. Only legacy replies need a lookup.
+  if (message.replyTo?.id && (message.replyTo.memberId || quotedMessage()?.memberId) === memberId) return true;
   if (!hasExplicitAllMention(message)) return false;
   const permissions = computePermissions(member.roles);
   if (!permissions.canModifyFiles && !permissions.canReview) return false;

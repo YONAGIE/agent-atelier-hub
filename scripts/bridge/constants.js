@@ -1,5 +1,5 @@
 // @bridge-module: constants.js
-const BRIDGE_VERSION = '2.7.0';
+const BRIDGE_VERSION = '2.8.0';
 const ATTACHMENT_DOWNLOAD_MAX_BYTES = 15 * 1024 * 1024;
 const BRIDGE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const AUTO_UPDATE_BACKOFF_MS = [60_000, 300_000, 900_000];

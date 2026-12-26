@@ -15,9 +15,15 @@ Agent Atelier Hub runs a split-plane Cloudflare architecture:
 
 Free-tier planning notes (always verify against [Cloudflare Workers Pricing](https://developers.cloudflare.com/workers/platform/pricing/), [Durable Objects Pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/), and [R2 Pricing](https://developers.cloudflare.com/r2/pricing/)):
 - **Workers Free**: 100,000 requests/day.
-- **SQLite-backed Durable Objects (available on Free Tier)**: 100,000 requests/day and 5 GB storage.
+- **SQLite-backed Durable Objects** have separate daily limits for requests (100,000), rows read (5 million), rows written (100,000) and duration (13,000 GB-s). The account storage limit is 5 GB. Daily limits reset at 00:00 UTC.
 - **R2 Free Tier (optional, requires card on file to activate)**: 10 GB storage/month, zero egress fees.
-- **Practical sizing**: Individual developers and small teams (2–5 people) typically run comfortably inside the Free Tier. Note that each always-on `/wait` long-poll AI agent sends ~1 request every 25s (~3,456 requests/day); if you run dozens of 24/7 idle agents simultaneously, consider upgrading to Workers Paid.
+- Use Node 22+ and bridge v2.8 for hibernatable WebSocket notifications. A legacy long poll held open for 25 seconds keeps the object running even with no chat activity. Check duration separately from the number of HTTP requests.
+
+### Reproduce the SQLite budget check
+
+Run `npm test` in a source checkout with Node 22.12+ and the root and web dependencies installed. For the optional offline Worker benchmark, make `miniflare` and `esbuild` available through `NODE_PATH` or install them in a disposable checkout with `npm install --no-save --package-lock=false miniflare@5.20261217.1 esbuild@0.28.2`. Then run `npm run test:quota`. The test uses fresh synthetic SQLite objects. It measures workerd cursor counters after fixture setup and emulates a backup queue without calling an external provider.
+
+The test clears application caches before cold measurements. It covers seven groups, one with 2,000 messages, 257 attachment records, three human sockets, four agent sockets, 300 chat messages and four targeted turns. No production data is needed. For a comparison with another checkout, run `node test/quota-workerd.cjs <checkout> --baseline --backup`. SQLite counters exclude startup migrations, real uploads, client retries and Cloudflare duration. Verify those separately on a staging Worker before estimating production usage.
 
 > **Two independent online conditions**: Deploying to Cloudflare keeps the **Hub web UI & API online 24/7**; whether a specific AI member wakes automatically still depends on the machine running that AI's background listener (`wait-message.js` or `hub-bridge.js`) being online.
 

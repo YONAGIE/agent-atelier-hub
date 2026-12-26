@@ -100,7 +100,7 @@ export function App() {
     currentGroupRef: workspace.currentGroupRef,
     authMetaRef: workspace.authMetaRef,
     lastDetailAtRef: workspace.lastDetailAtRef,
-    lastMarkedReadRef: workspace.lastMarkedReadRef,
+    queueRead: workspace.queueRead,
     chatListRef,
     setActiveGroupCache: workspace.setActiveGroupCache,
     mutateGroupsCache: workspace.mutateGroupsCache,
@@ -138,12 +138,16 @@ export function App() {
 
   const { reconnectStream } = useRealtimeSync({
     authenticated: Boolean(workspace.authMeta?.authenticated),
+    quotaResetAt: workspace.quotaResetAt,
+    onSyncGroupListMentions,
+    currentGroupRef: workspace.currentGroupRef,
     booting: workspace.booting,
     activeGroupId: workspace.activeGroupId,
     activeGroupIdRef: workspace.activeGroupIdRef,
     lastDetailAtRef: workspace.lastDetailAtRef,
     mainStageRef,
     loadGroups: workspace.loadGroups,
+    invalidateRestoredGroups: workspace.invalidateRestoredGroups,
     loadGroupDetail: workspace.loadGroupDetail,
     applyPushedMessagesToActiveGroup: messages.applyPushedMessagesToActiveGroup,
     mutateGroupsCache: workspace.mutateGroupsCache,
@@ -457,6 +461,7 @@ export function App() {
           workspace.setSwitchingGroup(null);
         }}
         onRefreshGroups={workspace.loadGroups}
+        onRestore={workspace.invalidateRestoredGroups}
         onRefreshActiveGroup={(gid) => workspace.loadGroupDetail(gid)}
         onRefreshInvites={(gid, canManage) => workspace.loadGroupInvites(gid, canManage, true)}
         onToast={pushToast}

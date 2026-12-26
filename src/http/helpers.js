@@ -559,7 +559,24 @@ export async function authenticateRealtimeRequest(request, env, service, { group
   };
 }
 
+// SQLite errors can originate inside Hono or before a DO finishes constructing.
+// Return the same machine-readable signal from both paths.
+export function quotaResponse(error) {
+  const message = [error?.message || error, error?.cause?.message, error?.cause?.cause?.message].join(' ');
+  if (!/Exceeded allowed rows read or written|free tier limit.*rows_(?:read|written)|DO_QUOTA_EXCEEDED|exceeded.*(?:daily|free).*limit.*(?:rows|durable objects)/i.test(message)) return null;
+  const resetAt = (Math.floor(Date.now() / 86400000) + 1) * 86400000;
+  const retryAfterSeconds = Math.max(1, Math.ceil((resetAt - Date.now()) / 1000));
+  return json(503, {
+    error: 'Cloudflare Durable Objects 今日免费配额已达上限，将于次日 00:00 UTC（北京时间 08:00）自动重置',
+    code: 'DO_QUOTA_EXCEEDED',
+    retryAfterSeconds,
+    resetAt: new Date(resetAt).toISOString(),
+  }, { 'Retry-After': String(retryAfterSeconds) });
+}
+
 export function formatRouteError(error) {
+  const quota = quotaResponse(error);
+  if (quota) return quota;
   if (error instanceof RouteError) return json(error.status, { error: error.message });
   const message = String(error?.message || '');
   if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 600) {

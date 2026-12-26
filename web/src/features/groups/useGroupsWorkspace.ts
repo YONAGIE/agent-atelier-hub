@@ -15,6 +15,7 @@ import { groupCache } from '@/lib/groupCache';
 import { hubQueryKeys } from '@/lib/queryClient';
 import { useHubStore } from '@/store/useHubStore';
 import type { PushToastFn } from '@/features/mentions/useMentionAlerts';
+import { createReadBatch } from './readBatch';
 
 const EMPTY_GROUPS: GroupSummary[] = [];
 
@@ -40,6 +41,7 @@ export function useGroupsWorkspace({
   pushToast,
 }: UseGroupsWorkspaceParams) {
   const qc = useQueryClient();
+  const quotaResetAt = useHubStore((state) => state.quotaResetAt);
 
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -85,8 +87,20 @@ export function useGroupsWorkspace({
 
   const detailSeqRef = useRef(0);
   const lastDetailAtRef = useRef(Date.now());
-  const lastMarkedReadRef = useRef<{ key: string; msgId: number }>({ key: '', msgId: 0 });
+  const [receipts] = useState(() => createReadBatch(api.markRead));
   const invitesLoadedKeyRef = useRef('');
+
+  useEffect(() => {
+    if (!authMeta?.authenticated || quotaResetAt) return;
+    const onVisibilityChange = () => { if (document.hidden) receipts.flush(); };
+    window.addEventListener('pagehide', receipts.flush);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', receipts.flush);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      receipts.reset();
+    };
+  }, [authMeta?.authenticated, authMeta?.account?.accountId, quotaResetAt, receipts]);
 
   const mutateGroupsCache = useCallback(
     (updater: (prev: GroupSummary[]) => GroupSummary[]) => {
@@ -111,7 +125,9 @@ export function useGroupsWorkspace({
   );
 
   const loadGroups = useCallback(async () => {
+    const generation = groupCache.generation;
     const res = await api.listGroups();
+    if (generation !== groupCache.generation) return groupCache.getGroupListMem() || [];
     if (res.roles) setRoles(res.roles);
     if (res.taskStates) setTaskStates(res.taskStates);
     const merged: GroupSummary[] = res.groups || [];
@@ -121,6 +137,20 @@ export function useGroupsWorkspace({
     groupCache.saveGroupList(merged);
     return merged;
   }, [qc, onSyncGroupListMentions]);
+
+  // A restored backup can reuse the same group and message IDs with different
+  // content. Invalidate all snapshots, including inactive groups and receipts.
+  const invalidateRestoredGroups = useCallback(() => {
+    ++detailSeqRef.current;
+    receipts.reset();
+    void qc.cancelQueries({ queryKey: ['hub', 'group-fetch'] });
+    void qc.resetQueries({ queryKey: ['hub', 'group'] });
+    currentGroupRef.current = null;
+    void groupCache.clearAll();
+    qc.setQueryData(hubQueryKeys.groups, []);
+    useHubStore.setState({ liveActivitiesByGroup: {}, readReceiptsByGroup: {} });
+    onResetFirstItemIndex();
+  }, [qc, receipts, onResetFirstItemIndex]);
 
   const loadGroupInvites = useCallback(async (groupId: string, canManage = false, force = false) => {
     const targetKey = `${groupId}:${canManage ? '1' : '0'}`;
@@ -162,6 +192,7 @@ export function useGroupsWorkspace({
         void qc.cancelQueries({ queryKey: ['hub', 'group-fetch'] });
       }
       const reqSeq = ++detailSeqRef.current;
+      const generation = groupCache.generation;
 
       try {
         const prevGroup =
@@ -178,7 +209,7 @@ export function useGroupsWorkspace({
           queryFn: ({ signal }) =>
             api.getGroup(groupId, {
               ...(useDelta
-                ? { afterId: prevMaxId, lite: true }
+                ? { afterId: prevMaxId, limit: 60, lite: true }
                 : opts?.forceFull
                   ? { lite: true }
                   : { limit: 60, lite: true }),
@@ -187,9 +218,11 @@ export function useGroupsWorkspace({
             }),
           staleTime: 0,
           gcTime: 0,
+          // Silent background retries are owned by the realtime scheduler.
+          retry: (failures) => !opts?.silent && !useHubStore.getState().quotaResetAt && failures < 1,
         });
 
-        if (activeGroupIdRef.current !== groupId) return;
+        if (generation !== groupCache.generation || activeGroupIdRef.current !== groupId) return;
         if (opts?.isSwitch && reqSeq !== detailSeqRef.current) return;
 
         let mergedMessages: HubMessage[];
@@ -221,8 +254,14 @@ export function useGroupsWorkspace({
           nextOldestId = liveBase.oldestMessageId ?? (combined[0]?.id ?? null);
         } else {
           mergedMessages = detail.messages || [];
-          if (opts?.forceFull) {
+          if (useDelta || opts?.forceFull) {
             onResetFirstItemIndex();
+          }
+          if (useDelta && prevMaxId > (detail.latestMessageId ?? 0)) {
+            receipts.reset();
+            useHubStore.setState((s) => ({
+              readReceiptsByGroup: { ...s.readReceiptsByGroup, [groupId]: {} },
+            }));
           }
         }
 
@@ -256,15 +295,11 @@ export function useGroupsWorkspace({
         const maxId = Math.max(latestMsg?.id || 0, detail.latestMessageId || 0);
         onSyncDetailMentions(mergedDetail, maxId);
 
-        if (
-          maxId > 0 &&
-          (lastMarkedReadRef.current.key !== groupId || maxId > lastMarkedReadRef.current.msgId)
-        ) {
-          lastMarkedReadRef.current = { key: groupId, msgId: maxId };
-          api.markRead(groupId, maxId).catch(() => {});
-        }
+        const viewer = detail.viewer?.memberId || 'owner';
+        if (!document.hidden && !useHubStore.getState().quotaResetAt &&
+          maxId > (detail.state?.readReceipts?.[viewer]?.lastReadId || 0)) receipts.queue(groupId, maxId);
       } catch (err) {
-        if (isAbortError(err)) return;
+        if (generation !== groupCache.generation || isAbortError(err)) return;
         if (activeGroupIdRef.current !== groupId) return;
         const errMsg = err instanceof Error ? err.message : '加载群组详情失败';
         if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
@@ -291,6 +326,7 @@ export function useGroupsWorkspace({
       invitePanelOpenRef,
       loadGroupInvites,
       onSyncDetailMentions,
+      receipts,
       pushToast,
     ],
   );
@@ -298,6 +334,7 @@ export function useGroupsWorkspace({
   const handleSelectGroup = useCallback(
     async (g: GroupSummary) => {
       const nextId = g.id;
+      receipts.flush();
       void qc.cancelQueries({ queryKey: ['hub', 'group-fetch'] });
 
       setActiveGroupId(nextId);
@@ -355,6 +392,7 @@ export function useGroupsWorkspace({
     [
       qc,
       onResetBeforeSwitch,
+      receipts,
       onEnterMobileChat,
       mutateGroupsCache,
       setActiveGroupCache,
@@ -383,6 +421,7 @@ export function useGroupsWorkspace({
             break;
           } catch (err) {
             lastErr = err;
+            if (useHubStore.getState().quotaResetAt) throw err;
             if (
               err instanceof ApiError &&
               err.status >= 400 &&
@@ -490,7 +529,7 @@ export function useGroupsWorkspace({
 
   // Auto-recover from transient boot network/VPN blips without dropping login state
   useEffect(() => {
-    if (authMeta || !bootError) return;
+    if (authMeta || !bootError || quotaResetAt) return;
     const retry = () => {
       if (document.visibilityState === 'hidden') return;
       void bootstrapSession({ manualRetry: true });
@@ -501,9 +540,26 @@ export function useGroupsWorkspace({
       window.removeEventListener('online', retry);
       document.removeEventListener('visibilitychange', retry);
     };
-  }, [authMeta, bootError, bootstrapSession]);
+  }, [authMeta, bootError, bootstrapSession, quotaResetAt]);
+
+  // Wake once at reset, including when quota ran out before authentication.
+  useEffect(() => {
+    if (!quotaResetAt) return;
+    const resume = () => {
+      if (document.hidden || Date.now() < quotaResetAt || !useHubStore.getState().quotaResetAt) return;
+      useHubStore.getState().setQuotaResetAt(0);
+      void bootstrapSession({ manualRetry: true });
+    };
+    const timer = window.setTimeout(resume, Math.max(0, quotaResetAt - Date.now()) + 250);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [quotaResetAt, bootstrapSession]);
 
   return {
+    quotaResetAt,
     booting,
     bootError,
     bootRetrying,
@@ -528,7 +584,8 @@ export function useGroupsWorkspace({
     postJoinWelcome,
     setPostJoinWelcome,
     lastDetailAtRef,
-    lastMarkedReadRef,
+    queueRead: receipts.queue,
+    invalidateRestoredGroups,
     mutateGroupsCache,
     setActiveGroupCache,
     loadGroups,

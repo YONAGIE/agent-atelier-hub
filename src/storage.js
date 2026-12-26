@@ -1,4 +1,6 @@
 import { Buffer } from 'node:buffer';
+import { readMessageWindow } from './db/message-pages.js';
+import { queueMessageDays } from './storage/message-days.js';
 import { createHash } from 'node:crypto';
 
 const CHUNK_BYTES = 256 * 1024;
@@ -12,6 +14,7 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
   const dirs = new Map();
   const migratedGroups = new Set();
   const groupSummaries = new Map();
+  const unreadByViewer = new Map();
   let totalBytes = 0;
 
   function removeFileKey(key) {
@@ -34,6 +37,12 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
     dirs,
     migratedGroups,
     groupSummaries,
+    unreadByViewer,
+    invalidateUnread(groupId, earliestEdit = 0) {
+      for (const [key, entry] of unreadByViewer) {
+        if (key.startsWith(groupId + '/') && earliestEdit <= entry.latestId) unreadByViewer.delete(key);
+      }
+    },
     getTotalBytes: () => totalBytes,
     getFile(key) {
       const entry = files.get(key);
@@ -53,6 +62,7 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
     },
     deleteFile: removeFileKey,
     deletePrefix(key) {
+      unreadByViewer.clear();
       const prefix = key + '/';
       for (const k of [...files.keys()]) {
         if (k === key || k.startsWith(prefix)) removeFileKey(k);
@@ -73,6 +83,7 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
       dirs.clear();
     },
     clear() {
+      unreadByViewer.clear();
       files.clear();
       dirs.clear();
       migratedGroups.clear();
@@ -175,6 +186,13 @@ export function createSchema(sql) {
     );
     CREATE INDEX IF NOT EXISTS idx_group_messages_blockers
       ON group_messages(scope, group_id, type, blocker_status);
+    CREATE INDEX IF NOT EXISTS idx_group_messages_track
+      ON group_messages(scope, group_id, track_id, msg_id);
+    CREATE TABLE IF NOT EXISTS group_unread_tails (
+      scope TEXT NOT NULL, path TEXT NOT NULL, digest TEXT NOT NULL, items TEXT NOT NULL,
+      PRIMARY KEY(scope, path),
+      FOREIGN KEY(scope, path) REFERENCES files(scope, path) ON DELETE CASCADE
+    );
     CREATE INDEX IF NOT EXISTS idx_member_tokens_token
       ON member_tokens(token);
     CREATE TABLE IF NOT EXISTS group_index (
@@ -291,37 +309,34 @@ export class SqlFiles {
           data.set(chunk, offset);
           offset += chunk.length;
         }
-        try {
-          const parsed = JSON.parse(data.toString('utf8'));
-          if (Array.isArray(parsed)) {
-            for (const msg of parsed) {
-              if (!msg || typeof msg !== 'object') continue;
-              const msgId = Number(msg.id);
-              if (!Number.isFinite(msgId)) continue;
-              this.sql.exec(
-                `INSERT INTO group_messages (scope, group_id, msg_id, type, blocker_status, track_id, member_id, payload)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(scope, group_id, msg_id) DO UPDATE SET
-                   type = excluded.type,
-                   blocker_status = excluded.blocker_status,
-                   track_id = excluded.track_id,
-                   member_id = excluded.member_id,
-                   payload = excluded.payload`,
-                this.scope,
-                groupId,
-                msgId,
-                String(msg.type || 'chat'),
-                msg.blockerStatus ? String(msg.blockerStatus) : null,
-                msg.trackId ? String(msg.trackId) : null,
-                msg.memberId ? String(msg.memberId) : null,
-                JSON.stringify(msg),
-              );
-            }
-            // Reclaim redundant legacy chunks once imported into native group_messages table
-            this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ?', this.scope, key);
+        let parsed;
+        try { parsed = JSON.parse(data.toString('utf8')); } catch { /* preserve a malformed legacy blob */ }
+        if (Array.isArray(parsed)) {
+          for (const msg of parsed) {
+            if (!msg || typeof msg !== 'object') continue;
+            const msgId = Number(msg.id);
+            if (!Number.isFinite(msgId)) continue;
+            this.sql.exec(
+              `INSERT INTO group_messages (scope, group_id, msg_id, type, blocker_status, track_id, member_id, payload)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(scope, group_id, msg_id) DO UPDATE SET
+                 type = excluded.type,
+                 blocker_status = excluded.blocker_status,
+                 track_id = excluded.track_id,
+                 member_id = excluded.member_id,
+                 payload = excluded.payload`,
+              this.scope,
+              groupId,
+              msgId,
+              String(msg.type || 'chat'),
+              msg.blockerStatus ? String(msg.blockerStatus) : null,
+              msg.trackId ? String(msg.trackId) : null,
+              msg.memberId ? String(msg.memberId) : null,
+              JSON.stringify(msg),
+            );
           }
-        } catch {
-          // Leave legacy chunks untouched if malformed
+          // Reclaim redundant legacy chunks once imported into native group_messages table
+          this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ?', this.scope, key);
         }
       }
     }
@@ -370,7 +385,41 @@ export class SqlFiles {
     return entry;
   }
 
-  upsertGroupMessages(groupId, msgs) {
+  // A bounded projection per group, shared across viewers and DO restarts.
+  // It is derived, never exported and never used as a chat history.
+  #saveUnreadTail(key, digest, messages) {
+    const items = messages.map(({ id, memberId, senderName, type, mentions, mentionMemberIds,
+      replyTo, createdAt, content }) => ({
+      id, memberId, senderName, type, mentions, mentionMemberIds, createdAt,
+      replyTo: replyTo?.memberId ? { memberId: replyTo.memberId } : undefined,
+      // Legacy overlapping nicknames require the full mention text.
+      content: mentions?.length ? content : String(content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+    }));
+    const json = JSON.stringify(items);
+    if (Buffer.byteLength(json) > 128 * 1024) {
+      this.sql.exec('DELETE FROM group_unread_tails WHERE scope = ? AND path = ?', this.scope, key);
+      return;
+    }
+    this.sql.exec(`INSERT INTO group_unread_tails(scope,path,digest,items) VALUES(?,?,?,?)
+      ON CONFLICT(scope,path) DO UPDATE SET digest=excluded.digest,items=excluded.items`,
+      this.scope, key, digest, json);
+  }
+
+  getUnreadTail(groupId, afterId) {
+    this.#ensureMessagesMigrated(groupId);
+    const key = 'data/groups/' + groupId + '/messages.json';
+    const row = first(this.sql, `SELECT f.digest, t.items FROM files f
+      LEFT JOIN group_unread_tails t ON f.scope=t.scope AND f.path=t.path AND f.digest=t.digest
+      WHERE f.scope=? AND f.path=?`, this.scope, key);
+    if (row?.items) return JSON.parse(row.items).filter(m => m.id > afterId);
+    const { messages } = this.queryGroupMessagesPage(groupId, { afterId, limit: 100, tailOnly: true, includeCount: false });
+    // Pre-upgrade groups: backfill only from a complete tail. Never persist a
+    // partial viewer-specific slice that could hide another person's mentions.
+    if (row && (messages.length === 100 || !afterId)) this.#saveUnreadTail(key, row.digest, messages);
+    return messages;
+  }
+
+  upsertGroupMessages(groupId, msgs, { daily = false } = {}) {
     if (!groupId || !Array.isArray(msgs) || msgs.length === 0) return;
     this.#ensureMessagesMigrated(groupId);
     const key = `data/groups/${groupId}/messages.json`;
@@ -407,8 +456,10 @@ export class SqlFiles {
     }
     if (written.length === 0) return;
 
-    const markerDigest = `gm:${maxMsgId}:${Date.now()}:${written.length}`;
-    const prevFile = first(this.sql, 'SELECT size FROM files WHERE scope = ? AND path = ?', this.scope, key);
+    const markerDigest = `gm:${maxMsgId}:${crypto.randomUUID()}`;
+    const prevFile = first(this.sql, `SELECT f.size, t.items FROM files f
+      LEFT JOIN group_unread_tails t ON f.scope=t.scope AND f.path=t.path AND f.digest=t.digest
+      WHERE f.scope=? AND f.path=?`, this.scope, key);
     const approxSize = Math.max(2, Number(prevFile?.size || 0) + deltaBytes);
     this.sql.exec(
       `INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
@@ -418,7 +469,14 @@ export class SqlFiles {
       approxSize,
       markerDigest,
     );
-    if (this.queue) {
+    if (prevFile?.items) {
+      const tail = new Map(JSON.parse(prevFile.items).map(m => [Number(m.id), m]));
+      for (const { msgId, copy } of written) tail.set(msgId, copy);
+      this.#saveUnreadTail(key, markerDigest, [...tail.values()].sort((a,b) => a.id - b.id).slice(-100));
+    }
+    if (this.queue && daily) {
+      queueMessageDays(this, groupId, written.map(entry => entry.copy));
+    } else if (this.queue) {
       this.sql.exec(
         `INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, ?, ?, 0)
          ON CONFLICT(path) DO UPDATE SET digest = excluded.digest, queued_at = excluded.queued_at, deleted = 0`,
@@ -429,6 +487,7 @@ export class SqlFiles {
     }
     if (this.cache) {
       this.cache.groupSummaries?.delete(groupId);
+      this.cache.invalidateUnread?.(groupId, written.reduce((min, entry) => Math.min(min, entry.msgId), Infinity));
       if (!hadFile) this.cache.clearDirs();
       const cached = this.cache.getFile(key);
       if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
@@ -449,15 +508,39 @@ export class SqlFiles {
         cached.buf = undefined;
         cached.utf8 = undefined;
         cached.digest = markerDigest;
-        this.cache.setFile(key, { ...cached, size: Math.min(MAX_CACHE_FILE_BYTES, approxSize) });
+        this.cache.setFile(key, { ...cached, size: approxSize });
       } else {
         this.cache.deleteFile(key);
       }
     }
   }
 
-  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true } = {}) {
+  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true, trackId = null, tailOnly = false } = {}) {
     this.#ensureMessagesMigrated(groupId);
+    if (trackId || tailOnly) {
+      const scopeFor = (track) => {
+        const clause = track === null ? ' AND track_id IS NULL' : track ? ' AND track_id = ?' : '';
+        const bindings = [this.scope, groupId];
+        if (track) bindings.push(track);
+        return { clause: ' WHERE scope = ? AND group_id = ?' + clause, bindings };
+      };
+      return readMessageWindow({ limit, afterId, beforeId, includeCount, trackId, tailOnly }, {
+        latest: () => this.getGroupLatestMessageId(groupId),
+        count: (track) => {
+          const { clause, bindings } = scopeFor(track);
+          return Number(first(this.sql, 'SELECT COUNT(*) AS n FROM group_messages' + clause, ...bindings)?.n || 0);
+        },
+        query: ({ after, before, track, ascending, take }) => {
+          const { clause, bindings } = scopeFor(track);
+          let statement = 'SELECT payload FROM group_messages' + clause;
+          if (after) { statement += ' AND msg_id > ?'; bindings.push(after); }
+          if (before) { statement += ' AND msg_id < ?'; bindings.push(before); }
+          statement += ascending ? ' ORDER BY msg_id ASC' : ' ORDER BY msg_id DESC';
+          if (take) { statement += ' LIMIT ?'; bindings.push(take); }
+          return this.sql.exec(statement, ...bindings).toArray();
+        },
+      });
+    }
     const key = `data/groups/${groupId}/messages.json`;
     const cached = this.cache?.getFile(key);
     if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
@@ -748,8 +831,9 @@ export class SqlFiles {
       entry.json = parsed;
       entry.hasJson = true;
       return parsed;
-    } catch {
-      return fallback;
+    } catch (error) {
+      if (error instanceof SyntaxError) return fallback;
+      throw error;
     }
   }
 
@@ -759,7 +843,7 @@ export class SqlFiles {
     const bytes = isStr ? Buffer.from(input, 'utf8') : input;
     const msgGroupId = this.#extractMessagesGroupId(key);
     if (msgGroupId) {
-      const str = isStr ? input : bytes.toString('utf8');
+      const str = isStr ? input : Buffer.from(bytes).toString('utf8');
       let parsed = null;
       try {
         const candidate = JSON.parse(str);
@@ -805,6 +889,11 @@ export class SqlFiles {
           bytes.length,
           digest,
         );
+        const tail = new Map();
+        for (const msg of parsed) {
+          if (msg && typeof msg === 'object' && Number.isFinite(Number(msg.id))) tail.set(Number(msg.id), msg);
+        }
+        this.#saveUnreadTail(key, digest, [...tail.values()].sort((a,b) => a.id - b.id).slice(-100));
         if (this.queue) {
           this.sql.exec(
             `INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, ?, ?, 0)
@@ -816,6 +905,7 @@ export class SqlFiles {
         }
         this.cache?.migratedGroups?.add(msgGroupId);
         this.cache?.groupSummaries?.delete(msgGroupId);
+        this.cache?.invalidateUnread?.(msgGroupId);
         if (this.cache) {
           if (!hadFile) this.cache.clearDirs();
           if (bytes.length <= MAX_CACHE_FILE_BYTES) {
@@ -840,8 +930,8 @@ export class SqlFiles {
     const cached = this.cache?.getFile(key);
     if (cached?.exists && cached.digest === digest) return;
     const existing = cached !== undefined
-      ? (cached.exists ? { digest: cached.digest } : null)
-      : first(this.sql, 'SELECT digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
+      ? (cached.exists ? { digest: cached.digest, size: cached.size } : null)
+      : first(this.sql, 'SELECT digest, size FROM files WHERE scope = ? AND path = ?', this.scope, key);
     if (existing?.digest === digest) return;
     this.sql.exec(`INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
       ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest`,
@@ -850,10 +940,14 @@ export class SqlFiles {
     if (metaMatch) {
       this.sql.exec('INSERT OR IGNORE INTO group_index(scope, group_id) VALUES (?, ?)', this.scope, metaMatch[1]);
     }
-    this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ?', this.scope, key);
+    const parts = Math.ceil(bytes.length / CHUNK_BYTES);
+    if (existing && Math.ceil(existing.size / CHUNK_BYTES) > parts) {
+      this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ? AND part >= ?', this.scope, key, parts);
+    }
     for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
       const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
-      this.sql.exec('INSERT INTO chunks(scope, path, part, bytes) VALUES (?, ?, ?, ?)',
+      this.sql.exec(`INSERT INTO chunks(scope, path, part, bytes) VALUES (?, ?, ?, ?)
+        ON CONFLICT(scope, path, part) DO UPDATE SET bytes=excluded.bytes`,
         this.scope, key, offset / CHUNK_BYTES, chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength));
     }
     if (this.queue) {
@@ -878,7 +972,7 @@ export class SqlFiles {
   }
 
   writeJsonAtomic(name, data) {
-    const compact = typeof name === 'string' && name.endsWith('/messages.json');
+    const compact = typeof name === 'string' && /\/(messages|state)\.json$/.test(name);
     this.writeFileSync(name, (compact ? JSON.stringify(data) : JSON.stringify(data, null, 2)) + '\n');
   }
 

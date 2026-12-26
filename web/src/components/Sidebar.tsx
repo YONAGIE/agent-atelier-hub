@@ -12,6 +12,7 @@ import { cn, formatTime } from '@/lib/utils';
 import { sidebarMentionPrefix } from '@/lib/mentions';
 import { HubAvatar } from '@/components/ui/Avatar';
 import { Tooltip } from '@/components/ui/Tooltip';
+import { QuotaStatusBar } from '@/components/AppStatusScreens';
 
 interface SidebarProps {
   authMeta: AuthMeResponse;
@@ -205,6 +206,7 @@ export const Sidebar = React.memo(function Sidebar({
       </div>
 
       {/* Search */}
+      <QuotaStatusBar className="mb-2.5 md:hidden" />
       <div className="shrink-0 px-3 pb-2.5">
         <div className="relative flex items-center rounded-[13px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] focus-within:border-[var(--accent)] focus-within:bg-[var(--bg-elevated)] transition-colors">
           <Search className="ml-3 h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" />

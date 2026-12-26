@@ -92,7 +92,7 @@ export function createHubApp() {
       architecture: 'hono-partyserver-drizzle',
       perGroupDo: Boolean(env.GROUP_DO),
       attachmentBackend: env.ATTACHMENTS_R2 ? 'r2' : 'sqlite',
-      bridgeVersion: service.getLatestBridgeVersion?.() || '2.7.0',
+      bridgeVersion: service.getLatestBridgeVersion?.() || '2.8.0',
       ...(bridgeSha256 ? { bridgeSha256 } : {}),
       runtime: service.runtime || 'workers',
       configured: Boolean(env.OWNER_PASSCODE),

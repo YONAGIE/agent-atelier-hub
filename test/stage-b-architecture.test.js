@@ -306,6 +306,216 @@ function createNamespace(DOClass, getEnv) {
 const rootDir = path.resolve(__dirname, '..');
 const importEsm = (rel) => import(pathToFileURL(path.join(rootDir, rel)).href);
 
+async function createBackupHarness() {
+  const { HubRoomDO, GroupRoomDO } = await importEsm('src/worker.js');
+  const remote = new Map();
+  const commits = [];
+  let failOnce = false;
+  const provider = {
+    enabled: true,
+    driver: 'test',
+    inspect: async () => ({ hasData: true, files: [...remote].map(([path, bytes]) => ({ path, sha: path, size: bytes.length })) }),
+    readFile: async (_sha, path) => new Uint8Array(remote.get(path)),
+    pushFiles: async (batch) => {
+      if (failOnce) { failOnce = false; throw Error('offline'); }
+      for (const { path, bytes } of batch) {
+        if (bytes === null) remote.delete(path);
+        else remote.set(path, Buffer.from(bytes));
+      }
+      commits.push(batch.map(f => f.path));
+      return { changed: batch.length };
+    },
+  };
+  function instance(daily, bindings = {}) {
+    const env = { HUB_LOCAL_TEST: '1', HUB_BACKUP_DAILY_MESSAGES: daily ? '1' : '0' };
+    Object.assign(env, bindings);
+    env.HUB_DO = createNamespace(HubRoomDO, () => env);
+    env.GROUP_DO = createNamespace(GroupRoomDO, () => env);
+    const global = env.HUB_DO.getByName('global');
+    global.syncProvider = provider;
+    return { global, env };
+  }
+  return { instance, remote, commits, failNextPush() { failOnce = true; } };
+}
+
+test('Worker: daily journal round trip, failed upload retry, missing room invalidation and failed restore rollback', async () => {
+  const { instance, remote, commits, failNextPush } = await createBackupHarness();
+  const { global: writer } = instance(true);
+  writer.local = false;
+  const groupId = 'journal';
+  const base = 'data/groups/journal/messages.json';
+  await writer.run(hub => hub.createGroup({ id: groupId, name: 'daily backup' }));
+  const make = id => ({ id, memberId: 'owner', type: 'chat', content: 'x'.repeat(700) + id,
+    createdAt: '2026-12-' + (id > 2000 ? '25' : '24') + 'T01:00:00Z' });
+  const seed = Array.from({ length: 2000 }, (_, i) => make(i+1));
+  await writer.mirrorGroupDelta(groupId, { fullMessagesJson: JSON.stringify(seed) });
+  await writer.push();
+  assert.ok(remote.get(base).length > 1_000_000);
+  const more = Array.from({ length: 65 }, (_, i) => make(i+2001));
+  const state = writer.hub().getGroupCoreReadOnly(groupId).state;
+  const stateJson = JSON.stringify({ ...state, messageStats: { messageCount: 2065, latestMessageId: 2065 } });
+  await writer.mirrorGroupDelta(groupId, { upsertedMessages: more, stateJson });
+  failNextPush();
+  assert.equal((await writer.push()).error, 'offline');
+  const edited = { ...make(110), content: 'changed prior day' };
+  await writer.mirrorGroupDelta(groupId, { upsertedMessages: [edited] });
+  await writer.push();
+  assert.equal(commits.length, 2);
+  assert.ok(commits[1].length >= 4 && commits[1].every(p => p.includes('/messages/2026-12-') || p.endsWith('/state.json')));
+  assert.ok(commits[1].reduce((n,p) => n + remote.get(p).length, 0) < 60_000);
+  const { global: reader, env } = instance(false);
+  await reader.run(hub => hub.createGroup({ id: 'old', name: 'old' }));
+  const oldRoom = env.GROUP_DO.getByName('old');
+  await oldRoom.ensureHydrated();
+  reader.activeRoomIds.clear();
+  reader.local = false;
+  const restore = await reader.pull();
+  assert.equal(restore.restored, true, restore.error);
+  await env.HUB_DO.flushAllWaitUntil();
+  await assert.rejects(oldRoom.run(h => h.getGroup('old')), err => err.status === 404);
+  assert.equal((await reader.mirrorGroupDelta('old',{ metaJson: '{}' })).discarded, 'group_deleted');
+  reader.invalidateLiveCache();
+  const expected = [...seed, ...more];
+  expected[109] = edited;
+  assert.deepEqual(reader.hub().getGroupMessagesPage(groupId, {}).messages, expected);
+  assert.equal(reader.meta('daily-base:journal'), true);
+  const shard = commits[1].find(p => p.includes('/messages/2026-12-25/'));
+  remote.delete(shard);
+  assert.equal((await reader.pull()).restored, false, 'incomplete journal must never replace live data');
+  remote.set(shard, Buffer.from('[]'));
+  assert.equal((await reader.pull()).restored, false);
+  assert.deepEqual(reader.hub().getGroupMessagesPage(groupId, {}).messages, expected);
+});
+
+async function createRestoreFixture(bindings = {}) {
+  const harness = await createBackupHarness();
+  const { global, env } = harness.instance(true, bindings);
+  global.local = false;
+  const groupId = 'restore';
+  await global.run(hub => hub.createGroup({ id: groupId, name: 'restore' }));
+  await global.push();
+  const room = env.GROUP_DO.getByName(groupId);
+  assert.equal(await room.ensureHydrated(), true);
+  const send = (hub, content) => hub.sendMessage(groupId, { memberId: 'owner', type: 'chat', content }).message;
+  const messages = hub => hub.getGroupMessagesPage(groupId, {}).messages;
+  return { ...harness, global, env, room, groupId, send, messages };
+}
+
+// Hold the first result at the RPC boundary without relying on wall-clock delays.
+function delayNextResult(target, method) {
+  const original = target[method];
+  const started = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  target[method] = async function (...args) {
+    target[method] = original;
+    const result = await original.apply(this, args);
+    started.resolve();
+    await gate.promise;
+    return result;
+  };
+  return { started: started.promise, release: gate.resolve };
+}
+
+test('Worker restore: a failed room mirror blocks pull until the acknowledged message is backed up', async () => {
+  const { global, env, room, send, messages } = await createRestoreFixture();
+  const mirror = global.mirrorGroupDelta;
+  global.mirrorGroupDelta = async () => { throw Error('offline'); };
+  const accepted = await room.run(hub => send(hub, 'pending mirror'));
+  await env.GROUP_DO.flushAllWaitUntil();
+  global.mirrorGroupDelta = mirror;
+  global.activeRoomIds.clear(); // Simulate a global DO waking from hibernation.
+  await assert.rejects(global.pull(), { status: 409 });
+  await env.HUB_DO.flushAllWaitUntil();
+  assert.deepEqual((await room.run(messages)).at(-1), accepted);
+  await room.alarm();
+  assert.deepEqual(messages(global.hub()).at(-1), accepted);
+  await global.push();
+  assert.equal((await global.pull()).restored, true);
+  await env.HUB_DO.flushAllWaitUntil();
+  assert.deepEqual((await room.run(messages)).at(-1), accepted);
+});
+
+test('Worker restore: a room write during remote reads aborts pull without replacing local history', async () => {
+  const { global, env, room, send, messages, instance, commits } = await createRestoreFixture();
+  const { global: other } = instance(false);
+  other.local = false;
+  assert.equal((await other.pull()).restored, true);
+  await other.run(hub => send(hub, 'remote 2'));
+  await other.run(hub => send(hub, 'remote 3'));
+  await other.push();
+  const before = commits.length;
+  const gate = delayNextResult(global.syncProvider, 'readFile');
+  const pulling = global.pull();
+  await gate.started;
+  let accepted;
+  try {
+    accepted = await room.run(hub => send(hub, 'local 2'));
+  } finally {
+    gate.release();
+  }
+  await assert.rejects(pulling, { status: 409 });
+  await env.HUB_DO.flushAllWaitUntil();
+  await env.GROUP_DO.flushAllWaitUntil();
+  const local = await room.run(messages);
+  assert.deepEqual(local.map(m => m.id), [1, 2]);
+  assert.deepEqual(local[1], accepted);
+  assert.equal(commits.length, before);
+});
+
+test('Worker restore: cold start reloads a repaired remote manifest after an incomplete snapshot', async () => {
+  const { instance, remote, messages } = await createRestoreFixture();
+  const { global: reader } = instance(false);
+  reader.local = false;
+  reader.setMeta('ready', false);
+  const path = 'data/groups/restore/state.json';
+  const original = remote.get(path);
+  const broken = JSON.parse(original);
+  broken.messageStats = { messageCount: 2, latestMessageId: 2 };
+  remote.set(path, Buffer.from(JSON.stringify(broken)));
+  assert.equal((await reader.restore()).restored, false);
+  assert.equal(reader.meta('ready'), false);
+  remote.set(path, original);
+  const retry = await reader.restore();
+  assert.equal(retry.restored, true, retry.error);
+  assert.deepEqual(messages(reader.hub()).map(m => m.id), [1]);
+});
+
+test('Worker restore: same-bucket R2 attachments remain readable after rehydration', async () => {
+  const bucket = createMockR2Bucket();
+  const { global, env, room, groupId } = await createRestoreFixture({ ATTACHMENTS_R2: bucket });
+  const bytes = Buffer.from('R2 attachment');
+  const att = await room.run(hub => hub.addAttachment(groupId, {
+    name: 'test.txt', mimeType: 'text/plain', base64Data: bytes.toString('base64'), uploadedBy: 'owner',
+  }));
+  await env.GROUP_DO.flushAllWaitUntil();
+  const record = global.hub().getGroupCoreReadOnly(groupId).state.attachments.find(a => a.id === att.id);
+  assert.equal(bucket.store.size, 1);
+  assert.deepEqual(await room.readAttachment({ record }), bytes);
+  await global.push();
+  assert.equal((await global.pull()).restored, true);
+  await env.HUB_DO.flushAllWaitUntil();
+  assert.equal(await room.ensureHydrated(), true);
+  assert.equal(bucket.store.size, 1);
+  assert.deepEqual(await room.readAttachment({ record }), bytes);
+});
+
+test('Worker restore: invalidation discards an older in-flight room snapshot', async () => {
+  const { global, room, send, messages } = await createRestoreFixture();
+  await room.invalidateForRehydration();
+  const gate = delayNextResult(global, 'exportGroupSnapshot');
+  const hydration = room.ensureHydrated();
+  await gate.started;
+  try {
+    await global.run(hub => send(hub, 'new snapshot'));
+    await room.invalidateForRehydration();
+  } finally {
+    gate.release();
+  }
+  await hydration;
+  assert.deepEqual(await room.run(messages), messages(global.hub()));
+  assert.equal((await room.run(messages)).at(-1).content, 'new snapshot');
+});
+
 // ===== Test 1: Drizzle ORM Per-Room Storage + R2-First / SQLite-Fallback Attachments =====
 
 test('DrizzleRoomFs & RoomAttachmentStore: native SQLite tables, indexed paging, R2-first & SQLite fallback', async () => {
@@ -514,6 +724,19 @@ test('Split-plane Worker: zero-downtime lazy migration, PartyServer room WS isol
 
   // Verify ping/pong inside PartyServer room DO
   const roomA = groupNs.getByName('grp_legacy');
+  const avatarRpc = hubDO.readCrossGroupAvatarFallbackRpc;
+  let avatarCalls = 0;
+  hubDO.readCrossGroupAvatarFallbackRpc = async (_, id) => {
+    avatarCalls++;
+    return id === 'found' ? { bytes: new Uint8Array([1,2]) } : null;
+  };
+  const avatar = id => roomA.readCrossGroupAvatarFallback('grp_legacy', id);
+  const lookups = await Promise.all(['found', 'found', 'missing', 'missing'].map(avatar));
+  lookups[0].bytes[0] = 5;
+  assert.equal((await avatar('found')).bytes[0], 1);
+  assert.equal(await avatar('missing'), null);
+  assert.equal(avatarCalls, 2);
+  hubDO.readCrossGroupAvatarFallbackRpc = avatarRpc;
   const roomAServerWs = roomA.ctx.getWebSockets()[0];
   await roomA.webSocketMessage(roomAServerWs, 'ping');
   assert.equal(wsA.received.at(-1), 'pong');
@@ -588,6 +811,15 @@ test('Split-plane Worker: zero-downtime lazy migration, PartyServer room WS isol
   const afterJoinDetail = await (await callWorker('/api/groups/grp_legacy?lite=1', { headers: authHeaders })).json();
   assert.equal(afterJoinDetail.members.some((m) => m.name === '青柚-GPT'), true, 'Global invite join must sync into GroupRoomDO');
   assert.equal(afterJoinDetail.messages.some((m) => m.content === 'Stage B 分群 DO 新消息'), true, 'Room messages must remain intact after member sync');
+  const joined = afterJoinDetail.messages.find(m => m.eventMeta?.eventKind === 'member_joined' && m.eventMeta.targetName === '青柚-GPT');
+  assert.ok(joined, 'membership must append a system message to the active room');
+  const next = await (await callWorker('/api/groups/grp_legacy/messages', {
+    method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'chat', content: 'after join' }),
+  })).json();
+  assert.ok(next.message.id > joined.id);
+  await groupNs.flushAllWaitUntil();
+  assert.equal(hubDO.hub().getGroupMessageById('grp_legacy', joined.id).content, joined.content);
 
   // 12. Logout immediately revokes GroupRoomDO auth cache AND closes PartyServer WS with 4001!
   const logoutRes = await callWorker('/api/auth/logout', { method: 'POST', headers: authHeaders });
@@ -685,6 +917,14 @@ test('Production regression: Chinese group ID + 3.5MB legacy & uploaded attachme
   const dlLegacy = await callWorker(`/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(legacyAttId)}`, { headers: authHeaders });
   assert.equal(dlLegacy.status, 200);
   assert.deepEqual(Buffer.from(await dlLegacy.arrayBuffer()), bigLegacy);
+  await groupNs.flushAllWaitUntil();
+  const globalHub = hubNs.getByName('global');
+  let extraReads = 0;
+  const originalRead = globalHub.readLegacyAttachmentRpc.bind(globalHub);
+  globalHub.readLegacyAttachmentRpc = (...args) => { extraReads++; return originalRead(...args); };
+  const repeat = await callWorker(`/api/groups/${encodeURIComponent(groupId)}/attachments/${encodeURIComponent(legacyAttId)}`, { headers: authHeaders });
+  assert.deepEqual(Buffer.from(await repeat.arrayBuffer()), bigLegacy);
+  assert.equal(extraReads, 0, 'a verified legacy file must stay in the room even without R2');
 
   // 4. Uploading a brand-new 3.5MB attachment into GroupRoomDO without R2 chunks cleanly into 256 KiB rows!
   const bigFresh = Buffer.alloc(3.5 * 1024 * 1024, 0x3c);

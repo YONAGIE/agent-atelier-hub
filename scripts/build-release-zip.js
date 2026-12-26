@@ -30,6 +30,7 @@ const RELEASE_ENTRIES = [
   'README.zh-CN.md',
   'LICENSE',
   'THIRD_PARTY_NOTICES.md',
+  'NOTICE',
   'SECURITY.md',
   'CHANGELOG.md',
   'src',

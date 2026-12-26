@@ -70,7 +70,7 @@ const {
   countRound,
   rollbackRound,
   addRoundCheckpoint: addRoundCheckpointCore,
-  canClaimFromMessage,
+  canClaimFromMessage: canClaimFromMessageCore,
 } = require('./src/core/turns.cjs');
 
 function createHub({
@@ -131,18 +131,30 @@ function createHub({
     writeJsonAtomic(messagesPath(groupId), allMessages);
   }
 
-  function getGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true } = {}) {
+  function getGroupMessageById(groupId, id) {
+    if (typeof fs.getGroupMessageById === 'function') return fs.getGroupMessageById(groupId, Number(id));
+    return readJsonRO(messagesPath(groupId), []).find((m) => m.id === Number(id)) || null;
+  }
+
+  function canClaimFromMessage(group, memberId, message) {
+    return canClaimFromMessageCore(group, memberId, message, (id) =>
+      getGroupMessageById(group.meta.id, id));
+  }
+
+  function getGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true, trackId = null, tailOnly = false } = {}) {
     if (typeof fs.queryGroupMessagesPage === 'function') {
-      return fs.queryGroupMessagesPage(groupId, { limit, afterId, beforeId, includeCount });
+      return fs.queryGroupMessagesPage(groupId, { limit, afterId, beforeId, includeCount, trackId, tailOnly });
     }
     const raw = readJsonRO(messagesPath(groupId), []);
-    const all = Array.isArray(raw) ? raw : [];
+    const list = Array.isArray(raw) ? raw : [];
+    const all = trackId ? list.filter((m) => !m.trackId || m.trackId === trackId) : list;
     const totalMessageCount = all.length;
-    const latestMessageId = totalMessageCount > 0 ? all[totalMessageCount - 1].id : 0;
+    const latestMessageId = list.at(-1)?.id || 0;
     let messages = all;
     let hasMoreMessages = false;
     if (afterId > 0) {
       messages = all.filter((m) => m.id > Number(afterId));
+      if (tailOnly && limit > 0) messages = messages.slice(-limit);
     } else if (beforeId > 0) {
       const lim = Math.max(1, Math.min(500, Number(limit) || 60));
       const older = all.filter((m) => m.id < Number(beforeId));
@@ -160,6 +172,54 @@ function createHub({
       latestMessageId,
       oldestMessageId: messages.length > 0 ? messages[0].id : null,
     };
+  }
+
+  function getUnreadSummary(groupId, member, { lastReadId, latestId, isOwner }) {
+    const empty = { unreadCount: 0, unreadMentionCount: 0, latestUnreadMention: null };
+    if (!member?.memberId || lastReadId >= latestId) return empty;
+    // Only cache derived counts/previews, scoped to this storage instance and
+    // viewer. Group restores, edits to prior messages and role changes invalidate
+    // the entry. A moving cursor never reloads already-seen message bodies.
+    const cache = fs.cache?.unreadByViewer;
+    const key = groupId + '/' + member.memberId;
+    const previous = cache?.get(key);
+    const reusable = previous && previous.name === member.name && previous.isOwner === isOwner
+      && lastReadId >= previous.lastReadId && latestId >= previous.latestId;
+    if (reusable && lastReadId === previous.lastReadId && latestId === previous.latestId) {
+      return previous.summary;
+    }
+    const afterId = reusable ? Math.max(lastReadId, previous.latestId) : lastReadId;
+    const recent = reusable ? previous.recent.filter((r) => r.id > lastReadId) : [];
+    const delta = latestId <= afterId ? []
+      : latestId - afterId > 20 && typeof fs.getUnreadTail === 'function'
+        ? fs.getUnreadTail(groupId, afterId)
+        : getGroupMessagesPage(groupId, { afterId, limit: 100, tailOnly: true, includeCount: false }).messages;
+    for (const msg of delta) {
+      const counts = msg.memberId !== member.memberId && msg.type !== 'system';
+      const mention = counts && isMessageMentioningMember(msg, member, { isOwner });
+      recent.push({ id: msg.id, counts, hit: mention?.matched ? {
+        id: msg.id,
+        senderName: msg.senderName || msg.memberId || '',
+        content: String(msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+        createdAt: msg.createdAt || '',
+        kind: mention.kind,
+      } : null });
+    }
+    if (recent.length > 100) recent.splice(0, recent.length - 100);
+    const summary = { ...empty };
+    for (const item of recent) {
+      if (item.counts) summary.unreadCount += 1;
+      if (item.hit) {
+        summary.unreadMentionCount += 1;
+        summary.latestUnreadMention = item.hit;
+      }
+    }
+    if (cache && (delta.at(-1)?.id ?? afterId) === latestId) {
+      cache.delete(key);
+      if (cache.size >= 128) cache.delete(cache.keys().next().value);
+      cache.set(key, { name: member.name, isOwner, lastReadId, latestId, recent, summary });
+    }
+    return summary;
   }
 
   function getGroupOpenBlockers(groupId) {
@@ -427,7 +487,7 @@ function createHub({
     const meta = migrateMeta({ ...rawMeta });
     const rawState = readJsonRO(statePath(groupId), null);
     if (!rawState || !Array.isArray(rawState.tracks) || rawState.tracks.length === 0) {
-      const full = getGroup(groupId);
+      const full = getMutableCore(groupId);
       if (!full) return null;
       return { meta: full.meta, state: full.state, members: full.members };
     }
@@ -510,20 +570,29 @@ function createHub({
     return { ...core, messages };
   }
 
-  function getGroupForAppend(groupId) {
+  function getMutableCore(groupId) {
     const rawMeta = readJson(metaPath(groupId), null);
     if (!rawMeta) return null;
     const meta = migrateMeta(rawMeta);
     const state = ensureState(groupId, meta);
     const defaultTrackId = state.tracks[0]?.id || null;
     const members = readJson(membersPath(groupId), []).map((m) => migrateMember(m, defaultTrackId));
+    return { meta, state, members };
+  }
+
+  // Include only the working set a mutation can actually inspect. Never hand a
+  // caller a mutable reference to the shared read cache, even on failed writes.
+  function getGroupForAppend(groupId) {
+    const core = getMutableCore(groupId);
+    if (!core) return null;
+    const { meta, state, members } = core;
     if (
       typeof fs.upsertGroupMessages === 'function'
       && typeof fs.queryGroupOpenBlockers === 'function'
       && typeof fs.getGroupLatestMessageId === 'function'
       && typeof fs.getGroupMessageById === 'function'
     ) {
-      const openBlockers = fs.queryGroupOpenBlockers(groupId);
+      const openBlockers = structuredClone(fs.queryGroupOpenBlockers(groupId));
       const latestId = fs.getGroupLatestMessageId(groupId);
       return {
         meta,
@@ -542,14 +611,36 @@ function createHub({
   }
 
   function getGroup(groupId) {
-    const rawMeta = readJson(metaPath(groupId), null);
-    if (!rawMeta) return null;
-    const meta = migrateMeta(rawMeta);
-    const state = ensureState(groupId, meta);
-    const defaultTrackId = state.tracks[0]?.id || null;
-    const members = readJson(membersPath(groupId), []).map((m) => migrateMember(m, defaultTrackId));
-    const messages = readJson(messagesPath(groupId), []);
-    return { meta, state, members, messages };
+    const core = getMutableCore(groupId);
+    return core && { ...core, messages: readJson(messagesPath(groupId), []) };
+  }
+
+  function getMutableMessage(group, messageId) {
+    const msg = group.messages.find((entry) => entry.id === Number(messageId));
+    if (msg || !group._indexedAppend) return msg;
+    const stored = getGroupMessageById(group.meta.id, messageId);
+    return stored && structuredClone(stored);
+  }
+
+  function updateMessageStats(group, appended = []) {
+    const { state, messages } = group;
+    if (!group._indexedAppend) {
+      state.messageStats = buildMessageStatsFromList(messages);
+      return;
+    }
+    const open = group._openBlockers.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+    let previous = state.messageStats;
+    // Old snapshots without counters need a one-time backfill. Never count a
+    // partial blocker working set as if it were the entire message history.
+    if (!previous || Number(previous.latestMessageId || 0) !== group._prevLatestMessageId) {
+      const page = getGroupMessagesPage(group.meta.id, { limit: 1, includeCount: true });
+      previous = { ...buildMessageStatsFromList(page.messages), messageCount: page.totalMessageCount };
+      delete previous.trackCounts;
+      delete previous.deliveryCounts;
+    }
+    state.messageStats = appended.length
+      ? updateMessageStatsOnAppend(previous, appended, open)
+      : { ...previous, openBlockerCount: open.length, latestBlocker: open.at(-1) || null };
   }
 
   function getGroupOwnerAccountId(group) {
@@ -719,7 +810,7 @@ function createHub({
 
   // ===== 多主线管理（最多 3 条） =====
   function createTrack(groupId, { title, goal = '', scope = [], nonScope = [], rules = [], maxTopicRounds, maxTotalRounds }) {
-    const g = getGroup(groupId);
+    const g = getMutableCore(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state } = g;
     if (state.tracks.length >= MAX_TRACKS_PER_GROUP) {
@@ -756,7 +847,7 @@ function createHub({
   }
 
   function updateTrack(groupId, trackId, patch, { memberId = 'owner', turnId = null } = {}) {
-    const g = getGroup(groupId);
+    const g = getGroupForAppend(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members } = g;
     const idx = state.tracks.findIndex((t) => t.id === trackId);
@@ -871,7 +962,7 @@ function createHub({
   }
 
   function deleteTrack(groupId, trackId) {
-    const g = getGroup(groupId);
+    const g = getGroupForAppend(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members } = g;
     if (state.tracks.length <= 1) throw new Error('群里至少需要保留 1 条主线');
@@ -902,7 +993,7 @@ function createHub({
   }
 
   function updateGroupMeta(groupId, patch) {
-    const g = getGroup(groupId);
+    const g = getGroupForAppend(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state } = g;
     const notes = [];
@@ -1009,10 +1100,11 @@ function createHub({
     }
 
     if (releasedBlockersForUnlimited.length > 0) {
-      state.messageStats = buildMessageStatsFromList(g.messages);
+      updateMessageStats(g);
       persistChangedMessages(groupId, g.messages, releasedBlockersForUnlimited);
     }
 
+    let pauseAnnouncement = null;
     if (patch.paused !== undefined) {
       const nextPaused = Boolean(patch.paused);
       if (nextPaused !== Boolean(meta.paused)) {
@@ -1028,10 +1120,10 @@ function createHub({
             }
           }
           if (changedWorking) writeJsonAtomic(membersPath(groupId), members);
-          appendSystemMessage(groupId, '群主已暂停启动新轮次，已经开始的轮次可以收尾', { eventKind: 'group_paused' });
+          pauseAnnouncement = ['群主已暂停启动新轮次，已经开始的轮次可以收尾', { eventKind: 'group_paused' }];
         } else {
           meta.wakeAfterMessageId = latestMessageId(g);
-          appendSystemMessage(groupId, '群主已恢复全群工作，大家可以继续按主线推进。', { eventKind: 'group_resumed' });
+          pauseAnnouncement = ['群主已恢复全群工作，大家可以继续按主线推进。', { eventKind: 'group_resumed' }];
         }
       }
     }
@@ -1041,6 +1133,7 @@ function createHub({
     }
     meta.updatedAt = nowIso();
     writeJsonAtomic(metaPath(groupId), meta);
+    if (pauseAnnouncement) appendSystemMessage(groupId, ...pauseAnnouncement);
     if (notes.length > 0) {
       appendSystemMessage(groupId, `群主更新了群全局设置：${notes.join('，')}。`, { eventKind: 'group_meta_updated' }, null, ['所有人']);
     }
@@ -1048,7 +1141,7 @@ function createHub({
   }
 
   function deleteGroup(groupId) {
-    const g = getGroup(groupId);
+    const g = getGroupMetaAndMembers(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const dir = groupDir(groupId);
     const removeRecursive = (target) => {
@@ -1102,19 +1195,25 @@ function createHub({
     return addRoundCheckpointCore(group, track, ts, { blockerNextStep });
   }
 
-  function claimTurn(groupId, memberId, sourceMessageId) {
-    const group = getGroup(groupId);
+  function claimTurn(groupId, memberId, sourceMessageId, requestId = null) {
+    const group = getGroupForAppend(groupId);
     if (!group) throw new Error('群组不存在');
     const context = getAgentContext(group, memberId);
     if (!context) throw new Error('成员不存在');
     if (!Number.isSafeInteger(sourceMessageId) || sourceMessageId < 1) throw new Error('需要有效的唤醒来源消息 ID');
     const current = group.state.agentTurns?.[memberId];
-    if (current?.sourceMessageId === sourceMessageId) return { turnId: current.turnId, replayed: true, agentContext: context };
+    const claimId = typeof requestId === 'string' && /^[a-f0-9]{32}$/.test(requestId) ? requestId : null;
+    if (current?.sourceMessageId === sourceMessageId) {
+      // A lost HTTP response must not strand an active turn. Only the bridge
+      // retrying that exact request can consume its original grant.
+      const recovered = Boolean(current.active && claimId && current.claimId === claimId);
+      return { turnId: current.turnId, replayed: true, ...(recovered ? { recovered } : {}), agentContext: context };
+    }
     const track = group.state.tracks.find((t) => t.id === context.member.trackId);
     const cutoff = Math.max(current?.sourceMessageId || 0, getWakeCutoff(group, memberId));
     if (sourceMessageId <= cutoff) throw turnDenied(group, memberId, 'stale_source', 409);
-    const source = group.messages.find((m) => m.id === sourceMessageId && m.memberId !== memberId);
-    if (!source) throw new Error('唤醒来源消息不存在或属于该成员自己');
+    const source = getMutableMessage(group, sourceMessageId);
+    if (!source || source.memberId === memberId) throw new Error('唤醒来源消息不存在或属于该成员自己');
     if (!context.canStart) throw turnDenied(group, memberId, context.reason);
     if (!canClaimFromMessage(group, memberId, source)) throw turnDenied(group, memberId, 'ineligible_source', 403);
     const runsWork = context.member.permissions.canModifyFiles || context.member.permissions.canReview;
@@ -1142,6 +1241,7 @@ function createHub({
       trackId: track.id,
       sourceMessageId,
       turnId,
+      ...(claimId ? { claimId } : {}),
       active: true,
       startedAt: ts,
       countedRound: runsWork,
@@ -1151,9 +1251,7 @@ function createHub({
       prevTrackStatus,
       prevTrackNextStep,
     };
-    if (checkpoint) {
-      group.state.messageStats = buildMessageStatsFromList(group.messages);
-    }
+    if (checkpoint) updateMessageStats(group, [checkpoint]);
     group.state.updatedAt = track.updatedAt = group.meta.updatedAt = ts;
     writeJsonAtomic(statePath(groupId), group.state);
     if (checkpoint) persistChangedMessages(groupId, group.messages, [checkpoint]);
@@ -1162,7 +1260,7 @@ function createHub({
   }
 
   function finishTurn(groupId, memberId, turnId, report = {}) {
-    const group = getGroup(groupId);
+    const group = getGroupForAppend(groupId);
     if (!group) throw new Error('群组不存在');
     const member = group.members.find((m) => m.memberId === memberId);
     if (!member) throw new Error('成员不存在');
@@ -1190,7 +1288,7 @@ function createHub({
       current.errorDetail = errorDetail || null;
 
       const track = group.state.tracks.find((t) => t.id === current.trackId);
-      const sourceMsg = group.messages.find((m) => m.id === current.sourceMessageId);
+      const sourceMsg = getMutableMessage(group, current.sourceMessageId);
       const changedMessages = [];
       let metaChanged = false;
 
@@ -1251,7 +1349,7 @@ function createHub({
       }
 
       if (changedMessages.length > 0) {
-        group.state.messageStats = buildMessageStatsFromList(group.messages);
+        updateMessageStats(group);
       }
       group.state.updatedAt = ts;
       writeJsonAtomic(statePath(groupId), group.state);
@@ -1266,9 +1364,9 @@ function createHub({
   }
 
   function redispatchMessage(groupId, sourceMessageId, { actorMemberId, targetMemberId = null, note = '', turnId = null } = {}) {
-    const g = getGroup(groupId);
+    const g = getGroupForAppend(groupId);
     if (!g) throw Object.assign(new Error(`群组不存在: ${groupId}`), { status: 404 });
-    const source = g.messages.find((m) => m.id === Number(sourceMessageId));
+    const source = getMutableMessage(g, sourceMessageId);
     if (!source) throw Object.assign(new Error(`消息 #${sourceMessageId} 不存在`), { status: 404 });
     if (['system', 'blocker'].includes(source.type)) {
       throw Object.assign(new Error('系统消息和置顶拍板卡不支持重新派发'), { status: 400 });
@@ -1337,9 +1435,9 @@ function createHub({
       turnId,
     });
 
-    const latestGroup = getGroup(groupId);
-    const persistedNew = latestGroup.messages.find((m) => m.id === sent.message.id);
-    const persistedSource = latestGroup.messages.find((m) => m.id === source.id);
+    const latestGroup = getGroupForAppend(groupId);
+    const persistedNew = getMutableMessage(latestGroup, sent.message.id);
+    const persistedSource = getMutableMessage(latestGroup, source.id);
     if (persistedNew) persistedNew.redispatchOf = source.id;
     if (persistedSource) persistedSource.redispatchedTo = sent.message.id;
     const changed = [persistedNew, persistedSource].filter(Boolean);
@@ -1353,7 +1451,7 @@ function createHub({
   }
 
   function joinGroup(groupId, { name, remark = '', avatar = null, trackId = null, clientType = 'agent', role, roles, persona = '', replyMode = 'auto', sessionLabel = '', invitedBy = 'owner', ownerAccountId = null, ownerNameSnapshot = '', isHuman = false, isGroupAdmin = false, accountId = null, initialStatus = null }) {
-    const g = getGroup(groupId);
+    const g = getMutableCore(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, members } = g;
 
@@ -1366,8 +1464,8 @@ function createHub({
           writeJsonAtomic(membersPath(groupId), members);
           appendSystemMessage(groupId, `已授予「${existing.name}」本群管理员身份`, { eventKind: 'profile_change', targetMemberId: existing.memberId });
         }
-        const latestMessages = readJson(messagesPath(groupId), []);
-        const openBlockers = latestMessages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+        const { messages: latestMessages } = getGroupMessagesPage(groupId, { limit: 20, includeCount: false });
+        const openBlockers = getGroupOpenBlockers(groupId);
         const assignedTrack = state.tracks.find((t) => t.id === existing.trackId) || state.tracks[0] || null;
         return {
           member: existing,
@@ -1480,10 +1578,12 @@ function createHub({
       ['所有人']
     );
 
-    const latestMessages = readJson(messagesPath(groupId), []);
-    const openBlockers = latestMessages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
+    const { messages: latestMessages } = getGroupMessagesPage(groupId, {
+      limit: 20, trackId: member.trackId, includeCount: false,
+    });
+    const openBlockers = getGroupOpenBlockers(groupId);
     const stateSummary = buildStateSummaryText(meta, state, members, openBlockers, member.trackId);
-    const refreshed = getGroup(groupId) || { meta, state, members };
+    const refreshed = { ...getGroupCoreReadOnly(groupId), messages: openBlockers };
     const ownerInfo = !member.isHuman ? resolveMemberOwnerInfo(refreshed, member) : null;
     const enrichedMember = ownerInfo ? { ...member, ...ownerInfo } : member;
 
@@ -1502,14 +1602,14 @@ function createHub({
         meta.unlimitedMode ? STOP_CONDITIONS_UNLIMITED : `【硬停止条件 Stop】\n${STOP_CONDITIONS}`,
         meta.chatStyle === 'chat' ? STYLE_GUIDE : WORK_STYLE_GUIDE,
       ].join('\n\n'),
-      recentMessages: latestMessages.filter((m) => !member.trackId || !m.trackId || m.trackId === member.trackId).slice(-20),
+      recentMessages: latestMessages,
       openBlockers: openBlockers.filter((b) => !member.trackId || !b.trackId || b.trackId === member.trackId),
       agentContext: getAgentContext(refreshed, member.memberId),
     };
   }
 
   function reconnectMember(groupId, memberId, { retireActiveTurn = true } = {}) {
-    const g = getGroup(groupId);
+    const g = getMutableCore(groupId);
     if (!g) throw Object.assign(new Error(`群组不存在: ${groupId}`), { status: 404 });
     const { meta, state, members } = g;
     const member = members.find((m) => m.memberId === memberId);
@@ -1534,9 +1634,11 @@ function createHub({
     writeJsonAtomic(membersPath(groupId), members);
 
     const assignedTrack = state.tracks.find((t) => t.id === member.trackId) || null;
-    const latestMessages = readJson(messagesPath(groupId), []);
-    const openBlockers = latestMessages.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
-    const refreshed = getGroup(groupId) || g;
+    const { messages: latestMessages, latestMessageId: latestId } = getGroupMessagesPage(groupId, {
+      limit: 20, trackId: member.trackId, includeCount: false,
+    });
+    const openBlockers = getGroupOpenBlockers(groupId);
+    const refreshed = { ...getGroupCoreReadOnly(groupId), messages: openBlockers };
     const ownerInfo = resolveMemberOwnerInfo(refreshed, member);
 
     return {
@@ -1549,15 +1651,15 @@ function createHub({
       avatarPresets: AVATAR_PRESETS.map((p) => ({ id: p.id, label: p.label })),
       permissions: computePermissions(member.roles),
       briefing: '',
-      recentMessages: latestMessages.filter((m) => !member.trackId || !m.trackId || m.trackId === member.trackId).slice(-20),
-      latestMessageId: latestMessages.at(-1)?.id || 0,
+      recentMessages: latestMessages,
+      latestMessageId: latestId,
       openBlockers: openBlockers.filter((b) => !member.trackId || !b.trackId || b.trackId === member.trackId),
       agentContext: getAgentContext(refreshed, member.memberId),
     };
   }
 
   function updateMember(groupId, memberId, patch, { actorName = '群主', isOwnerActor = true, turnId = null } = {}) {
-    const g = getGroup(groupId);
+    const g = getGroupForAppend(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { state, members } = g;
     const idx = members.findIndex((m) => m.memberId === memberId);
@@ -1680,7 +1782,7 @@ function createHub({
 
   function leaveGroup(groupId, memberId) {
     const m = updateMember(groupId, memberId, { status: 'offline' }, { actorName: '系统', isOwnerActor: true });
-    const group = getGroup(groupId);
+    const group = getMutableCore(groupId);
     if (retireTurn(group.state, m)) writeJsonAtomic(statePath(groupId), group.state);
     appendSystemMessage(groupId, `${m.name} 已离线（历史记录与近期会话已保留）`, { eventKind: 'member_left', trackId: m.trackId }, m.trackId);
     return m;
@@ -1688,7 +1790,7 @@ function createHub({
 
   function removeMember(groupId, memberId) {
     if (memberId === 'owner') throw new Error('不能移出群主');
-    const g = getGroup(groupId);
+    const g = getMutableCore(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const target = g.members.find((m) => m.memberId === memberId);
     if (!target) throw new Error(`成员不存在: ${memberId}`);
@@ -1754,23 +1856,7 @@ function createHub({
       ...(metaExtra ? { eventMeta: metaExtra } : {}),
     };
     messages.push(msg);
-    if (g._indexedAppend) {
-      g._latestMessageId = msg.id;
-      const prevStats = state.messageStats && Number(state.messageStats.latestMessageId || 0) === g._prevLatestMessageId
-        ? state.messageStats
-        : {
-            messageCount: typeof fs.queryGroupMessagesPage === 'function'
-              ? fs.queryGroupMessagesPage(groupId, { limit: 1, includeCount: true }).totalMessageCount
-              : g._prevLatestMessageId,
-            latestMessageId: g._prevLatestMessageId,
-            openBlockerCount: g._openBlockers?.length || 0,
-            latestBlocker: g._openBlockers?.length ? g._openBlockers[g._openBlockers.length - 1] : null,
-            lastMessage: null,
-          };
-      state.messageStats = updateMessageStatsOnAppend(prevStats, [msg], g._openBlockers);
-    } else {
-      state.messageStats = buildMessageStatsFromList(messages);
-    }
+    updateMessageStats(g, [msg]);
     state.updatedAt = ts;
     meta.updatedAt = ts;
     persistChangedMessages(groupId, messages, [msg]);
@@ -1875,7 +1961,7 @@ function createHub({
     return null;
   }
 
-  function getHumanAvatarAttachmentFallback(groupId, attId) {
+  function isHumanAvatarReference(groupId, attId) {
     if (typeof attId !== 'string' || !attId.startsWith('att_')) return null;
     const g = getGroupCoreReadOnly(groupId);
     if (!g) return null;
@@ -1895,17 +1981,12 @@ function createHub({
         break;
       }
     }
-    if (!referencedByGroupHuman) {
-      const fullGroup = getGroup(groupId);
-      const humanIds = new Set((fullGroup?.members || [])
-        .filter((m) => m.memberId === 'owner' || m.isHuman || m.clientType === 'human')
-        .map((m) => m.memberId));
-      referencedByGroupHuman = (fullGroup?.messages || []).some((msg) => (
-        humanIds.has(msg.memberId) && msg.senderAvatar?.type === 'image' && msg.senderAvatar.value === attId
-      ));
-    }
-    if (!referencedByGroupHuman) return null;
-    return findRasterAvatarAttachmentAcrossGroups(attId);
+
+    return referencedByGroupHuman;
+  }
+
+  function getHumanAvatarAttachmentFallback(groupId, attId) {
+    return isHumanAvatarReference(groupId, attId) ? findRasterAvatarAttachmentAcrossGroups(attId) : null;
   }
 
   function getAccountAvatarAttachment(accountId, attId) {
@@ -2219,22 +2300,7 @@ function createHub({
     if (targetTrack.timeline.length > 100) targetTrack.timeline = targetTrack.timeline.slice(-100);
     targetTrack.updatedAt = ts;
     const appendedMsgs = autoCheckpointBlocker ? [msg, autoCheckpointBlocker] : [msg];
-    if (g._indexedAppend) {
-      const prevStats = state.messageStats && Number(state.messageStats.latestMessageId || 0) === g._prevLatestMessageId
-        ? state.messageStats
-        : {
-            messageCount: typeof fs.queryGroupMessagesPage === 'function'
-              ? fs.queryGroupMessagesPage(groupId, { limit: 1, includeCount: true }).totalMessageCount
-              : g._prevLatestMessageId,
-            latestMessageId: g._prevLatestMessageId,
-            openBlockerCount: Math.max(0, (g._openBlockers?.length || 0) - appendedMsgs.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open').length),
-            latestBlocker: null,
-            lastMessage: null,
-          };
-      state.messageStats = updateMessageStatsOnAppend(prevStats, appendedMsgs, g._openBlockers);
-    } else {
-      state.messageStats = buildMessageStatsFromList(messages);
-    }
+    updateMessageStats(g, appendedMsgs);
     state.updatedAt = ts;
     meta.updatedAt = ts;
     persistChangedMessages(groupId, messages, appendedMsgs);
@@ -2260,13 +2326,12 @@ function createHub({
     messageId,
     { action = 'resolve', decisionText = '', resolvedBy = 'owner', nextStatus = 'in_progress', extendTotalRounds = false, resetTopicRound = false } = {}
   ) {
-    const g = getGroup(groupId);
+    const g = getGroupForAppend(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const { meta, state, messages } = g;
 
-    const idx = messages.findIndex((m) => m.id === Number(messageId));
-    if (idx === -1) throw new Error(`消息不存在: ${messageId}`);
-    const target = messages[idx];
+    const target = getMutableMessage(g, messageId);
+    if (!target) throw new Error(`消息不存在: ${messageId}`);
     if (target.type !== 'blocker') throw new Error('该消息不是卡点');
     const actorMem = g.members.find((m) => m.memberId === resolvedBy);
     if (!(actorMem?.memberId === 'owner' || actorMem?.isGroupAdmin)) throw new Error('权限拒绝：只有群主或管理员可拍板');
@@ -2283,6 +2348,8 @@ function createHub({
       if (String(decisionText || '').trim()) target.resolutionNote = String(decisionText).trim();
       target.heldAt = ts;
       target.heldBy = resolvedBy;
+      updateMessageStats(g);
+      writeJsonAtomic(statePath(groupId), state);
       persistChangedMessages(groupId, messages, [target]);
       return { blocker: target, decisionMessage: null, meta, state: publicState(state), track: trk };
     }
@@ -2290,7 +2357,6 @@ function createHub({
     target.resolvedBy = resolvedBy;
     target.resolvedAt = ts;
     if (decisionText && String(decisionText).trim()) target.resolutionNote = String(decisionText).trim();
-    messages[idx] = target;
 
     const actorLabel = actorMem.name;
 
@@ -2324,7 +2390,7 @@ function createHub({
       trk.updatedAt = ts;
     }
 
-    state.messageStats = buildMessageStatsFromList(messages);
+    updateMessageStats(g);
     state.updatedAt = ts;
     meta.updatedAt = ts;
     persistChangedMessages(groupId, messages, [target]);
@@ -2360,33 +2426,38 @@ function createHub({
 
   function getMessages(groupId, { sinceId = 0, beforeId = 0, limit = 100, trackId = null, viewerMemberId = null } = {}) {
     const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
-    if (!trackId && typeof fs.queryGroupMessagesPage === 'function' && typeof fs.queryGroupOpenBlockers === 'function') {
+    if (typeof fs.queryGroupMessagesPage === 'function' && typeof fs.queryGroupOpenBlockers === 'function') {
       const core = getGroupCoreReadOnly(groupId);
       if (!core) throw new Error(`群组不存在: ${groupId}`);
       const { meta, state, members } = core;
+      const counts = state.messageStats?.trackCounts;
       const page = getGroupMessagesPage(groupId, {
+        trackId,
         afterId: beforeId > 0 ? 0 : Number(sinceId || 0),
         beforeId: Number(beforeId || 0),
         limit: beforeId > 0 || !(sinceId > 0) ? safeLimit : 0,
-        includeCount: false,
+        includeCount: Boolean(trackId && !counts),
       });
-      const openBlockers = getGroupOpenBlockers(groupId);
+      const allBlockers = getGroupOpenBlockers(groupId);
+      const openBlockers = trackId ? allBlockers.filter((m) => !m.trackId || m.trackId === trackId) : allBlockers;
       const latestId = Math.max(
         Number(page.latestMessageId || 0),
         Number(state.messageStats?.latestMessageId || 0),
         typeof fs.getGroupLatestMessageId === 'function' ? fs.getGroupLatestMessageId(groupId) : 0,
       );
       const totalMessageCount = Math.max(
-        Number(state.messageStats?.messageCount || 0),
+        trackId
+          ? (counts ? Number(counts[''] || 0) + Number(Object.hasOwn(counts, trackId) ? counts[trackId] : 0) : page.totalMessageCount)
+          : Number(state.messageStats?.messageCount || 0),
         page.messages.length,
       );
       const filtered = page.messages.map((m) => sanitizeLegacyPrefixMentions(m, members));
-      const liteGroup = { ...core, messages: openBlockers, _openBlockers: openBlockers, _latestMessageId: latestId };
+      const liteGroup = { ...core, messages: allBlockers, _openBlockers: allBlockers, _latestMessageId: latestId };
       return {
         group: meta,
         state: publicState(state),
         members,
-        stateSummary: buildStateSummaryText(meta, state, members, openBlockers, null),
+        stateSummary: buildStateSummaryText(meta, state, members, openBlockers, trackId),
         messages: filtered,
         hasMoreMessages: Boolean(page.hasMoreMessages),
         totalMessageCount,
@@ -2429,7 +2500,7 @@ function createHub({
   }
 
   function syncSessionHistory(groupId, memberId, turns, { mode = 'replace', maxTurns = 80 } = {}) {
-    const g = getGroup(groupId);
+    const g = getGroupMetaAndMembers(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const member = g.members.find((m) => m.memberId === memberId);
     if (!member) throw new Error(`成员不存在: ${memberId}`);
@@ -2458,7 +2529,7 @@ function createHub({
   }
 
   function getSessionHistory(groupId, memberId) {
-    const g = getGroup(groupId);
+    const g = getGroupMetaAndMembers(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const member = g.members.find((m) => m.memberId === memberId);
     if (!member) throw new Error(`成员不存在: ${memberId}`);
@@ -2491,9 +2562,12 @@ function createHub({
     const requested = upToMessageId != null && upToMessageId !== '' ? Math.trunc(Number(upToMessageId)) : maxId;
     const targetId = Number.isFinite(requested) ? Math.min(maxId, Math.max(0, requested)) : maxId;
 
-    const state = ensureState(groupId, metaAndMembers.meta);
-    if (!state.readReceipts || typeof state.readReceipts !== 'object') state.readReceipts = {};
-    const prev = Number(state.readReceipts[memberId]?.lastReadId || 0);
+    // A cursor-only update need not clone an entire room state. Native stores
+    // overlay this receipt on reads and coalesce it into outbound state.json.
+    const separate = typeof fs.writeReadReceipt === 'function';
+    const cached = separate ? readJsonRO(statePath(groupId), null) : null;
+    const state = cached?.tracks?.length ? cached : ensureState(groupId, metaAndMembers.meta);
+    const prev = Number(state.readReceipts?.[memberId]?.lastReadId || 0);
     if (targetId <= prev) {
       return {
         changed: false,
@@ -2504,9 +2578,15 @@ function createHub({
     }
 
     const ts = nowIso();
-    state.readReceipts[memberId] = { lastReadId: targetId, lastReadAt: ts };
-    state.updatedAt = ts;
-    writeJsonAtomic(statePath(groupId), state);
+    const receipt = { lastReadId: targetId, lastReadAt: ts };
+    if (separate) {
+      fs.writeReadReceipt(groupId, memberId, receipt);
+    } else {
+      if (!state.readReceipts || typeof state.readReceipts !== 'object') state.readReceipts = {};
+      state.readReceipts[memberId] = receipt;
+      state.updatedAt = ts;
+      writeJsonAtomic(statePath(groupId), state);
+    }
 
     // Avoid rewriting members.json on every single read receipt unless lastSeenAt is >60s stale
     const prevSeenMs = Date.parse(metaAndMembers.members[memberIdx].lastSeenAt || '') || 0;
@@ -2712,7 +2792,7 @@ function createHub({
   }
 
   function bindMemberToAccount(groupId, memberId, accountId) {
-    const g = getGroup(groupId);
+    const g = getMutableCore(groupId);
     if (!g) throw new Error(`群组不存在: ${groupId}`);
     const acc = getAccount(accountId);
     if (!acc) throw new Error('账号不存在');
@@ -2759,6 +2839,8 @@ function createHub({
     getGroupCoreReadOnly,
     getGroupReadOnly,
     getGroupMessagesPage,
+    getGroupMessageById,
+    getUnreadSummary,
     getGroupOpenBlockers,
     getGroupTimelineMessages,
     getGroupRecentBlockersBefore,
@@ -2790,6 +2872,7 @@ function createHub({
     addAttachment,
     getAttachmentFile,
     getHumanAvatarAttachmentFallback,
+    isHumanAvatarReference,
     getAccountAvatarAttachment,
     sendMessage,
     resolveBlocker,

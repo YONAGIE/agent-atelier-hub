@@ -46,6 +46,7 @@
     "bridge": "node hub-bridge.js",
     "wait": "node wait-message.js",
     "test": "node --test test/*.test.js",
+    "test:quota": "node test/quota-workerd.cjs --busy --backup",
     "test:legacy": "node test-e2e.js",
     "verify:release": "node scripts/verify-release.js",
     "release:zip": "node scripts/build-release-zip.js",

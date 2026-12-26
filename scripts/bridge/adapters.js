@@ -447,7 +447,7 @@ function startStdioControl(opts, token, runtime) {
   async function resolveSelfId() {
     const cur = getSelf();
     if (cur.memberId) return cur.memberId;
-    const r = await request('/wait?sinceId=0&timeout=1');
+    const r = await request('/wait?sinceId=0&timeout=1&immediate=1');
     const d = await r.json().catch(() => ({}));
     if (d.selfMember?.memberId) return d.selfMember.memberId;
     throw new Error('暂未获取到当前成员 memberId');

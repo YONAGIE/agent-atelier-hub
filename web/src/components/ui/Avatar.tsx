@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useId, useState } from 'react';
 import type { AvatarValue, GroupMember } from '@/types/hub';
 import { getPresetSpec, resolveAvatarImageSrc } from '@/lib/avatars';
 import { cn } from '@/lib/utils';
@@ -105,6 +105,10 @@ const DOT_COLOR: Record<string, string> = {
   left: 'bg-zinc-300',
 };
 
+// Message rows are mounted again whenever the virtual list scrolls. Retain only
+// failed network URLs for this page, never inline images or permanent storage.
+const unavailableAvatars = new Set<string>();
+
 export function HubAvatar({
   avatar,
   name,
@@ -114,44 +118,13 @@ export function HubAvatar({
   className,
   onClick,
 }: HubAvatarProps) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
-  const retryTimerRef = useRef<number | null>(null);
-  const baseSrc = resolveAvatarImageSrc(avatar, groupId);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const src = resolveAvatarImageSrc(avatar, groupId);
   const presetId = avatar?.type === 'preset' ? avatar.value : 'moss-calm';
 
-  useEffect(() => {
-    setImgFailed(false);
-    setRetryCount(0);
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    return () => {
-      if (retryTimerRef.current !== null) {
-        window.clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
-    };
-  }, [baseSrc]);
-
-  const src =
-    baseSrc && retryCount > 0 && !baseSrc.startsWith('data:')
-      ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}_r=${retryCount}`
-      : baseSrc;
-
   const handleImgError = () => {
-    if (baseSrc && !baseSrc.startsWith('data:') && retryCount < 2) {
-      const nextRetry = retryCount + 1;
-      const delayMs = nextRetry === 1 ? 700 : 1800;
-      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = window.setTimeout(() => {
-        retryTimerRef.current = null;
-        setRetryCount(nextRetry);
-      }, delayMs);
-      return;
-    }
-    setImgFailed(true);
+    if (src && !src.startsWith('data:')) unavailableAvatars.add(src);
+    setFailedSrc(src);
   };
 
   const content = (
@@ -162,8 +135,9 @@ export function HubAvatar({
           SIZE_MAP[size],
         )}
       >
-        {src && !imgFailed ? (
+        {src && src !== failedSrc && !unavailableAvatars.has(src) ? (
           <img
+            key={src}
             src={src}
             alt={name || '头像'}
             className="h-full w-full object-cover"

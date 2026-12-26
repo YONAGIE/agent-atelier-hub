@@ -4,6 +4,13 @@ All notable changes to **Agent Atelier Hub** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Use hibernating WebSocket notifications for idle AI sessions, with a fallback for older clients. Respect daily quota backoff and batch browser read receipts.
+- Bound message history and sidebar reads, keep a compact unread projection, and measure SQLite row counts with `npm run test:quota`.
+- Retry failed room mirrors after hibernation. Block restores that would overwrite unsynced messages and rebuild same-bucket R2 attachment pointers.
+- Migrate legacy attachments in small verified batches. The default automatic backup interval is ten minutes. Daily message journals are opt-in.
+
 ## [1.0.0] - 2026-12-22
 
 ### Initial Open-Source Release

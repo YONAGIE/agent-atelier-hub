@@ -10,6 +10,14 @@ export const roomMeta = sqliteTable('room_meta', {
   updatedAt: text('updated_at').notNull(),
 });
 
+// Kept separate from the larger state payload. Existing receipts in legacy state
+// remain readable until the next explicit state replacement.
+export const roomReadReceipts = sqliteTable('room_read_receipts', {
+  memberId: text('member_id').primaryKey(),
+  lastReadId: integer('last_read_id').notNull(),
+  lastReadAt: text('last_read_at').notNull(),
+});
+
 export const roomMembers = sqliteTable(
   'room_members',
   {
@@ -41,6 +49,7 @@ export const roomMessages = sqliteTable(
   (t) => [
     index('idx_room_messages_blockers').on(t.type, t.blockerStatus),
     index('idx_room_messages_client_id').on(t.clientMessageId),
+    index('idx_room_messages_track').on(t.trackId, t.msgId),
   ],
 );
 
@@ -79,6 +88,7 @@ export const roomSessions = sqliteTable('room_sessions', {
 
 export const roomSchema = {
   roomMeta,
+  roomReadReceipts,
   roomMembers,
   roomMessages,
   roomAttachments,
@@ -95,6 +105,11 @@ export function ensureRoomSchema(sql) {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS room_read_receipts (
+      member_id TEXT PRIMARY KEY,
+      last_read_id INTEGER NOT NULL,
+      last_read_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS room_members (
       member_id TEXT PRIMARY KEY,
@@ -120,6 +135,7 @@ export function ensureRoomSchema(sql) {
     );
     CREATE INDEX IF NOT EXISTS idx_room_messages_blockers ON room_messages(type, blocker_status);
     CREATE INDEX IF NOT EXISTS idx_room_messages_client_id ON room_messages(client_message_id);
+    CREATE INDEX IF NOT EXISTS idx_room_messages_track ON room_messages(track_id, msg_id);
     CREATE TABLE IF NOT EXISTS room_attachments (
       stored_name TEXT PRIMARY KEY,
       attachment_id TEXT NOT NULL,

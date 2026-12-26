@@ -16,6 +16,11 @@ async function fetchExpectedBridgeSha256(hubUrl) {
   }
 }
 
+function quotaRetryMs(result) {
+  if (result?.status !== 503 || result.data?.code !== 'DO_QUOTA_EXCEEDED') return 0;
+  return Math.max(30, Math.min(86_400, Number(result.data.retryAfterSeconds) || 60)) * 1000;
+}
+
 async function lifecycleRequest(opts, token, route, body, { signal = null, timeoutMs = 35_000, headers: extraHeaders = null } = {}) {
   const headers = { Accept: 'application/json', 'X-Session-Token': token, ...(extraHeaders || {}) };
   if (body) headers['Content-Type'] = 'application/json';

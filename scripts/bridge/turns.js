@@ -1,5 +1,35 @@
 // @bridge-module: turns.js
-async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
+async function waitForTurn(opts, token, runtime, callbacks = {}) {
+  const wake = runtime.wakeChannel || new AgentWakeChannel();
+  try {
+    return await receiveAgentTurn(opts, token, runtime, wake, callbacks);
+  } finally {
+    // A resident bridge reuses one socket across turns. A one-shot command
+    // must release its handle so the host sees it exit after claiming a turn.
+    if (!runtime.wakeChannel || runtime.drainRequested || runtime.pendingReload) wake.close();
+  }
+}
+
+// Retrying /wait after a lost claim response would only see "turn_active".
+// Retry that exact claim, with a per-attempt-group ID and its own backoff.
+async function claimAgentTurn(opts, token, sourceMessageId, signal) {
+  const headers = { 'X-Bridge-Claim-Id': crypto.randomBytes(16).toString('hex') };
+  for (let attempt = 1; ; attempt++) {
+    let pause = 0;
+    try {
+      const result = await lifecycleRequest(opts, token, '/turns/claim', { sourceMessageId }, { headers });
+      if (result.status < 500 && result.status !== 429 && result.status !== 408) return result;
+      pause = quotaRetryMs(result);
+      console.error('[hub-bridge] 领取回合失败（HTTP ' + result.status + '），稍后重试同一请求。');
+    } catch (error) {
+      console.error('[hub-bridge] 领取回合异常，稍后重试同一请求：' + error.message);
+    }
+    await sleepAbortable(pause || computeBackoffMs(attempt), signal);
+    if (signal.aborted) return null;
+  }
+}
+
+async function receiveAgentTurn(opts, token, runtime, wake, { onReady = null } = {}) {
   let warnedAboutOldHub = false;
   let initialFailures = 0;
   let fastEmptyStreak = 0;
@@ -11,11 +41,11 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
     const ac = new AbortController();
     runtime.waitAbort = ac;
     try {
-      const waitTimeoutSec = runtime.listening ? 25 : 1;
+      const query = wake.query(runtime.sinceId);
       const waitStartedAt = Date.now();
       const waitHeaders = {
         'X-Bridge-Version': BRIDGE_VERSION,
-        'X-Bridge-Platform': opts.platform || 'codex',
+        'X-Bridge-Platform': opts.platform || (opts.oneShot ? 'antigravity' : 'codex'),
         'X-Bridge-Mode': opts.workerInternal ? 'supervised' : 'standalone',
         'X-Bridge-Auto-Update': opts.autoUpdate === false ? '0' : '1',
       };
@@ -26,16 +56,16 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
       if (runtime.skipAutoVersion && shouldSkipAutoVersion(runtime, runtime.skipAutoVersion)) {
         waitHeaders['X-Bridge-Skip-Auto-Version'] = runtime.skipAutoVersion;
       }
-      const wait = await lifecycleRequest(opts, token, '/wait?sinceId=' + runtime.sinceId + '&timeout=' + waitTimeoutSec, null, {
+      const wait = await lifecycleRequest(opts, token, query.path, null, {
         signal: ac.signal,
-        timeoutMs: (waitTimeoutSec + 10) * 1000,
+        timeoutMs: (query.timeout + 10) * 1000,
         headers: waitHeaders,
       });
       if (STOPPED_STATUSES.has(wait.status) || wait.data?.revoked || wait.data?.dissolved) return null;
-      if (wait.status === 503 && wait.data?.code === 'DO_QUOTA_EXCEEDED') {
-        const pauseSec = Math.max(30, Math.min(300, Number(wait.data?.retryAfterSeconds) || 60));
-        console.error(`[hub-bridge] Hub 免费配额暂达上限，暂停轮询 ${pauseSec}s 后重试。`);
-        await sleepAbortable(pauseSec * 1000, ac.signal);
+      const quotaPause = quotaRetryMs(wait);
+      if (quotaPause) {
+        console.error(`[hub-bridge] Hub 免费配额暂达上限，暂停轮询 ${quotaPause / 1000}s 后重试。`);
+        await sleepAbortable(quotaPause, ac.signal);
         continue;
       }
       if (!wait.ok) throw new Error('Hub 等待请求失败（HTTP ' + wait.status + '）');
@@ -44,6 +74,7 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
         runtime.ackRequestId = null;
       }
       const { data } = wait;
+      wake.observe(data);
       runtime.agentContext = data.agentContext || null;
       runtime.self = runtime.agentContext?.member || data.selfMember || runtime.self;
       const latestId = Number(data.lastMessageId ?? data.latestId ?? runtime.sinceId);
@@ -62,7 +93,7 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
       }
 
       const bu = data.bridgeUpdate;
-      if (bu && typeof bu === 'object' && bu.action === 'reload') {
+      if (!opts.oneShot && bu && typeof bu === 'object' && bu.action === 'reload') {
         const mode = bu.mode === 'manual' ? 'manual' : 'auto';
         const reqId = typeof bu.requestId === 'string' && bu.requestId.trim() ? bu.requestId.trim() : null;
         const targetVersion = typeof bu.targetVersion === 'string' && bu.targetVersion.trim() ? bu.targetVersion.trim() : null;
@@ -95,12 +126,14 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
         warnedAboutOldHub = true;
       }
       if (runtime.agentContext?.canStart !== true || messages.length === 0) {
-        runtime.sinceId = nextId;
+        if (runtime.agentContext?.reason !== 'turn_active') runtime.sinceId = nextId;
         if (runtime.drainRequested || runtime.pendingReload) {
           return { controlInterrupt: true };
         }
         const elapsedMs = Date.now() - waitStartedAt;
-        if (waitTimeoutSec >= 5 && elapsedMs < 1_000) {
+        if (wake.transport === 'ws-ticket') {
+          await wake.idle(opts, token, ac.signal);
+        } else if (query.timeout >= 5 && elapsedMs < 1_000) {
           fastEmptyStreak += 1;
           await sleepAbortable(computeBackoffMs(fastEmptyStreak, 5_000, 60_000), ac.signal);
         } else {
@@ -116,9 +149,10 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
 
       const source = messages.reduce((oldest, message) => message.id < oldest.id ? message : oldest);
       const sourceMessageId = source.id;
-      const claim = await lifecycleRequest(opts, token, '/turns/claim', { sourceMessageId });
+      const claim = await claimAgentTurn(opts, token, sourceMessageId, ac.signal);
+      if (!claim) return { controlInterrupt: true };
       if (claim.status === 409 || claim.status === 423 || (claim.status === 403 && claim.data?.reason === 'ineligible_source')) {
-        runtime.sinceId = claim.status === 423 ? nextId : sourceMessageId;
+        if (claim.data?.reason !== 'turn_active') runtime.sinceId = claim.status === 423 ? nextId : sourceMessageId;
         continue;
       }
       if (STOPPED_STATUSES.has(claim.status)) return null;
@@ -128,7 +162,7 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
       runtime.sinceId = sourceMessageId;
       runtime.agentContext = claim.data.agentContext;
       runtime.self = runtime.agentContext.member || runtime.self;
-      if (claim.data.replayed) continue;
+      if (claim.data.replayed && claim.data.recovered !== true) continue;
       return { turnId: claim.data.turnId, sourceMessageId, agentContext: runtime.agentContext, messages: [source], latestId: sourceMessageId };
     } catch (error) {
       if ((runtime.drainRequested || runtime.pendingReload) && isAbortLikeError(error)) {
@@ -149,7 +183,7 @@ async function waitForTurn(opts, token, runtime, { onReady = null } = {}) {
   }
 }
 
-async function finishTurn(opts, token, turnId, report = null, { maxRetries = Infinity } = {}) {
+async function finishTurn(opts, token, turnId, report = null, { maxRetries = Infinity, deferOnQuota = null } = {}) {
   const secrets = [token, process.env.HUB_SESSION_TOKEN, process.env.HUB_BRIDGE_AUTH];
   const payload = { turnId };
   if (report && typeof report === 'object') {
@@ -164,6 +198,17 @@ async function finishTurn(opts, token, turnId, report = null, { maxRetries = Inf
       const finish = await lifecycleRequest(opts, token, '/turns/finish', payload);
       if (STOPPED_STATUSES.has(finish.status)) return false;
       if (finish.ok) return true;
+      const pause = quotaRetryMs(finish);
+      if (pause) {
+        console.error(`[hub-bridge] Hub 免费配额暂达上限，${pause / 1000}s 后重试释放回合。`);
+        if (deferOnQuota) {
+          deferOnQuota(pause);
+          return false;
+        }
+        if (attempt >= maxRetries) return false;
+        await sleepAbortable(pause);
+        continue;
+      }
       if (finish.status < 500 && finish.status !== 429) {
         console.error('[hub-bridge] Hub 拒绝结束回合（HTTP ' + finish.status + '）。');
         return false;

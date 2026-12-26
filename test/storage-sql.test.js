@@ -49,6 +49,11 @@ test('SqlFiles (Cloudflare Durable Object storage): write, chunked read, and del
 
   assert.equal(files.existsSync('/data/groups/g1/meta.json'), true);
   assert.deepEqual(files.readFileSync('/data/groups/g1/attachments/big.bin'), bigBuf);
+  files.writeFileSync('/data/groups/g1/attachments/big.bin', Buffer.from('small'));
+  assert.deepEqual(files.readFileSync('/data/groups/g1/attachments/big.bin'), Buffer.from('small'));
+  files.writeFileSync('/data/groups/g1/attachments/big.bin', Buffer.alloc(0));
+  assert.equal(files.readFileSync('/data/groups/g1/attachments/big.bin').length, 0);
+  files.writeFileSync('/data/groups/g1/attachments/big.bin', bigBuf);
   assert.deepEqual(files.readdirSync('/data/groups'), ['g1']);
 
   const pendingAfterWrite = sql.exec('SELECT path, deleted FROM pending ORDER BY path').toArray();
