@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import { sqliteTable, text, integer, blob, index } from 'drizzle-orm/sqlite-core';
 
 /**
@@ -47,8 +48,8 @@ export const roomMessages = sqliteTable(
     createdAt: text('created_at').notNull(),
   },
   (t) => [
-    index('idx_room_messages_blockers').on(t.type, t.blockerStatus),
-    index('idx_room_messages_client_id').on(t.clientMessageId),
+    index('idx_room_messages_events').on(t.type, t.blockerStatus).where(sql`type <> 'chat'`),
+    index('idx_room_messages_client_key').on(t.clientMessageId).where(sql`client_message_id IS NOT NULL`),
     index('idx_room_messages_track').on(t.trackId, t.msgId),
   ],
 );
@@ -110,7 +111,7 @@ export function ensureRoomSchema(sql) {
       member_id TEXT PRIMARY KEY,
       last_read_id INTEGER NOT NULL,
       last_read_at TEXT NOT NULL
-    );
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS room_members (
       member_id TEXT PRIMARY KEY,
       account_id TEXT,
@@ -133,8 +134,12 @@ export function ensureRoomSchema(sql) {
       payload TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_room_messages_blockers ON room_messages(type, blocker_status);
-    CREATE INDEX IF NOT EXISTS idx_room_messages_client_id ON room_messages(client_message_id);
+    -- Install replacements before retiring old full indexes. Existing databases
+    -- can resume migration at any DDL boundary without losing indexed access.
+    CREATE INDEX IF NOT EXISTS idx_room_messages_events ON room_messages(type, blocker_status) WHERE type <> 'chat';
+    CREATE INDEX IF NOT EXISTS idx_room_messages_client_key ON room_messages(client_message_id) WHERE client_message_id IS NOT NULL;
+    DROP INDEX IF EXISTS idx_room_messages_blockers;
+    DROP INDEX IF EXISTS idx_room_messages_client_id;
     CREATE INDEX IF NOT EXISTS idx_room_messages_track ON room_messages(track_id, msg_id);
     CREATE TABLE IF NOT EXISTS room_attachments (
       stored_name TEXT PRIMARY KEY,

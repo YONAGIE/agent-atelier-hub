@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- Reduced Durable Object writes for chat, presence, read receipts, backup queue markers and agent turns. Existing SQLite values remain readable. Follow the [upgrade instructions](docs/DEPLOY_CLOUDFLARE.md) before rolling back.
+- Added automatic 4 MiB backup parts for files over 24 MiB on Workers and Node. Restore verifies each part and the whole file before replacing live data. Large rooms hydrate in pages.
+
 - Bridge 2.8.1 keeps waiting after temporary startup failures. It retries lost claim responses without skipping messages received during a turn, including during a controlled 2.8.1 supervisor handoff.
 - Slow reconnects on flapping networks, stop on confirmed session expiry, and isolate drafts by account and group.
 - Resume interrupted legacy imports, reuse SQLite backup pages and isolate oversized files so other groups can still back up.

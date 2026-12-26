@@ -118,8 +118,9 @@ async function run() {
     await request('/api/groups');
     const warm = await report('list/warm',true);
     assert.ok(cold.read>0,'native counters inactive');
-    const msg = await request(base+'/messages',{content:'@Bench-Codex run',type:'chat'});
-    await report('send',true);
+    const withIds = process.argv.includes('--client-ids');
+    const msg = await request(base+'/messages',{content:'@Bench-Codex run',type:'chat',clientMessageId:withIds ? 'client-start' : undefined});
+    const chatCost = await report('send',true);
     const sourceMessageId=msg.message.id;
     const turn=await request(base+'/turns/claim',{sourceMessageId},agent);
     await request(base+'/turns/finish',{turnId:turn.turnId,outcome:'completed'},agent);
@@ -169,7 +170,8 @@ async function run() {
     assert.ok(cold.read <= 700,'excessive cold sidebar reads: '+cold.read);
     assert.ok(warm.read <= 10,'excessive warm sidebar reads: '+warm.read);
     assert.ok(cost.read <= 50,'excessive turn reads: '+cost.read);
-    assert.ok(cost.written <= 30,'excessive turn writes: '+cost.written);
+    assert.ok(chatCost.written <= 14,'excessive message writes: '+chatCost.written);
+    assert.ok(cost.written <= 16,'excessive turn writes: '+cost.written);
     if (process.argv.includes('--busy')) {
       const humans = [auth], agents = [agent], names = ['Bench-Codex'];
       for (let i=1; i<3; i++) {
@@ -204,7 +206,8 @@ async function run() {
       for (let i=0; i<300; i++) {
         const target = Math.floor(i/75);
         const prefix = i%75===0 ? '@'+names[target]+' ' : '';
-        const res = await request(base+'/messages',{type:'chat',content: prefix+'message '+i},humans[i%3]);
+        const res = await request(base+'/messages',{type:'chat',content: prefix+'message '+i,
+          clientMessageId:withIds ? 'client-busy-'+i : undefined},humans[i%3]);
         id = res.message.id;
         if (prefix) {
           const h = agents[target];
@@ -217,7 +220,7 @@ async function run() {
       for (const h of humans) await request(base+'/read',{upToMessageId:id},h);
       await new Promise(r=>setTimeout(r,200));
       const busy = await report('busy/300');
-      assert.ok(busy.read < 15_000 && busy.written < 10_000, 'busy-room budget regression');
+      assert.ok(busy.read < 15_000 && busy.written <= 3400, 'busy-room budget regression');
       console.log('WS human messages / agent hints',seen,wakes);
       assert.deepEqual(seen,[300,300,300]);
       assert.deepEqual(wakes,[1,1,1,1]);

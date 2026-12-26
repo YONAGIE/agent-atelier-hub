@@ -17,6 +17,9 @@ import { readMessageWindow } from './message-pages.js';
 const GROUP_PREFIX_RE = /^data\/groups\/([^/]+)(?:\/(.*))?$/;
 const MAX_CACHED_MESSAGES = 300;
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
+// Keep this predicate literal so SQLite can prove the partial index is
+// applicable even though the requested type/status are bound parameters.
+const ROOM_EVENT = sql`${roomMessages.type} <> 'chat'`;
 
 /**
  * Bounded in-memory write-through cache held by a warm `GroupRoomDO` instance.
@@ -71,15 +74,19 @@ export function createRoomRamCache() {
       this.openBlockersLoaded = true;
       for (const row of rows) {
         const payload = typeof row === 'string' ? row : row.payload;
-        const obj = JSON.parse(payload);
-        this.latestId = Number(obj.id);
-        this.messages.push(obj);
-        this.messagesApproxBytes += payload.length * 2;
-        if (obj.type === 'blocker' && obj.blockerStatus === 'open') this.openBlockers.push(obj);
-        this.trimTail();
+        this.appendSnapshotMessage(JSON.parse(payload), payload.length);
       }
       this.reindex();
       return this.messagesLoaded;
+    },
+    // Cold hydration supplies ordered rows. Build the bounded suffix as the
+    // pages arrive and reindex only once, after the last page.
+    appendSnapshotMessage(obj, length) {
+      this.latestId = Number(obj.id);
+      this.messages.push(obj);
+      this.messagesApproxBytes += length * 2;
+      if (obj.type === 'blocker' && obj.blockerStatus === 'open') this.openBlockers.push(obj);
+      this.trimTail();
     },
     trimTail() {
       while (this.messages.length > MAX_CACHED_MESSAGES || this.messagesApproxBytes > MAX_CACHE_BYTES) {
@@ -149,6 +156,7 @@ export class DrizzleRoomFs {
   constructor({ db, groupId, accountsSnapshot = [], stagedR2ByName = null, onMutation = null, cache = null }) {
     this.db = db;
     this.groupId = groupId;
+    this.projectMessageActivity = true;
     this.accountsSnapshot = Array.isArray(accountsSnapshot) ? accountsSnapshot : [];
     this.stagedR2ByName = stagedR2ByName || new Map();
     this.onMutation = onMutation;
@@ -318,13 +326,14 @@ export class DrizzleRoomFs {
   #writeMembersArray(members) {
     const now = new Date().toISOString();
     const list = Array.isArray(members) ? members : [];
-    const previous = new Map(JSON.parse(this.#readMembersJson()).map((m) => [String(m.memberId), JSON.stringify(m)]));
+    const previous = new Map(JSON.parse(this.#readMembersJson()).map((m) => [String(m.memberId), m]));
     let changed = false;
     for (const m of list) {
       if (!m || !m.memberId) continue;
       const id = String(m.memberId);
       const payload = JSON.stringify(m);
-      const unchanged = previous.get(id) === payload;
+      const old = previous.get(id);
+      const unchanged = old && JSON.stringify(old) === payload;
       previous.delete(id);
       if (unchanged) continue;
       changed = true;
@@ -344,7 +353,9 @@ export class DrizzleRoomFs {
         .onConflictDoUpdate({
           target: roomMembers.memberId,
           set: {
-            accountId: m.accountId ? String(m.accountId) : null,
+            // Updating an indexed column can rewrite the index even when
+            // only status, currentTask or lastSeenAt changed.
+            ...(old?.accountId === m.accountId ? {} : { accountId: m.accountId ? String(m.accountId) : null }),
             name: String(m.name || m.memberId),
             status: String(m.status || 'online'),
             trackId: m.trackId ? String(m.trackId) : null,
@@ -927,14 +938,14 @@ export class DrizzleRoomFs {
 
   queryGroupOpenBlockers(groupId) {
     if (groupId !== this.groupId) return [];
-    // Use RAM only if already warm; on cold wake use idx_room_messages_blockers directly (0 full-table scans!).
+    // Cold reads use the non-chat index.
     if (this.cache?.openBlockersLoaded) {
       return this.cache.openBlockers.slice();
     }
     const rows = this.db
       .select({ payload: roomMessages.payload })
       .from(roomMessages)
-      .where(and(eq(roomMessages.type, 'blocker'), eq(roomMessages.blockerStatus, 'open')))
+      .where(and(ROOM_EVENT, eq(roomMessages.type, 'blocker'), eq(roomMessages.blockerStatus, 'open')))
       .orderBy(asc(roomMessages.msgId))
       .all();
     const blockers = rows.map((r) => JSON.parse(r.payload));
@@ -947,7 +958,7 @@ export class DrizzleRoomFs {
 
   /**
    * Indexed timeline-only query for `buildGroupOverview`: reads ONLY deliverable/review/blocker/decision
-   * rows via `idx_room_messages_blockers` instead of full-scanning thousands of chat messages.
+   * rows via `idx_room_messages_events` instead of full-scanning thousands of chat messages.
    */
   queryGroupTimelineMessages(groupId) {
     if (groupId !== this.groupId) return [];
@@ -959,7 +970,7 @@ export class DrizzleRoomFs {
     const rows = this.db
       .select({ payload: roomMessages.payload })
       .from(roomMessages)
-      .where(inArray(roomMessages.type, TYPES))
+      .where(and(ROOM_EVENT, inArray(roomMessages.type, TYPES)))
       .orderBy(asc(roomMessages.msgId))
       .all();
     return rows.map((r) => JSON.parse(r.payload));
@@ -979,6 +990,7 @@ export class DrizzleRoomFs {
       .from(roomMessages)
       .where(
         and(
+          ROOM_EVENT,
           eq(roomMessages.type, 'blocker'),
           // Constrain the middle column of (type, blocker_status, rowid).
           // Otherwise SQLite visits every historical blocker on each poll.
@@ -993,7 +1005,7 @@ export class DrizzleRoomFs {
   }
 
   /**
-   * Indexed O(1) lookup via `idx_room_messages_client_id` for idempotent `sendMessage` dedup.
+   * Indexed lookup via `idx_room_messages_client_key` for idempotent `sendMessage` dedup.
    */
   findMessageByClientMessageId(groupId, memberId, clientMessageId) {
     if (groupId !== this.groupId || !clientMessageId) return null;

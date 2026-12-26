@@ -261,7 +261,7 @@ test('SqlFiles resumes an interrupted legacy import without overwriting newer na
   const key = 'data/groups/resume/messages.json';
   const msgs = Array.from({ length: 6 }, (_, i) => ({ id: i + 1, content: '历史消息 ' + (i + 1) }));
   const bytes = Buffer.from(JSON.stringify(msgs) + '\n');
-  db.exec("INSERT INTO files VALUES ('live', ?, ?, 'legacy')", key, bytes.length);
+  db.exec("INSERT INTO files(scope,path,size,digest) VALUES ('live', ?, ?, 'legacy')", key, bytes.length);
   const split = bytes.indexOf('历史') + 1; // Split a multi-byte character across the two legacy chunks.
   db.exec("INSERT INTO chunks VALUES ('live', ?, 0, ?)", key, bytes.subarray(0, split));
   db.exec("INSERT INTO chunks VALUES ('live', ?, 1, ?)", key, bytes.subarray(split));
@@ -307,7 +307,7 @@ test('SqlFiles keeps incomplete legacy chunks retriable instead of exporting emp
   createSchema(db);
   const key = 'data/groups/damaged/messages.json';
   const bytes = Buffer.from('[{"id":1}]');
-  db.exec("INSERT INTO files VALUES ('live', ?, ?, 'legacy')", key, bytes.length);
+  db.exec("INSERT INTO files(scope,path,size,digest) VALUES ('live', ?, ?, 'legacy')", key, bytes.length);
   db.exec("INSERT INTO chunks VALUES ('live', ?, 0, ?)", key, bytes.subarray(0, -1));
   const files = new SqlFiles(db, 'live', true, createFileCache());
   assert.throws(() => files.readFileSync(key, 'utf8'), /旧版消息/);
@@ -316,4 +316,112 @@ test('SqlFiles keeps incomplete legacy chunks retriable instead of exporting emp
   assert.throws(() => files.readJsonReadOnly(key, []), /旧版消息/);
   db.exec("UPDATE chunks SET bytes=? WHERE path=?", bytes, key);
   assert.deepEqual(files.readJsonReadOnly(key, []), [{ id: 1 }]);
+});
+
+test('SqlFiles legacy chunks, inline files and rollback reader round-trip through cold caches', { skip: !DatabaseSync }, async t => {
+  const { createSchema, createFileCache, SqlFiles, first } = await import('../src/storage.js');
+  const db = createDoSqlAdapter();
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE files(scope TEXT, path TEXT, size INTEGER, digest TEXT, PRIMARY KEY(scope,path));
+           CREATE TABLE chunks(scope TEXT,path TEXT,part INTEGER,bytes BLOB,PRIMARY KEY(scope,path,part));`);
+  const path = 'data/groups/old/state.json';
+  const old = Buffer.from('{"v":"旧版"}');
+  db.exec("INSERT INTO files VALUES ('live', ?, ?, 'old')", path, old.length);
+  db.exec("INSERT INTO chunks VALUES ('live', ?, 0, ?)", path, old);
+  createSchema(db);
+  createSchema(db);
+  const fresh = (inline = true) => {
+    const fs = new SqlFiles(db, 'live', true, createFileCache());
+    fs.inlineWrites = inline;
+    return fs;
+  };
+  const chunks = () => first(db, 'SELECT COUNT(*) AS n FROM chunks WHERE path=?', path).n;
+  assert.deepEqual(fresh().readJsonReadOnly(path), { v: '旧版' });
+  assert.equal(chunks(), 1);
+  fresh().writeJsonAtomic(path, { v: '新版' });
+  assert.equal(chunks(), 0);
+  assert.deepEqual(fresh(false).readJsonReadOnly(path), { v: '新版' });
+  fresh(false).writeJsonAtomic(path, { v: 'compatibility writer' });
+  assert.equal(chunks(), 1);
+  assert.deepEqual(fresh().readJsonReadOnly(path), { v: 'compatibility writer' });
+  const big = { v: 's'.repeat(650_000) };
+  fresh().writeJsonAtomic(path, big);
+  assert.equal(chunks(), 3);
+  assert.deepEqual(fresh().readJsonReadOnly(path), big);
+  fresh().writeJsonAtomic(path, { v: 'short' });
+  assert.equal(chunks(), 0);
+  assert.deepEqual(fresh(false).readJsonReadOnly(path), { v: 'short' });
+  const messagesPath = 'data/groups/old/messages.json';
+  const messages = [{ id: 1, content: 'first' }, { id: 2, content: '第二条' }];
+  fresh(false).writeJsonAtomic(messagesPath, messages.slice(0, 1));
+  fresh().upsertGroupMessages('old', messages.slice(1));
+  assert.deepEqual(fresh(false).getUnreadTail('old', 0).map(m => m.content), ['first', '第二条']);
+  assert.deepEqual(JSON.parse(fresh(false).readBackupFile(messagesPath, 1024)), messages);
+  fresh(false).upsertGroupMessages('old', [{id: 2, content: 'edited'}]);
+  assert.deepEqual(fresh().getUnreadTail('old', 0).map(m => m.content), ['first', 'edited']);
+  fresh().upsertGroupMessages('old', [{id: 3, content:'third'}]);
+  fresh().writeJsonAtomic(messagesPath, messages.slice(0, 1));
+  assert.deepEqual(fresh().getUnreadTail('old', 0).map(m => m.content), ['first']);
+});
+
+test('pending paths coalesce until durable ACK and survive edits, deletes, recreation and restart', { skip: !DatabaseSync }, async t => {
+  const { createSchema, createFileCache, SqlFiles, first, acknowledgePending } = await import('../src/storage.js');
+  const db = createDoSqlAdapter();
+  t.after(() => db.close());
+  createSchema(db);
+  const fs = () => new SqlFiles(db, 'live', true, createFileCache());
+  const path = 'data/groups/sync/state.json';
+  const current = (key = path) => first(db, `SELECT p.path, COALESCE(f.digest,p.digest) AS digest, p.deleted
+    FROM pending p LEFT JOIN files f ON f.path=p.path AND f.scope='live' WHERE p.path=?`, key);
+  fs().writeJsonAtomic(path, { v: 1 });
+  const firstUpload = current();
+  const changes = () => first(db, 'SELECT total_changes() AS n').n;
+  const before = changes();
+  fs().writeJsonAtomic(path, { v: 2 });
+  assert.equal(changes() - before, 1, 'already dirty inline JSON only updates its data row');
+  createSchema(db); // the next DO process must still see the second version
+  const secondUpload = current();
+  assert.notEqual(firstUpload.digest, secondUpload.digest);
+  assert.equal(acknowledgePending(db, firstUpload), false);
+  fs().rmSync(path);
+  const deleted = current();
+  assert.equal(deleted.deleted, 1);
+  assert.equal(acknowledgePending(db, secondUpload), false);
+  fs().writeJsonAtomic(path, { v: 3 });
+  assert.equal(acknowledgePending(db, deleted), false);
+  assert.equal(current().deleted, 0);
+  assert.equal(acknowledgePending(db, current()), true);
+  assert.equal(current(), undefined);
+  fs().rmSync(path);
+  assert.equal(acknowledgePending(db, current()), true);
+  assert.equal(current(), undefined);
+
+  const msg = 'data/groups/sync/messages.json';
+  fs().upsertGroupMessages('sync', [{id: 1, content: 'old'}]);
+  const uploading = current(msg);
+  fs().upsertGroupMessages('sync', [{id: 1, content: 'edit'}]);
+  assert.notEqual(uploading.digest, current(msg).digest);
+  assert.equal(acknowledgePending(db, uploading), false);
+  assert.equal(acknowledgePending(db, current(msg)), true);
+});
+
+test('global mirror indexes only blockers in split-plane mode, single-DO keeps scoped history', { skip: !DatabaseSync }, async t => {
+  const { createSchema, SqlFiles, first } = await import('../src/storage.js');
+  const db = createDoSqlAdapter();
+  t.after(() => db.close());
+  createSchema(db);
+  db.exec('CREATE INDEX idx_group_messages_blockers ON group_messages(scope, group_id, type, blocker_status)');
+  const fs = new SqlFiles(db, 'live', false);
+  fs.upsertGroupMessages('g', [{ id: 1, type: 'blocker', blockerStatus: 'open' }, { id: 2, type: 'chat', trackId: 'other' }]);
+  createSchema(db, { splitPlane: true });
+  const hasIndex = index => Boolean(first(db, "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", index));
+  assert.equal(hasIndex('idx_group_messages_track'), false);
+  assert.equal(hasIndex('idx_group_messages_blockers'), false);
+  assert.equal(hasIndex('idx_group_messages_blocker_only'), true);
+  assert.deepEqual(fs.queryGroupOpenBlockers('g').map(m => m.id), [1]);
+  fs.upsertGroupMessages('g', [{ id: 1, type: 'blocker', blockerStatus: 'resolved' }]);
+  assert.deepEqual(fs.queryGroupOpenBlockers('g'), []);
+  createSchema(db);
+  assert.equal(hasIndex('idx_group_messages_track'), true);
+  assert.deepEqual(fs.queryGroupMessagesPage('g', { trackId: 'main', limit: 10 }).messages.map(m => m.id), [1]);
 });

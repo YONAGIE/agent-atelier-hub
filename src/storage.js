@@ -8,6 +8,10 @@ const MAX_CACHE_FILE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 const GROUP_MESSAGES_PATH_RE = /^data\/groups\/([^/]+)\/messages\.json$/;
 const GROUP_META_PATH_RE = /^data\/groups\/([^/]+)\/meta\.json$/;
+// Deploy the reader first with this disabled. Either setting reads both
+// formats, including snapshots restored by another version of this Worker.
+export const INLINE_WRITES = true;
+const INLINE_LIMIT = 512 * 1024;
 
 export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
   const files = new Map();
@@ -93,7 +97,7 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
   };
 }
 
-export function createSchema(sql) {
+export function createSchema(sql, { splitPlane = false } = {}) {
   sql.exec(`
     CREATE TABLE IF NOT EXISTS files (
       scope TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL,
@@ -184,10 +188,9 @@ export function createSchema(sql) {
       payload TEXT NOT NULL,
       PRIMARY KEY (scope, group_id, msg_id)
     );
-    CREATE INDEX IF NOT EXISTS idx_group_messages_blockers
-      ON group_messages(scope, group_id, type, blocker_status);
-    CREATE INDEX IF NOT EXISTS idx_group_messages_track
-      ON group_messages(scope, group_id, track_id, msg_id);
+    CREATE INDEX IF NOT EXISTS idx_group_messages_blocker_only
+      ON group_messages(scope, group_id, blocker_status, msg_id) WHERE type = 'blocker';
+    DROP INDEX IF EXISTS idx_group_messages_blockers;
     -- Derived, never exported. Cache completed ranges only. Keep invalidation
     -- in the same SQLite transaction as edits, deletes and snapshot swaps.
     CREATE TABLE IF NOT EXISTS backup_message_pages (
@@ -219,6 +222,15 @@ export function createSchema(sql) {
       PRIMARY KEY (scope, group_id)
     );
   `);
+  // All track-filtered history and membership reads go to the per-group
+  // room when that binding exists. Keep the index for single-DO deployments.
+  sql.exec(splitPlane ? 'DROP INDEX IF EXISTS idx_group_messages_track'
+    : 'CREATE INDEX IF NOT EXISTS idx_group_messages_track ON group_messages(scope, group_id, track_id, msg_id)');
+  try {
+    sql.exec('ALTER TABLE files ADD COLUMN inline_bytes BLOB');
+  } catch (error) {
+    if (!/duplicate column/i.test(error.message)) throw error;
+  }
   try {
     sql.exec("ALTER TABLE invites ADD COLUMN created_by TEXT NOT NULL DEFAULT 'owner'");
   } catch { /* column already exists */ }
@@ -240,12 +252,23 @@ export function first(sql, query, ...params) {
   return sql.exec(query, ...params).toArray()[0];
 }
 
+// A dirty path only needs one durable queue entry. Read the *current*
+// version from files in the flush query, then compare it again in the
+// same statement that retires the entry. Pending tombstones have no file.
+export function acknowledgePending(sql, { path, digest, deleted }) {
+  return Boolean(first(sql, `DELETE FROM pending
+    WHERE path = ? AND deleted = ? AND
+      COALESCE((SELECT f.digest FROM files f WHERE f.scope = 'live' AND f.path = pending.path), pending.digest) = ?
+    RETURNING path`, path, deleted ? 1 : 0, digest));
+}
+
 export class SqlFiles {
   constructor(sql, scope, queue = true, cache = null) {
     this.sql = sql;
     this.scope = scope;
     this.queue = queue;
     this.cache = cache || null;
+    this.inlineWrites = INLINE_WRITES;
   }
 
   path(name) {
@@ -257,6 +280,13 @@ export class SqlFiles {
   }
 
   mkdirSync() {}
+
+  #markPending(path, digest, deleted = false) {
+    if (!this.queue) return;
+    this.sql.exec(`INSERT INTO pending(path, digest, queued_at, deleted) VALUES(?, ?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET digest=excluded.digest, queued_at=excluded.queued_at, deleted=excluded.deleted
+      WHERE pending.deleted <> excluded.deleted`, path, digest, Date.now(), deleted ? 1 : 0);
+  }
 
   existsSync(name) {
     const key = this.path(name);
@@ -358,19 +388,36 @@ export class SqlFiles {
   // Assemble a byte-identical messages.json from serialized pages. A small
   // edit should neither parse the entire chat nor read every historical row.
   readBackupFile(path, maxBytes) {
+    const chunks = [];
+    let size = 0;
+    for (const piece of this.backupPieces(path)) {
+      size += piece.byteLength;
+      if (size > maxBytes) throw Object.assign(Error('备份需要分片'), { code: 'backup_oversize' });
+      chunks.push(piece);
+    }
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
+  }
+
+  *backupPieces(path) {
     const gid = this.#extractMessagesGroupId(path);
-    if (!gid || this.scope !== 'live') return this.readFileSync(path);
+    if (!gid || this.scope !== 'live') {
+      const row = first(this.sql, 'SELECT size, inline_bytes FROM files WHERE scope = ? AND path = ?', this.scope, path);
+      if (!row) throw Error('备份源文件不存在');
+      if (row.inline_bytes != null) { yield Buffer.from(row.inline_bytes); return; }
+      let count = 0, next = 0;
+      for (const { part, bytes } of this.sql.exec('SELECT part,bytes FROM chunks WHERE scope=? AND path=? ORDER BY part', this.scope, path)) {
+        if (part !== next++) throw Error('备份源文件分块缺失');
+        count += bytes.byteLength;
+        yield Buffer.from(bytes);
+      }
+      if (count !== row.size) throw Error('备份源文件长度不符');
+      return;
+    }
     this.#ensureMessagesMigrated(gid);
     const head = first(this.sql, "SELECT msg_id FROM group_messages WHERE scope='live' AND group_id=? ORDER BY msg_id DESC LIMIT 1", gid);
     const last = Math.floor((head?.msg_id || 0) / 128);
-    const parts = [Buffer.from('[')];
-    let total = 3;
-    const append = (bytes) => {
-      if (parts.length > 1) { parts.push(Buffer.from(',')); total++; }
-      total += bytes.length;
-      if (total > maxBytes) throw Object.assign(Error('消息备份超过单文件限制'), { code: 'backup_oversize' });
-      parts.push(bytes);
-    };
+    yield Buffer.from('[');
+    let started = false;
     // Seek by actual IDs, never iterate a numeric gap in imported history.
     let next = first(this.sql, "SELECT msg_id FROM group_messages WHERE scope='live' AND group_id=? ORDER BY msg_id LIMIT 1", gid);
     while (next) {
@@ -378,20 +425,19 @@ export class SqlFiles {
       const upper = bucket < 0 ? bucket * 128 : (bucket + 1) * 128 - 1;
       if (!Number.isSafeInteger(upper) || upper < next.msg_id) throw Error('消息编号超出备份范围');
       const cached = bucket < last && first(this.sql, 'SELECT payload FROM backup_message_pages WHERE group_id=? AND bucket=?', gid, bucket);
+      if (started) yield Buffer.from(',');
+      started = true;
       if (cached) {
-        append(Buffer.from(cached.payload));
+        yield Buffer.from(cached.payload);
       } else {
         const fragments = [];
-        let size = 0;
         for (const row of this.sql.exec("SELECT payload FROM group_messages WHERE scope='live' AND group_id=? AND msg_id BETWEEN ? AND ? ORDER BY msg_id", gid, next.msg_id, upper)) {
           const bytes = Buffer.from(row.payload);
-          size += bytes.length + (fragments.length ? 1 : 0);
-          if (total + size > maxBytes) throw Object.assign(Error('消息备份超过单文件限制'), { code: 'backup_oversize' });
           if (fragments.length) fragments.push(Buffer.from(','));
           fragments.push(bytes);
         }
         const page = Buffer.concat(fragments);
-        append(page);
+        yield page;
         if (bucket < last && page.length <= 1024 * 1024) {
           this.sql.exec('INSERT INTO backup_message_pages(group_id,bucket,payload) VALUES(?,?,?)', gid, bucket, page);
         }
@@ -399,8 +445,7 @@ export class SqlFiles {
       if (bucket >= last) break;
       next = first(this.sql, "SELECT msg_id FROM group_messages WHERE scope='live' AND group_id=? AND msg_id>? ORDER BY msg_id LIMIT 1", gid, upper);
     }
-    parts.push(Buffer.from(']\n'));
-    return Buffer.concat(parts, total);
+    yield Buffer.from(']\n');
   }
 
   #readNativeMessages(groupId) {
@@ -447,7 +492,7 @@ export class SqlFiles {
 
   // A bounded projection per group, shared across viewers and DO restarts.
   // It is derived, never exported and never used as a chat history.
-  #saveUnreadTail(key, digest, messages) {
+  #unreadTailJson(messages) {
     const items = messages.map(({ id, memberId, senderName, type, mentions, mentionMemberIds,
       replyTo, createdAt, content }) => ({
       id, memberId, senderName, type, mentions, mentionMemberIds, createdAt,
@@ -456,7 +501,12 @@ export class SqlFiles {
       content: mentions?.length ? content : String(content || '').replace(/\s+/g, ' ').trim().slice(0, 80),
     }));
     const json = JSON.stringify(items);
-    if (Buffer.byteLength(json) > 128 * 1024) {
+    return Buffer.byteLength(json) > 128 * 1024 ? null : json;
+  }
+
+  #saveUnreadTail(key, digest, messages) {
+    const json = this.#unreadTailJson(messages);
+    if (json === null) {
       this.sql.exec('DELETE FROM group_unread_tails WHERE scope = ? AND path = ?', this.scope, key);
       return;
     }
@@ -468,7 +518,7 @@ export class SqlFiles {
   getUnreadTail(groupId, afterId) {
     this.#ensureMessagesMigrated(groupId);
     const key = 'data/groups/' + groupId + '/messages.json';
-    const row = first(this.sql, `SELECT f.digest, t.items FROM files f
+    const row = first(this.sql, `SELECT f.digest, COALESCE(CAST(f.inline_bytes AS TEXT), t.items) AS items FROM files f
       LEFT JOIN group_unread_tails t ON f.scope=t.scope AND f.path=t.path AND f.digest=t.digest
       WHERE f.scope=? AND f.path=?`, this.scope, key);
     if (row?.items) return JSON.parse(row.items).filter(m => m.id > afterId);
@@ -517,33 +567,34 @@ export class SqlFiles {
     if (written.length === 0) return;
 
     const markerDigest = `gm:${maxMsgId}:${crypto.randomUUID()}`;
-    const prevFile = first(this.sql, `SELECT f.size, t.items FROM files f
+    const prevFile = first(this.sql, `SELECT f.size, COALESCE(CAST(f.inline_bytes AS TEXT), t.items) AS items FROM files f
       LEFT JOIN group_unread_tails t ON f.scope=t.scope AND f.path=t.path AND f.digest=t.digest
       WHERE f.scope=? AND f.path=?`, this.scope, key);
     const approxSize = Math.max(2, Number(prevFile?.size || 0) + deltaBytes);
-    this.sql.exec(
-      `INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
-       ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest`,
-      this.scope,
-      key,
-      approxSize,
-      markerDigest,
-    );
+    // Native message bodies live in group_messages. Reuse the marker's
+    // otherwise empty inline slot for the bounded unread projection.
+    let inlineTail = null;
     if (prevFile?.items) {
       const tail = new Map(JSON.parse(prevFile.items).map(m => [Number(m.id), m]));
       for (const { msgId, copy } of written) tail.set(msgId, copy);
-      this.#saveUnreadTail(key, markerDigest, [...tail.values()].sort((a,b) => a.id - b.id).slice(-100));
+      const recent = [...tail.values()].sort((a,b) => a.id - b.id).slice(-100);
+      if (this.inlineWrites) {
+        const json = this.#unreadTailJson(recent);
+        if (json) inlineTail = new TextEncoder().encode(json).buffer;
+      } else {
+        this.#saveUnreadTail(key, markerDigest, recent);
+      }
     }
+    this.sql.exec(
+      `INSERT INTO files (scope, path, size, digest, inline_bytes) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest,
+         inline_bytes = excluded.inline_bytes`,
+      this.scope, key, approxSize, markerDigest, inlineTail,
+    );
     if (this.queue && daily) {
       queueMessageDays(this, groupId, written.map(entry => entry.copy));
     } else if (this.queue) {
-      this.sql.exec(
-        `INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, ?, ?, 0)
-         ON CONFLICT(path) DO UPDATE SET digest = excluded.digest, queued_at = excluded.queued_at, deleted = 0`,
-        key,
-        markerDigest,
-        Date.now(),
-      );
+      this.#markPending(key, markerDigest);
     }
     if (this.cache) {
       this.cache.groupSummaries?.delete(groupId);
@@ -843,20 +894,24 @@ export class SqlFiles {
       if (!cached.exists) return null;
       if (cached.buf) return cached;
     }
-    const record = first(this.sql, 'SELECT size, digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
+    const record = first(this.sql, 'SELECT size, digest, inline_bytes FROM files WHERE scope = ? AND path = ?', this.scope, key);
     if (!record) {
       this.cache?.setFile(key, { exists: false, size: 0 });
       return null;
     }
-    const data = Buffer.alloc(record.size);
-    let offset = 0;
-    const rows = this.sql.exec('SELECT bytes FROM chunks WHERE scope = ? AND path = ? ORDER BY part', this.scope, key);
-    for (const { bytes } of rows) {
-      const chunk = new Uint8Array(bytes);
-      data.set(chunk, offset);
-      offset += chunk.length;
+    const inline = record.inline_bytes != null;
+    const data = inline ? Buffer.from(record.inline_bytes) : Buffer.alloc(record.size);
+    let length = inline ? data.length : 0;
+    if (!inline) {
+      const rows = this.sql.exec('SELECT bytes FROM chunks WHERE scope = ? AND path = ? ORDER BY part', this.scope, key);
+      for (const { bytes } of rows) {
+        const chunk = new Uint8Array(bytes);
+        data.set(chunk, length);
+        length += chunk.length;
+      }
     }
-    const entry = { exists: true, buf: data, digest: record.digest, size: data.length };
+    if (length !== record.size) throw Error('存储文件长度不符，已中止读取');
+    const entry = { exists: true, buf: data, digest: record.digest, size: data.length, inline };
     if (this.cache && data.length <= MAX_CACHE_FILE_BYTES) {
       this.cache.setFile(key, entry);
     }
@@ -943,7 +998,7 @@ export class SqlFiles {
         }
         this.sql.exec(
           `INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
-           ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest`,
+           ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest, inline_bytes = NULL`,
           this.scope,
           key,
           bytes.length,
@@ -954,15 +1009,7 @@ export class SqlFiles {
           if (msg && typeof msg === 'object' && Number.isFinite(Number(msg.id))) tail.set(Number(msg.id), msg);
         }
         this.#saveUnreadTail(key, digest, [...tail.values()].sort((a,b) => a.id - b.id).slice(-100));
-        if (this.queue) {
-          this.sql.exec(
-            `INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, ?, ?, 0)
-             ON CONFLICT(path) DO UPDATE SET digest = excluded.digest, queued_at = excluded.queued_at, deleted = 0`,
-            key,
-            digest,
-            Date.now(),
-          );
-        }
+        this.#markPending(key, digest);
         this.cache?.migratedGroups?.add(msgGroupId);
         this.cache?.groupSummaries?.delete(msgGroupId);
         this.cache?.invalidateUnread?.(msgGroupId);
@@ -990,31 +1037,29 @@ export class SqlFiles {
     const cached = this.cache?.getFile(key);
     if (cached?.exists && cached.digest === digest) return;
     const existing = cached !== undefined
-      ? (cached.exists ? { digest: cached.digest, size: cached.size } : null)
-      : first(this.sql, 'SELECT digest, size FROM files WHERE scope = ? AND path = ?', this.scope, key);
+      ? (cached.exists ? cached : null)
+      : first(this.sql, 'SELECT digest, size, inline_bytes IS NOT NULL AS inline FROM files WHERE scope = ? AND path = ?', this.scope, key);
     if (existing?.digest === digest) return;
-    this.sql.exec(`INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
-      ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest`,
-    this.scope, key, bytes.length, digest);
+    const inline = this.inlineWrites && key.endsWith('.json') && !key.includes('/attachments/') && bytes.length <= INLINE_LIMIT;
+    this.sql.exec(`INSERT INTO files (scope, path, size, digest, inline_bytes) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest,
+        inline_bytes = excluded.inline_bytes`,
+    this.scope, key, bytes.length, digest, inline ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) : null);
     const metaMatch = GROUP_META_PATH_RE.exec(key);
     if (metaMatch) {
       this.sql.exec('INSERT OR IGNORE INTO group_index(scope, group_id) VALUES (?, ?)', this.scope, metaMatch[1]);
     }
-    const parts = Math.ceil(bytes.length / CHUNK_BYTES);
-    if (existing && Math.ceil(existing.size / CHUNK_BYTES) > parts) {
+    const parts = inline ? 0 : Math.ceil(bytes.length / CHUNK_BYTES);
+    if (existing && !existing.inline && Math.ceil(existing.size / CHUNK_BYTES) > parts) {
       this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ? AND part >= ?', this.scope, key, parts);
     }
-    for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
+    for (let offset = 0; !inline && offset < bytes.length; offset += CHUNK_BYTES) {
       const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
       this.sql.exec(`INSERT INTO chunks(scope, path, part, bytes) VALUES (?, ?, ?, ?)
-        ON CONFLICT(scope, path, part) DO UPDATE SET bytes=excluded.bytes`,
+        ON CONFLICT(scope, path, part) DO UPDATE SET bytes=excluded.bytes WHERE chunks.bytes <> excluded.bytes`,
         this.scope, key, offset / CHUNK_BYTES, chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength));
     }
-    if (this.queue) {
-      this.sql.exec(`INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, ?, ?, 0)
-        ON CONFLICT(path) DO UPDATE SET digest = excluded.digest, queued_at = excluded.queued_at, deleted = 0`,
-      key, digest, Date.now());
-    }
+    this.#markPending(key, digest);
     if (this.cache) {
       if (!existing) this.cache.clearDirs();
       if (bytes.length <= MAX_CACHE_FILE_BYTES) {
@@ -1023,6 +1068,7 @@ export class SqlFiles {
           buf: Buffer.from(bytes),
           utf8: isStr ? input : undefined,
           digest,
+          inline,
           size: bytes.length,
         });
       } else {
@@ -1060,11 +1106,8 @@ export class SqlFiles {
       }
     }
     if (this.queue) {
-      const now = Date.now();
       for (const { path } of removedRows) {
-        this.sql.exec(`INSERT INTO pending (path, digest, queued_at, deleted) VALUES (?, '__deleted__', ?, 1)
-          ON CONFLICT(path) DO UPDATE SET digest = '__deleted__', queued_at = excluded.queued_at, deleted = 1`,
-        path, now);
+        this.#markPending(path, '__deleted__', true);
       }
     }
     if (this.cache) {

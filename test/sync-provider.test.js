@@ -321,6 +321,76 @@ test('HttpSyncProvider E2E: push, secrets excluded, restore (even without size),
   }
 });
 
+test('HTTP Node: split commits chain CAS heads, fail closed on missing parts, and compact back to an ordinary file', async t => {
+  const { NodeHubService } = await loadModules();
+  const { PARTS_PREFIX, PART_BYTES, MAX_BATCH_BYTES, parseManifest } = await import('../src/storage/backup-parts.js');
+  const remote = await createMockHttpStorageServer({ omitSize: true });
+  const ns = remote.getNamespace('large');
+  const env = { SYNC_DRIVER: 'http', SYNC_HTTP_URL: remote.baseUrl,
+    SYNC_HTTP_TOKEN: remote.token, SYNC_HTTP_NAMESPACE: 'large' };
+  const root = makeTempDir('hub-http-parts-');
+  const services = [];
+  const open = (name, config = env) => {
+    const service = new NodeHubService({ dataDir: path.join(root, name), env: config });
+    services.push(service);
+    return service;
+  };
+  t.after(async () => {
+    for (const service of services) service.dispose();
+    await remote.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const seed = open('seed');
+  await seed.startupSync();
+  await seed.run(h => h.createGroup({ id: 'old', name: 'Existing snapshot' }));
+  await seed.push();
+  const local = open('writer', {});
+  await local.run(h => h.createGroup({ id: 'big', name: 'New group' }));
+  local.dispose();
+  const key = 'data/groups/big/messages.json';
+  const rel = 'groups/big/messages.json';
+  const bytes = Buffer.alloc(MAX_BATCH_BYTES + 20, 32);
+  bytes.write('[{"id":1,"type":"chat","content":"');
+  for (let i = 1; i <= 6; i++) bytes.write('界' + i, i * PART_BYTES - 1);
+  bytes.write('"}]', bytes.length - 3);
+  fs.writeFileSync(path.join(root, 'writer', rel), bytes);
+  const writer = open('writer');
+  const conflict = await writer.startupSync();
+  assert.equal(conflict.conflict, true);
+  let commits = 0;
+  const check = (state, body) => {
+    assert.equal(body.expectedHead, state.head);
+    assert.ok(body.changes.length <= 12);
+    assert.ok(body.changes.reduce((sum, ch) => sum + (ch.size || 0), 0) <= MAX_BATCH_BYTES);
+    commits++;
+    remote.setBeforeCommitHook(check);
+  };
+  remote.setBeforeCommitHook(check);
+  const resolved = await writer.resolveSyncConflict({ action: 'overwrite_remote', snapshotToken: conflict.summary.snapshotToken });
+  remote.setBeforeCommitHook(null);
+  assert.equal(resolved.ok, true);
+  assert.ok(commits >= 3);
+  const manifest = parseManifest(key, ns.files.get(key));
+  assert.equal(manifest.sha256, sha256Hex(bytes));
+  const reader = open('reader');
+  assert.equal((await reader.startupSync()).restored, true);
+  const localHash = () => sha256Hex(fs.readFileSync(path.join(root, 'reader', rel)));
+  assert.equal(localHash(), manifest.sha256);
+  const parts = [...ns.files].filter(([p]) => p.startsWith(PARTS_PREFIX));
+  assert.equal(parts.length, 7);
+  for (const [p] of parts) ns.files.delete(p);
+  assert.match((await reader.pull()).error, /分片/);
+  for (const [p, data] of parts) ns.files.set(p, data);
+  ns.files.set(parts[0][0], Buffer.from('corrupt'));
+  assert.match((await reader.pull()).error, /分片/);
+  assert.equal(localHash(), manifest.sha256);
+  ns.files.set(...parts[0]);
+  fs.writeFileSync(path.join(root, 'reader', rel), '[]');
+  assert.equal((await reader.push()).error, undefined);
+  assert.equal(ns.files.get(key).toString(), '[]');
+  assert.equal([...ns.files.keys()].some(p => p.startsWith(PARTS_PREFIX)), false);
+});
+
 test('HttpSyncProvider first-bind dual conflict + CAS 409 snapshot_stale + overwrite_remote / overwrite_local', async () => {
   const { NodeHubService } = await loadModules();
   const remote = await createMockHttpStorageServer({ token: 'conflict-token' });

@@ -4,7 +4,7 @@ export function readMessageWindow(options, { query, count, latest }) {
   const { limit, afterId, beforeId, trackId, includeCount, tailOnly } = options;
   const after = Number(afterId) || 0;
   const before = Number(beforeId) || 0;
-  const ascending = after > 0 && !tailOnly;
+  const ascending = (after > 0 || options.scanSize > 0) && !tailOnly;
   const size = ascending ? Math.min(500, Math.max(0, Number(options.scanSize) || 0))
     : (!limit && !before) ? 0 : Math.min(500, Math.max(1, Number(limit) || 60));
   const take = size ? size + (tailOnly ? 0 : 1) : 0;

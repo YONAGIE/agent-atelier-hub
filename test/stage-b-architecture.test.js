@@ -387,31 +387,113 @@ test('Worker: daily journal round trip, failed upload retry, missing room invali
   assert.deepEqual(reader.hub().getGroupMessagesPage(groupId, {}).messages, expected);
 });
 
-test('Worker backup: oversized history stays pending without starving other rooms or retrying the same blob', async () => {
-  const { instance, remote } = await createBackupHarness();
+test('Worker backup: split large history, recover after interruption, check each generation and compact', async () => {
+  const { parseManifest, partPath, PARTS_PREFIX } = await importEsm('src/storage/backup-parts.js');
+  const { instance, remote, commits, failNextPush } = await createBackupHarness();
   const { global: writer } = instance(false);
   writer.local = false;
   await writer.run(h => h.createGroup({ id: 'huge', name: 'huge' }));
   await writer.push();
   const path = 'data/groups/huge/messages.json';
   const good = remote.get(path);
-  for (let i = 0; i < 25; i++) {
-    await writer.mirrorGroupDelta('huge', { upsertedMessages: [
-      { id: i + 2, memberId: 'owner', type: 'chat', content: 'a'.repeat(1_020_000) },
-    ] });
+  const make = id => ({ id, memberId: 'owner', type: 'chat', content: '文本 }{ " \\ ' + id + '汉'.repeat(6700), extra: [{ flag: true }] });
+  for (let n = 0; n < 13; n++) {
+    const upsertedMessages = Array.from({ length:100 }, (_,i) => make(n * 100 + i + 1));
+    await writer.mirrorGroupDelta('huge', { upsertedMessages });
   }
-  await writer.run(h => h.createGroup({ id: 'other', name: 'other' }));
-  assert.equal((await writer.push()).paused, 1);
-  await writer.push();
-  assert.ok(remote.has('data/groups/other/messages.json'));
-  assert.deepEqual(remote.get(path), good);
-  assert.equal((await writer.push()).paused, 1);
-  assert.match((await writer.status()).lastError, /24 MiB/);
+  const originalPush = writer.syncProvider.pushFiles;
+  writer.syncProvider.pushFiles = async batch => {
+    assert.ok(batch.length <= 12);
+    assert.ok(batch.reduce((n,f) => n + (f.bytes?.length || 0), 0) <= 24 * 1024 * 1024);
+    return originalPush(batch);
+  };
+  const drain = async () => {
+    for (let n = 0; n < 15; n++) {
+      const result = await writer.push();
+      assert.ifError(result.error);
+      if (!(await writer.status()).pending && !writer.meta('retiredBackupParts')?.length) return;
+    }
+    assert.fail('backup queue must drain');
+  };
+  assert.equal((await writer.push()).partial, true);
+  const firstBatch = commits.at(-1);
+  assert.ok(firstBatch.length && firstBatch.every(p => p.startsWith(PARTS_PREFIX)));
+  failNextPush();
+  assert.equal((await writer.push()).error, 'offline');
+  assert.deepEqual(remote.get(path), good, 'the old snapshot stays readable');
+  writer.invalidateLiveCache();
+  await drain();
+  assert.equal(commits.flat().filter(p => p === firstBatch[0]).length, 1, 'reuse uploaded parts');
+  const manifest = parseManifest(path, remote.get(path));
+  assert.ok(manifest.size > 24 * 1024 * 1024);
+  assert.equal(manifest.parts.length, 7);
+  const { global: reader, env } = instance(false);
+  const restore = async () => {
+    let result = await reader.pull();
+    for (let n = 0; result.remaining && n < 8; n++) result = await reader.restore();
+    return result;
+  };
+  assert.equal((await restore()).restored, true);
+  const check = () => reader.hub().getGroupMessagesPage('huge', { limit: 1 }).messages.at(-1);
+  assert.deepEqual(check(), make(1300));
+  const room = env.GROUP_DO.getByName('huge');
+  await room.ensureHydrated();
+  assert.deepEqual(await room.run(h => h.getGroupMessageById('huge', 1035)), make(1035));
+  const piece = partPath(path, manifest.parts[2].sha256);
+  const bytes = remote.get(piece);
+  remote.delete(piece);
+  assert.equal((await restore()).restored, false);
+  assert.deepEqual(check(), make(1300));
+  const bad = Buffer.from(bytes); bad[40] ^= 1;
+  remote.set(piece, bad);
+  assert.equal((await restore()).restored, false);
+  assert.deepEqual(check(), make(1300));
+  remote.set(piece, bytes);
+  const before = commits.length;
+  await writer.mirrorGroupDelta('huge', { upsertedMessages: [make(1301)] });
+  let injected = false;
+  writer.syncProvider.pushFiles = async batch => {
+    if (!injected && batch.some(p => p.path === path)) {
+      injected = true;
+      await writer.mirrorGroupDelta('huge', { upsertedMessages: [make(1302)] });
+    }
+    return originalPush(batch);
+  };
+  await drain();
+  assert.ok(injected);
+  assert.equal(commits.slice(before).flat().filter(p => p.startsWith(PARTS_PREFIX) && remote.has(p)).length, 1);
+  assert.equal((await restore()).restored, true);
+  assert.deepEqual(check(), make(1302));
+  // A busy room can change while the remote index is being read and again
+  // before each part ACK. The frozen generation must still reach the remote.
+  const inspect = writer.syncProvider.inspect;
+  await writer.mirrorGroupDelta('huge', { upsertedMessages: [make(1303)] });
+  writer.syncProvider.inspect = async () => {
+    await writer.mirrorGroupDelta('huge', { upsertedMessages: [make(1304)] });
+    return inspect();
+  };
+  writer.syncProvider.pushFiles = async batch => {
+    if (batch.some(p => p.bytes && p.path.startsWith(PARTS_PREFIX))) {
+      await writer.mirrorGroupDelta('huge', { upsertedMessages: [make(1305)] });
+    }
+    return originalPush(batch);
+  };
+  for (let i = 0; i < 2 && writer.meta('retiredBackupParts')?.length; i++) await writer.push();
+  assert.ifError((await writer.push()).error);
   assert.ok((await writer.status()).pending > 0);
+  assert.equal((await restore()).restored, true);
+  assert.deepEqual(check(), make(1304));
+  writer.syncProvider.inspect = inspect;
+  writer.syncProvider.pushFiles = originalPush;
+  await drain();
+  assert.equal((await restore()).restored, true);
+  assert.deepEqual(check(), make(1305));
   await writer.mirrorGroupDelta('huge', { fullMessagesJson: '[{"id":1,"content":"compact"}]' });
-  await writer.push();
-  assert.equal((await writer.status()).pending, 0);
+  await drain();
   assert.equal(JSON.parse(remote.get(path))[0].content, 'compact');
+  assert.equal([...remote.keys()].some(p => p.startsWith(PARTS_PREFIX)), false);
+  assert.equal((await restore()).restored, true);
+  assert.equal(check().content, 'compact');
 });
 
 test('Worker backup: edited pages, sparse IDs and replacements keep the full snapshot exact', async () => {

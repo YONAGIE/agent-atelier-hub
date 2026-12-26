@@ -485,6 +485,17 @@ function createHub({
     };
   }
 
+  // GroupRoomDO already persists the message timestamp in the same transaction
+  // as the message. Derive group activity from that timestamp and any later
+  // metadata edit, including on a cold read of the global mirror or a restore.
+  function projectMessageActivity(meta, state, members) {
+    const last = state?.messageStats?.lastMessage;
+    if (!last?.createdAt) return;
+    if (!meta.updatedAt || last.createdAt > meta.updatedAt) meta.updatedAt = last.createdAt;
+    const sender = members?.find(m => m.memberId === last.memberId);
+    if (sender && (!sender.lastSeenAt || last.createdAt > sender.lastSeenAt)) sender.lastSeenAt = last.createdAt;
+  }
+
   function getGroupCoreReadOnly(groupId) {
     const rawMeta = readJsonRO(metaPath(groupId), null);
     if (!rawMeta) return null;
@@ -498,6 +509,7 @@ function createHub({
     const defaultTrackId = rawState.tracks[0]?.id || null;
     const rawMembers = readJsonRO(membersPath(groupId), []);
     const members = Array.isArray(rawMembers) ? rawMembers.map((m) => migrateMember({ ...m }, defaultTrackId)) : [];
+    projectMessageActivity(meta, rawState, members);
     return { meta, state: rawState, members };
   }
 
@@ -574,13 +586,15 @@ function createHub({
     return { ...core, messages };
   }
 
-  function getMutableCore(groupId) {
+  function getMutableCore(groupId, projectSender = false) {
     const rawMeta = readJson(metaPath(groupId), null);
     if (!rawMeta) return null;
     const meta = migrateMeta(rawMeta);
     const state = ensureState(groupId, meta);
     const defaultTrackId = state.tracks[0]?.id || null;
     const members = readJson(membersPath(groupId), []).map((m) => migrateMember(m, defaultTrackId));
+    // Append decisions compare against persisted presence, not the last chat.
+    projectMessageActivity(meta, state, projectSender ? members : null);
     return { meta, state, members };
   }
 
@@ -615,7 +629,7 @@ function createHub({
   }
 
   function getGroup(groupId) {
-    const core = getMutableCore(groupId);
+    const core = getMutableCore(groupId, true);
     return core && { ...core, messages: readJson(messagesPath(groupId), []) };
   }
 
@@ -2137,9 +2151,15 @@ function createHub({
     }
 
     const ts = nowIso();
-    sender.lastSeenAt = ts;
-    if (sender.status !== 'working') sender.status = 'online';
-    writeJsonAtomic(membersPath(groupId), members);
+    // Presence-only updates share markRead's one-minute cadence. Status
+    // transitions still persist immediately. The message keeps the exact time.
+    const senderStatus = sender.status === 'working' ? 'working' : 'online';
+    const seenAge = Date.parse(ts) - (Date.parse(sender.lastSeenAt || '') || 0);
+    if (!fs.projectMessageActivity || sender.status !== senderStatus || seenAge >= 60_000 || seenAge < 0) {
+      sender.lastSeenAt = ts;
+      sender.status = senderStatus;
+      writeJsonAtomic(membersPath(groupId), members);
+    }
 
     let parsedMentions;
     let parsedMentionIds;
@@ -2309,7 +2329,7 @@ function createHub({
     meta.updatedAt = ts;
     persistChangedMessages(groupId, messages, appendedMsgs);
     writeJsonAtomic(statePath(groupId), state);
-    writeJsonAtomic(metaPath(groupId), meta);
+    if (!fs.projectMessageActivity) writeJsonAtomic(metaPath(groupId), meta);
 
     return {
       message: msg,

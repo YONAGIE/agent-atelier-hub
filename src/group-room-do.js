@@ -325,17 +325,78 @@ export class GroupRoomDO extends Server {
       return false;
     }
     const epoch = this._legacyEpoch;
-    const snapshot = await hubStub.exportGroupSnapshot(groupId);
+    let snapshot = await hubStub.exportGroupSnapshot(groupId, { paged: true });
     if (epoch !== this._legacyEpoch) return false;
     if (!snapshot) return false;
     if (Array.isArray(snapshot.accounts)) {
       this.accountsSnapshot = snapshot.accounts;
     }
     if (!snapshot.exists) return false;
-    return this.#applyFullSnapshot(snapshot, epoch);
+    if (!snapshot.messageCursor) return this.#applyFullSnapshot(snapshot, epoch);
+
+    // This room has no 'hydrated' marker. All readers await the same promise,
+    // so its inactive message table doubles as staging space. On interruption
+    // the next attempt starts over. Never buffer a whole room or write it twice.
+    const cache = createRoomRamCache();
+    cache.setMessagesFromRows([]);
+    let page = snapshot;
+    snapshot = { ...snapshot, messages: null }; // Retain metadata only across RPCs.
+    let afterId = 0;
+    const now = new Date().toISOString();
+    for (;;) {
+      const cursor = page?.messageCursor;
+      if (!Array.isArray(page?.messages) || !page.messages.length || cursor === undefined) {
+        throw new Error('群消息快照分页不完整，请重试');
+      }
+      let lastId = afterId;
+      for (const message of page.messages) {
+        const id = Number(message?.id);
+        if (!Number.isSafeInteger(id) || id <= lastId) throw new Error('群消息快照顺序异常，请重试');
+        lastId = id;
+      }
+      if (cursor !== null && (cursor.afterId !== lastId || cursor.digest !== snapshot.messageCursor.digest)) {
+        throw new Error('群消息快照游标不匹配，请重试');
+      }
+      this.ctx.storage.transactionSync(() => {
+        if (!afterId) this.db.delete(roomMessages).run();
+        this.#insertSnapshotMessages(page.messages, now, cache);
+      });
+      if (!cursor) break;
+      afterId = lastId;
+      page = null;
+      page = await hubStub.exportMessagePage(groupId, cursor);
+      if (epoch !== this._legacyEpoch) return false;
+    }
+    cache.reindex();
+    return this.#applyFullSnapshot(snapshot, epoch, cache);
   }
 
-  async #applyFullSnapshot(snapshot, epoch = this._legacyEpoch) {
+  #insertSnapshotMessages(messages, now, cache) {
+    for (const msg of messages || []) {
+      if (!msg || typeof msg !== 'object') continue;
+      const msgId = Number(msg.id);
+      if (!Number.isFinite(msgId)) continue;
+      const payload = JSON.stringify(msg);
+      this.rawSql.exec(
+        `INSERT INTO room_messages (msg_id, type, blocker_status, track_id, member_id, client_message_id, payload, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(msg_id) DO UPDATE SET
+           type = excluded.type, blocker_status = excluded.blocker_status, track_id = excluded.track_id,
+           member_id = excluded.member_id, client_message_id = excluded.client_message_id, payload = excluded.payload`,
+        msgId,
+        String(msg.type || 'chat'),
+        msg.blockerStatus ? String(msg.blockerStatus) : null,
+        msg.trackId ? String(msg.trackId) : null,
+        msg.memberId ? String(msg.memberId) : null,
+        msg.clientMessageId ? String(msg.clientMessageId) : null,
+        payload,
+        String(msg.createdAt || now),
+      );
+      cache?.appendSnapshotMessage(msg, payload.length);
+    }
+  }
+
+  async #applyFullSnapshot(snapshot, epoch = this._legacyEpoch, stagedCache = null) {
     const gid = snapshot.groupId || this.getGroupId();
     this.attachments.groupId = gid;
 
@@ -392,7 +453,7 @@ export class GroupRoomDO extends Server {
       this.db.delete(roomMeta).run();
       this.db.delete(roomReadReceipts).run();
       this.db.delete(roomMembers).run();
-      this.db.delete(roomMessages).run();
+      if (!stagedCache) this.db.delete(roomMessages).run();
       this.db.delete(roomAttachmentChunks).run();
       this.db.delete(roomAttachments).run();
       this.db.delete(roomSessions).run();
@@ -425,26 +486,7 @@ export class GroupRoomDO extends Server {
         );
       }
 
-      for (const msg of snapshot.messages || []) {
-        if (!msg || typeof msg !== 'object') continue;
-        const msgId = Number(msg.id);
-        if (!Number.isFinite(msgId)) continue;
-        this.rawSql.exec(
-          `INSERT INTO room_messages (msg_id, type, blocker_status, track_id, member_id, client_message_id, payload, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(msg_id) DO UPDATE SET
-             type = excluded.type, blocker_status = excluded.blocker_status, track_id = excluded.track_id,
-             member_id = excluded.member_id, client_message_id = excluded.client_message_id, payload = excluded.payload`,
-          msgId,
-          String(msg.type || 'chat'),
-          msg.blockerStatus ? String(msg.blockerStatus) : null,
-          msg.trackId ? String(msg.trackId) : null,
-          msg.memberId ? String(msg.memberId) : null,
-          msg.clientMessageId ? String(msg.clientMessageId) : null,
-          JSON.stringify(msg),
-          String(msg.createdAt || now),
-        );
-      }
+      if (!stagedCache) this.#insertSnapshotMessages(snapshot.messages, now);
 
       for (const [memberId, payload] of Object.entries(snapshot.sessions || {})) {
         this.rawSql.exec(
@@ -463,7 +505,8 @@ export class GroupRoomDO extends Server {
       this.#setMetaRow('hydrated', '1');
     });
 
-    this.roomCache.clear();
+    if (stagedCache) this.roomCache = stagedCache;
+    else this.roomCache.clear();
     this.roomCache.hydrated = true;
     this._legacyEpoch++;
     this.avatarLookups.clear();
@@ -472,9 +515,9 @@ export class GroupRoomDO extends Server {
     if (snapshot.stateJson) this.roomCache.stateJson = snapshot.stateJson;
     const hydratedMembers = snapshot.membersJson ? JSON.parse(snapshot.membersJson) : (snapshot.members || []);
     this.roomCache.membersJson = JSON.stringify(hydratedMembers) + '\n';
-    const hydratedMsgs = (snapshot.messages || []).filter((m) => m && typeof m === 'object' && Number.isFinite(Number(m.id)));
-    if (hydratedMsgs.length <= 2000) {
-      this.roomCache.setMessagesFromRows(hydratedMsgs.map((m) => JSON.stringify(m)));
+    if (!stagedCache && snapshot.messages?.length <= 2000) {
+      const valid = snapshot.messages.filter((m) => m && typeof m === 'object' && Number.isFinite(Number(m.id)));
+      this.roomCache.setMessagesFromRows(valid.map((m) => JSON.stringify(m)));
     }
     this.roomVersion += 1;
 
@@ -560,7 +603,7 @@ export class GroupRoomDO extends Server {
                 }
               : existing;
             updatedList.push(next);
-            if (isTargetHuman) {
+            if (isTargetHuman && JSON.stringify(existing) !== JSON.stringify(next)) {
               this.db
                 .update(roomMembers)
                 .set({
@@ -608,6 +651,8 @@ export class GroupRoomDO extends Server {
               }
             }
             mergedList.push(merged);
+            const payload = JSON.stringify(merged);
+            if (existing && JSON.stringify(existing) === payload) continue;
             this.db
               .insert(roomMembers)
               .values({
@@ -618,19 +663,19 @@ export class GroupRoomDO extends Server {
                 trackId: merged.trackId ? String(merged.trackId) : null,
                 isHuman: merged.isHuman || merged.clientType === 'human' || merged.memberId === 'owner' ? 1 : 0,
                 isGroupAdmin: merged.isGroupAdmin ? 1 : 0,
-                payload: JSON.stringify(merged),
+                payload,
                 updatedAt: now,
               })
               .onConflictDoUpdate({
                 target: roomMembers.memberId,
                 set: {
-                  accountId: merged.accountId ? String(merged.accountId) : null,
+                  ...(existing?.accountId === merged.accountId ? {} : { accountId: merged.accountId ? String(merged.accountId) : null }),
                   name: String(merged.name || merged.memberId),
                   status: String(merged.status || 'online'),
                   trackId: merged.trackId ? String(merged.trackId) : null,
                   isHuman: merged.isHuman || merged.clientType === 'human' || merged.memberId === 'owner' ? 1 : 0,
                   isGroupAdmin: merged.isGroupAdmin ? 1 : 0,
-                  payload: JSON.stringify(merged),
+                  payload,
                   updatedAt: now,
                 },
               })

@@ -363,6 +363,54 @@ test('GitHubSync: 0-commit empty repo bootstrap, deletion sync without resurrect
   svcC.dispose();
 });
 
+test('GitHubSync: Node splits a large message history and restores its logical git digest on a fresh checkout', async t => {
+  const { NodeHubService } = await import('../src/node-service.js');
+  const { PARTS_PREFIX, MAX_BATCH_BYTES, parseManifest } = await import('../src/storage/backup-parts.js');
+  const mock = createMockGitHub({ mode: 'zero-commit' });
+  await new Promise(resolve => mock.server.listen(0, '127.0.0.1', resolve));
+  const env = {
+    GITHUB_SYNC_REPO: 'tester/private-data', GITHUB_TOKEN: 'test-pat-123456',
+    GITHUB_API_ORIGIN: 'http://127.0.0.1:' + mock.server.address().port,
+  };
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-git-parts-'));
+  const services = [];
+  const open = name => {
+    const service = new NodeHubService({ dataDir: path.join(root, name), env });
+    services.push(service);
+    return service;
+  };
+  t.after(async () => {
+    for (const service of services) service.dispose();
+    await new Promise(resolve => mock.server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const writer = open('writer');
+  await writer.startupSync();
+  await writer.run(hub => hub.createGroup({ id: 'large', name: 'Large group' }));
+  const key = 'data/groups/large/messages.json';
+  const rel = 'groups/large/messages.json';
+  const bytes = Buffer.alloc(MAX_BATCH_BYTES + 101, 32);
+  bytes.write('[{"id":1,"type":"chat","content":"history"}]');
+  fs.writeFileSync(path.join(root, 'writer', rel), bytes);
+  const result = await writer.push();
+  assert.equal(result.error, undefined);
+  const files = mock.getBranchFiles();
+  const manifest = parseManifest(key, files[key]);
+  assert.equal(manifest.gitSha, gitBlobSha(bytes));
+  assert.equal(manifest.parts.length, 7);
+  assert.equal(Object.keys(files).filter(p => p.startsWith(PARTS_PREFIX)).length, 3, 'identical middle chunks stored once');
+  const reader = open('reader');
+  assert.equal((await reader.startupSync()).restored, true);
+  assert.equal(gitBlobSha(fs.readFileSync(path.join(root, 'reader', rel))), manifest.gitSha);
+  assert.equal((await reader.status()).pending, 0);
+  assert.equal(fs.existsSync(path.join(root, 'reader', '.hub-parts')), false);
+  fs.cpSync(path.join(root, 'reader', 'groups'), path.join(root, 'mirror', 'groups'), { recursive: true });
+  assert.equal((await open('mirror').startupSync()).identical, true);
+  await writer.run(hub => hub.deleteGroup('large'));
+  assert.equal((await writer.push()).error, undefined);
+  assert.equal(Object.keys(mock.getBranchFiles()).some(p => p.startsWith(PARTS_PREFIX)), false);
+});
+
 test('GitHubSync: distinguishes misspelled branch, bad token, read-only token, and README-only empty snapshot', async (t) => {
   const { GitHubSync } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'github-sync.js')).href);
 

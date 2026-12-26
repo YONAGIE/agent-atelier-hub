@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createSyncProvider, listSyncDrivers, isDataFile, normalizeSyncRetries } from './sync-provider.js';
 import { createRoomRuntime } from './runtime/room-runtime.js';
+import { NodeBackupParts } from './storage/node-parts.js';
 
 const require = createRequire(import.meta.url);
 const core = require('../hub-core.js');
@@ -537,6 +538,7 @@ export class NodeHubService {
     this.stateSeq = sameRemote ? Number(persisted.stateSeq || 0) : 0;
     this.syncedCommit = sameRemote ? (persisted.syncedCommit || null) : null;
     this.syncedDigests = new Map(sameRemote ? Object.entries(persisted.syncedDigests || {}) : []);
+    this.backupParts = new NodeBackupParts(sameRemote ? persisted.syncedPartPaths : []);
     this.pendingPaths = new Map(sameRemote ? Object.entries(persisted.pendingPaths || {}) : []);
     this.baselineVerified = Boolean(
       sameRemote && (
@@ -632,6 +634,7 @@ export class NodeHubService {
       ...(this.strictExpectedHead !== undefined ? { strictExpectedHead: this.strictExpectedHead } : {}),
       syncedCommit: this.syncedCommit,
       syncedDigests: Object.fromEntries(this.syncedDigests.entries()),
+      ...this.backupParts.state(),
       pendingPaths: Object.fromEntries(this.pendingPaths.entries()),
       emptyRemote: this.syncMeta.emptyRemote,
       lastPullAt: this.syncMeta.lastPullAt,
@@ -735,15 +738,10 @@ export class NodeHubService {
     let emptyTarget = false;
     try {
       for (const file of inspection.files) {
-        const bytes = await this.syncProvider.readFile(file.sha, file.path);
-        if (Number.isInteger(file.size) && file.size >= 0 && bytes.byteLength !== file.size) {
-          throw new Error('远端文件大小不符');
-        }
         const rel = file.path.slice('data/'.length);
         const target = path.join(stageDir, ...rel.split('/'));
         fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, bytes);
-        nextDigests.set(file.path, sha256Hex(bytes));
+        nextDigests.set(file.path, await this.backupParts.stage(this.syncProvider, inspection, file, target));
       }
       const stageHub = core.createHub({ dataDir: stageDir });
       const stageHasData = stageHub.listGroups().length > 0 || stageHub.listAccounts().length > 0;
@@ -786,6 +784,7 @@ export class NodeHubService {
         pausedByUser: false,
         syncedCommit: inspection.head,
         syncedDigests: Object.fromEntries(nextDigests.entries()),
+        ...this.backupParts.state(inspection),
         pendingPaths: {},
         emptyRemote: emptyTarget,
         lastPullAt: now,
@@ -810,6 +809,7 @@ export class NodeHubService {
     this.strictExpectedHead = undefined;
     this.syncConflict = null;
     this.syncedCommit = inspection.head;
+    this.backupParts.adopt(inspection);
     this.syncedDigests = nextDigests;
     this.pendingPaths.clear();
     this.syncMeta.ready = true;
@@ -829,14 +829,10 @@ export class NodeHubService {
     let remoteSummary;
     try {
       for (const file of inspection.files) {
-        const bytes = await this.syncProvider.readFile(file.sha, file.path);
-        if (Number.isInteger(file.size) && file.size >= 0 && bytes.byteLength !== file.size) {
-          throw new Error('远端文件大小不符');
-        }
         const rel = file.path.slice('data/'.length);
         const target = path.join(stageDir, ...rel.split('/'));
         fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, bytes);
+        await this.backupParts.stage(this.syncProvider, inspection, file, target);
       }
       remoteSummary = {
         ...summarizeDataDir(stageDir, new Map(inspection.files.map((f) => [f.path, f]))),
@@ -868,7 +864,7 @@ export class NodeHubService {
 
   async #preflightFirstBind() {
     try {
-      const inspection = await this.syncProvider.inspect();
+      const inspection = await this.backupParts.inspect(this.syncProvider);
       const localFiles = collectDataFiles(this.dataDir);
       const localHasData = this.hub().listGroups().length > 0 || this.hub().listAccounts().length > 0 || localFiles.size > 0;
       const now = new Date().toISOString();
@@ -893,6 +889,7 @@ export class NodeHubService {
 
       // Scenario 1: Both local and remote are empty -> initialize baseline
       if (!localHasData && !inspection.hasData) {
+        this.backupParts.adopt(inspection);
         this.baselineVerified = true;
         this.syncPausedByUser = false;
         this.conflictOrigin = null;
@@ -910,6 +907,7 @@ export class NodeHubService {
 
       // Scenario 2: Local has data and remote is empty -> establish baseline & queue initial upload
       if (localHasData && !inspection.hasData) {
+        this.backupParts.adopt(inspection);
         this.baselineVerified = true;
         this.syncPausedByUser = false;
         this.conflictOrigin = null;
@@ -945,6 +943,7 @@ export class NodeHubService {
       const diff = compareLocalAndRemoteFiles(localFiles, inspection.files, this.#digestAlgorithm());
       // Scenario 4: Both sides have identical file contents -> register baseline with zero transfer
       if (diff.identical) {
+        this.backupParts.adopt(inspection);
         this.baselineVerified = true;
         this.syncPausedByUser = false;
         this.conflictOrigin = null;
@@ -1017,7 +1016,7 @@ export class NodeHubService {
 
   async #reconcileStrictHeadMismatch(prefetchedInspection = null) {
     try {
-      const latestInspection = prefetchedInspection || await this.syncProvider.inspect();
+      const latestInspection = prefetchedInspection || await this.backupParts.inspect(this.syncProvider);
       const latestLocal = collectDataFiles(this.dataDir);
       const diff = compareLocalAndRemoteFiles(latestLocal, latestInspection.files, this.#digestAlgorithm());
       const now = new Date().toISOString();
@@ -1025,6 +1024,7 @@ export class NodeHubService {
       // If remote already holds the exact byte-for-byte local snapshot (e.g., commit succeeded on remote
       // but the HTTP ACK was lost before local baseline updated), verify & register the baseline cleanly.
       if (diff.identical) {
+        this.backupParts.adopt(latestInspection);
         this.baselineVerified = true;
         this.syncPausedByUser = false;
         this.conflictOrigin = null;
@@ -1076,7 +1076,7 @@ export class NodeHubService {
     // Strictly read-only summary refresh: NEVER pushes to remote, NEVER restores/modifies local data,
     // NEVER clears user pause (syncPausedByUser), and NEVER flips baselineVerified to true.
     try {
-      const inspection = await this.syncProvider.inspect();
+      const inspection = await this.backupParts.inspect(this.syncProvider);
       const localFiles = collectDataFiles(this.dataDir);
       const localHasData = this.hub().listGroups().length > 0 || this.hub().listAccounts().length > 0 || localFiles.size > 0;
       const diff = compareLocalAndRemoteFiles(localFiles, inspection.files, this.#digestAlgorithm());
@@ -1102,7 +1102,7 @@ export class NodeHubService {
       await this.#inspectConflictReadOnly();
     } else if (this.strictExpectedHead !== undefined && this.pendingPaths.size > 0 && !this.pushing) {
       try {
-        const liveInspection = await this.syncProvider.inspect();
+        const liveInspection = await this.backupParts.inspect(this.syncProvider);
         if ((liveInspection.head || null) !== (this.strictExpectedHead || null)) {
           await this.#reconcileStrictHeadMismatch(liveInspection);
         }
@@ -1142,7 +1142,7 @@ export class NodeHubService {
       }
 
       const digestAlgorithm = this.#digestAlgorithm();
-      const liveInspection = await this.syncProvider.inspect();
+      const liveInspection = await this.backupParts.inspect(this.syncProvider);
       const liveLocalFiles = collectDataFiles(this.dataDir);
       const liveToken = computeConflictSnapshotToken(liveLocalFiles, liveInspection.head, liveInspection.files, digestAlgorithm);
       if (liveToken !== snapshotToken) {
@@ -1197,6 +1197,7 @@ export class NodeHubService {
         }
       }
       this.syncedDigests = nextDigests;
+      this.backupParts.adopt(liveInspection);
       this.syncedCommit = liveInspection.head || null;
       this.strictExpectedHead = liveInspection.head || null;
       this.pendingPaths.clear();
@@ -1301,7 +1302,7 @@ export class NodeHubService {
 
   async #doRestore({ manual = false } = {}) {
     try {
-      const inspection = await this.syncProvider.inspect();
+      const inspection = await this.backupParts.inspect(this.syncProvider);
       const localGroups = this.hub().listGroups();
       const localAccounts = this.hub().listAccounts();
       const localHasData = localGroups.length > 0 || localAccounts.length > 0;
@@ -1337,6 +1338,7 @@ export class NodeHubService {
             pausedByUser: false,
             syncedCommit: inspection.head,
             syncedDigests: {},
+            ...this.backupParts.state(inspection),
             pendingPaths: {},
             emptyRemote: true,
             lastPullAt: now,
@@ -1352,6 +1354,7 @@ export class NodeHubService {
           this.stateSeq = nextSeq;
           this.baselineVerified = true;
           this.syncedCommit = inspection.head;
+          this.backupParts.adopt(inspection);
           this.syncedDigests.clear();
           this.pendingPaths.clear();
           if (!hadSyncedBefore && localHasData && !manual) {
@@ -1480,29 +1483,37 @@ export class NodeHubService {
         }
 
         if (batch.length === 0) break;
-        const payload = batch.map(({ path: p, bytes }) => ({ path: p, bytes }));
-        const result = this.strictExpectedHead !== undefined
-          ? await this.syncProvider.withExpectedHead(
-            this.strictExpectedHead,
-            () => this.syncProvider.pushFiles(payload, { expectedHead: this.strictExpectedHead }),
-          )
-          : await this.syncProvider.pushFiles(payload);
-        batchesCommitted += 1;
-        totalChanged += result.changed || 0;
-        totalUploaded += result.uploaded || 0;
-        totalDeleted += result.deleted || 0;
-        if (result.head) {
-          this.syncedCommit = result.head;
-          if (this.strictExpectedHead !== undefined) this.strictExpectedHead = result.head;
+        const logical = batch.map(({ path: p, bytes }) => ({ path: p, bytes }));
+        for (const { payload, checkpoint } of this.backupParts.batches(logical)) {
+          const expectedHead = this.strictExpectedHead;
+          const result = expectedHead !== undefined
+            ? await this.syncProvider.withExpectedHead(
+              expectedHead,
+              () => this.syncProvider.pushFiles(payload, { expectedHead }),
+            )
+            : await this.syncProvider.pushFiles(payload);
+          batchesCommitted += 1;
+          totalChanged += result.changed || 0;
+          totalUploaded += result.uploaded || 0;
+          totalDeleted += result.deleted || 0;
+          if (result.head) {
+            this.syncedCommit = result.head;
+            if (expectedHead !== undefined) this.strictExpectedHead = result.head;
+          }
+          this.backupParts.record(payload);
+          // Checkpoint each physical commit while the logical upload remains
+          // pending. A retry after interruption continues from the latest CAS.
+          if (checkpoint) this.#saveSyncState();
         }
 
+        const latestFiles = collectDataFiles(this.dataDir);
         for (const item of batch) {
           if (item.digest === null) {
             this.syncedDigests.delete(item.path);
           } else {
             this.syncedDigests.set(item.path, item.digest);
           }
-          const latestDisk = collectDataFiles(this.dataDir).get(item.path);
+          const latestDisk = latestFiles.get(item.path);
           const latestDigest = latestDisk ? latestDisk.digest : null;
           if (latestDigest === item.digest) {
             this.pendingPaths.delete(item.path);

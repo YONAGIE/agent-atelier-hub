@@ -8,7 +8,9 @@ import { Buffer } from 'node:buffer';
 import { posix } from 'node:path';
 import core from '../hub-core.js';
 import { createSyncProvider, listSyncDrivers, normalizeSyncRetries } from './sync-provider.js';
-import { createSchema, createFileCache, first, SqlFiles } from './storage.js';
+import { acknowledgePending, createSchema, createFileCache, first, SqlFiles } from './storage.js';
+import { PARTS_PREFIX, MAX_BATCH_BYTES as PUSH_BYTES, isPart, makeManifest, parseManifest, partMatches, partPath, partPrefix, sha256, splitPieces } from './storage/backup-parts.js';
+import { restoreParts } from './storage/restore-parts.js';
 import { basePath, stageBackupFile } from './storage/message-days.js';
 import { routeRequest, buildSkillMarkdown, buildPlatformSkillMarkdown } from './routes.js';
 import {
@@ -30,7 +32,6 @@ import { createRoomRuntime } from './runtime/room-runtime.js';
 export { GroupRoomDO };
 
 const RESTORE_BATCH = 20;
-const PUSH_BYTES = 24 * 1024 * 1024;
 const encoder = new TextEncoder();
 
 function unavailable(message, status = 503) {
@@ -63,7 +64,12 @@ export class HubRoomDO extends DurableObject {
     this.syncProvider = createSyncProvider(env);
     this.github = this.syncProvider;
     this.local = env.HUB_LOCAL_TEST === '1';
-    createSchema(this.sql);
+    createSchema(this.sql, { splitPlane: Boolean(env.GROUP_DO) });
+    this.sql.exec('CREATE TABLE IF NOT EXISTS restore_parts (path TEXT PRIMARY KEY, sha TEXT NOT NULL, size INTEGER NOT NULL)');
+    // Old versions stopped scheduling oversized files. They are still in pending.
+    if (this.syncProvider.enabled && this.meta('backupOversize')?.length) {
+      this.ctx.waitUntil(this.alarmAfter(1000).then(() => this.setMeta('backupOversize', [])));
+    }
     this.sql.exec(`CREATE TABLE IF NOT EXISTS wake_tickets (
       ticket_hash TEXT PRIMARY KEY, token_hash TEXT NOT NULL, expires_at INTEGER NOT NULL
     )`);
@@ -247,8 +253,15 @@ export class HubRoomDO extends DurableObject {
           this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
           this.sql.exec("DELETE FROM group_index WHERE scope = 'incoming'");
           this.sql.exec('DELETE FROM restore_files');
+          this.sql.exec('DELETE FROM restore_parts');
+          this.setMeta('incomingPartRefs', {});
           for (const { path, sha, size } of files) {
             const safeSize = Number.isInteger(size) && size >= 0 ? size : -1;
+            if (path.startsWith(PARTS_PREFIX)) {
+              if (!isPart(path)) throw Error('备份分片路径无效');
+              this.sql.exec('INSERT INTO restore_parts(path, sha, size) VALUES (?, ?, ?)', path, sha, safeSize);
+              continue;
+            }
             this.sql.exec('INSERT INTO restore_files(path, sha, size) VALUES (?, ?, ?)', path, sha, safeSize);
           }
           this.setMeta('manifest', true);
@@ -259,10 +272,24 @@ export class HubRoomDO extends DurableObject {
       for (const { path, sha, size } of queue) {
         const bytes = await this.syncProvider.readFile(sha, path);
         if (size >= 0 && bytes.byteLength !== size) throw new Error('远端文件大小不符');
+        const manifest = parseManifest(path, bytes);
+        if (manifest) {
+          const prefix = partPrefix(path);
+          const refs = this.sql.exec('SELECT path, sha, size FROM restore_parts WHERE path>=? AND path<?',
+            prefix, prefix + 'g').toArray();
+          try { await restoreParts(this.syncProvider, manifest, refs, incoming); }
+          catch (err) {
+            this.setMeta('manifest', false);
+            throw err;
+          }
+        }
         this.ctx.storage.transactionSync(() => {
-          stageBackupFile(incoming, path, bytes);
+          if (!manifest) stageBackupFile(incoming, path, bytes);
+          else this.setMeta('incomingPartRefs', { ...this.meta('incomingPartRefs'),
+            [path]: [...new Set(manifest.parts.map(p => p.sha256))] });
           this.sql.exec('DELETE FROM restore_files WHERE path = ?', path);
         });
+        if (manifest) break;
       }
       const remaining = first(this.sql, 'SELECT COUNT(*) AS count FROM restore_files').count;
       if (remaining) {
@@ -310,7 +337,7 @@ export class HubRoomDO extends DurableObject {
         this.sql.exec("DELETE FROM group_index WHERE scope = 'live'");
         this.sql.exec("DELETE FROM metadata WHERE key LIKE 'daily-base:%'");
         for (const gid of journals) this.setMeta('daily-base:' + gid, true);
-        this.sql.exec("INSERT INTO files SELECT 'live', path, size, digest FROM files WHERE scope = 'incoming'");
+        this.sql.exec("INSERT INTO files(scope,path,size,digest,inline_bytes) SELECT 'live', path, size, digest, inline_bytes FROM files WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO group_unread_tails SELECT 'live', path, digest, items FROM group_unread_tails WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO chunks SELECT 'live', path, part, bytes FROM chunks WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO group_messages SELECT 'live', group_id, msg_id, type, blocker_status, track_id, member_id, payload FROM group_messages WHERE scope = 'incoming'");
@@ -319,6 +346,10 @@ export class HubRoomDO extends DurableObject {
         this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
         this.sql.exec("DELETE FROM group_index WHERE scope = 'incoming'");
         this.setMeta('ready', true);
+        this.setMeta('backupPartRefs', this.meta('incomingPartRefs') || {});
+        this.setMeta('incomingPartRefs', {});
+        this.setMeta('retiredBackupParts', []);
+        this.sql.exec('DELETE FROM restore_parts');
         this.setMeta('emptyRemote', false);
         this.setMeta('manifest', false);
         this.setMeta('restoring', false);
@@ -340,7 +371,7 @@ export class HubRoomDO extends DurableObject {
         this.setMeta('lastError', error.message);
         // A completed but inconsistent manifest won't improve by replaying
         // the same blobs. Re-inspect on cold-start validation failure too.
-        if (this.meta('ready') || !first(this.sql, 'SELECT 1 FROM restore_files LIMIT 1')) {
+        if (error.code === 'invalid_backup_parts' || this.meta('ready') || !first(this.sql, 'SELECT 1 FROM restore_files LIMIT 1')) {
           this.setMeta('manifest', false);
         }
         if (this.meta('ready')) {
@@ -374,76 +405,129 @@ export class HubRoomDO extends DurableObject {
     return this.pushing;
   }
 
-  async flush() {
-    // FIFO by first enqueue. UPSERT preserves rowid, so a busy file cannot
-    // starve and SQLite can stop after 13 entries without sorting the backlog.
-    const previous = this.meta('backupOversize') || [];
-    const held = previous.filter(({ path, digest }) =>
-      first(this.sql, 'SELECT 1 FROM pending WHERE path=? AND digest=? AND deleted=0', path, digest));
-    const prefixFor = path => /^data\/groups\/[^/]+\//.exec(path)?.[0] || path;
-    const blocked = new Set(held.map(item => prefixFor(item.path)));
-    const warning = () => `有 ${held.length} 个备份文件超过 24 MiB，已保留对应待传数据并暂停这些群的备份。请检查同步状态并分片后重试。`;
-    if (held.length !== previous.length) {
-      this.setMeta('backupOversize', held);
-      this.setMeta('lastError', held.length ? warning() : null);
+  // Publish immutable chunks first. Only the final, small manifest changes the
+  // logical path. Re-inspect after a restart or lost ACK to reuse durable parts.
+  #stageLargeFile(live, row, snapshot) {
+    const { path } = row;
+    const prefix = partPrefix(path);
+    const algorithm = this.syncProvider.digestAlgorithm;
+    const present = new Map(snapshot.files.filter(f => f.path.startsWith(prefix) && isPart(f.path)).map(f => [f.path, f]));
+    const chunks = [], wanted = new Set();
+    let size = 0, remaining = false;
+    for (const piece of live.backupPieces(path)) size += piece.byteLength;
+    if (size <= PUSH_BYTES) return { bytes: live.readBackupFile(path, PUSH_BYTES), hashes: [] };
+    function* source() {
+      for (const buf of splitPieces(live.backupPieces(path))) {
+        const hash = sha256(buf);
+        const name = partPath(path, hash);
+        const remote = present.get(name);
+        if (!wanted.has(hash) && !partMatches(remote, buf, hash, algorithm)) {
+          // Keep base64 transport, the SQL page cache and the next page well
+          // below the Worker memory budget. One upload batch per alarm.
+          if (chunks.length < 2) chunks.push({ path: name, bytes: buf });
+          else remaining = true;
+        }
+        wanted.add(hash);
+        yield buf;
+      }
     }
-    const rows = [];
-    const cursor = this.sql.exec(`SELECT pending.path, pending.digest, pending.deleted, COALESCE(files.size, 0) AS size, files.path AS live_path
-      FROM pending
-      LEFT JOIN files ON files.path = pending.path AND files.scope = 'live'
-      ORDER BY pending.rowid LIMIT ?`, blocked.size ? -1 : 13);
-    for (const row of cursor) {
-      if (!blocked.has(prefixFor(row.path))) rows.push(row);
-      if (rows.length === 13) break;
-    }
-    if (!rows.length && held.length) return { error: warning(), changed: 0, paused: held.length };
-    if (!rows.length) return { changed: 0, uploaded: 0, deleted: 0 };
+    const bytes = makeManifest(path, source(), size);
+    const previous = new Set([...present.keys()].map(p => p.slice(prefix.length, -4)));
+    for (const part of chunks) previous.add(part.path.slice(prefix.length, -4));
+    this.setMeta('backupPartRefs', { ...this.meta('backupPartRefs'), [path]: [...previous] });
+    return { bytes, hashes: [...wanted], chunks, remaining };
+  }
+
+  async flush(snapshot = undefined) {
     try {
-      let total = 0;
-      const batch = [];
-      const payload = [];
+      const garbage = this.meta('retiredBackupParts') || [];
+      if (garbage.length) {
+        const stale = garbage.slice(0, 12);
+        const result = await this.syncProvider.pushFiles(stale.map(path => ({ path, bytes: null })));
+        this.setMeta('retiredBackupParts', garbage.slice(stale.length));
+        if (garbage.length > stale.length || first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) await this.alarmAfter(1500);
+        else if (this.meta('lastError')) this.setMeta('lastError', null);
+        return result;
+      }
+      // FIFO by first enqueue. Pending is a dirty marker. The current file
+      // digest, captured at read time, is the compare-and-swap token.
+      const rows = this.sql.exec(`SELECT pending.path, COALESCE(files.digest,pending.digest) AS digest,
+        pending.deleted, COALESCE(files.size, 0) AS size, files.path AS live_path
+        FROM pending LEFT JOIN files ON files.path = pending.path AND files.scope = 'live'
+        ORDER BY pending.rowid LIMIT 13`).toArray();
+      if (!rows.length) return { changed: 0, uploaded: 0, deleted: 0 };
+      const batch = [], payload = [];
       const live = new SqlFiles(this.sql, 'live', true, this.liveCache);
-      for (const row of rows.slice(0, 12)) {
+      let total = 0, chunks;
+      // Do not advance a group's state.json ahead of a split history in
+      // the same batch. Handle only one potentially large upload at a time.
+      const candidates = rows.slice(0, 12);
+      const large = candidates.findIndex(r => r.size > PUSH_BYTES && !r.deleted);
+      if (large > 0) candidates.unshift(...candidates.splice(large, 1));
+      for (const row of candidates) {
         if (batch.length && total + row.size > PUSH_BYTES) break;
-        let bytes;
-        try {
-          bytes = (row.deleted || !row.live_path) ? null : live.readBackupFile(row.path, PUSH_BYTES);
-          if (bytes?.length > PUSH_BYTES) throw Object.assign(Error('文件过大'), { code: 'backup_oversize' });
-        } catch (error) {
-          if (error.code !== 'backup_oversize') throw error;
-          // Keep the entire affected group on its last good remote snapshot.
-          held.push({ path: row.path, digest: row.digest });
-          this.setMeta('backupOversize', held);
-          this.setMeta('lastError', warning());
-          await this.alarmAfter(1500);
-          return { error: warning(), changed: 0, paused: held.length };
+        let bytes = null;
+        if (!row.deleted && row.live_path) {
+          try {
+            if (row.size > PUSH_BYTES) throw Object.assign(Error(), { code: 'backup_oversize' });
+            bytes = live.readBackupFile(row.path, PUSH_BYTES);
+          } catch (error) {
+            if (error.code !== 'backup_oversize') throw error;
+            // Inspect once, then capture fresh rows and every companion file
+            // without yielding. Continuous appends must not starve publication.
+            if (snapshot === undefined) {
+              const index = await this.syncProvider.inspect();
+              if (!Array.isArray(index?.files)) throw Error('无法读取远端备份目录');
+              return this.flush(index);
+            }
+            const staged = this.#stageLargeFile(live, row, snapshot);
+            chunks = staged.chunks;
+            if (staged.remaining) {
+              await this.syncProvider.pushFiles(chunks);
+              await this.alarmAfter(1500);
+              return { changed: 0, partial: true };
+            }
+            bytes = staged.bytes;
+            row.hashes = staged.hashes;
+          }
         }
         if (batch.length && total + (bytes?.length || 0) > PUSH_BYTES) break;
         batch.push(row);
         payload.push({ path: row.path, bytes });
         total += bytes?.length || 0;
       }
+      // Publishing can overlap a newer write. The compare-and-swap below
+      // only acknowledges exactly the generation captured above.
+      if (chunks?.length) await this.syncProvider.pushFiles(chunks);
       const result = await this.syncProvider.pushFiles(payload);
+      const refs = { ...this.meta('backupPartRefs') };
+      const obsolete = [];
       this.ctx.storage.transactionSync(() => {
-        // A file can change while the remote storage provider is committing the previous version.
-        for (const { path, digest, deleted } of batch) {
-          this.sql.exec('DELETE FROM pending WHERE path = ? AND digest = ?', path, digest);
-          const base = basePath.exec(path);
-          if (base && !deleted && this.dailyBackup &&
-            !first(this.sql, 'SELECT 1 FROM pending WHERE path = ?', path)) {
-            this.setMeta('daily-base:' + base[1], true);
+        for (const row of batch) {
+          const { path, deleted, hashes = [] } = row;
+          const ack = acknowledgePending(this.sql, row);
+          if (refs[path]) {
+            const keep = new Set(hashes);
+            for (const hash of refs[path]) if (!keep.has(hash)) obsolete.push(partPath(path, hash));
+            if (keep.size) refs[path] = hashes;
+            else delete refs[path];
           }
+          const base = basePath.exec(path);
+          if (base && !deleted && this.dailyBackup && ack) this.setMeta('daily-base:' + base[1], true);
         }
+        if (obsolete.length || batch.some(r => r.hashes)) this.setMeta('backupPartRefs', refs);
+        if (obsolete.length) this.setMeta('retiredBackupParts', obsolete);
         this.setMeta('lastSyncAt', new Date().toISOString());
-        this.setMeta('lastError', held.length ? warning() : null);
+        if (this.meta('lastError')) this.setMeta('lastError', null);
         const empty = !first(this.sql, "SELECT 1 FROM group_index WHERE scope='live' LIMIT 1");
         if (this.meta('emptyRemote') !== empty) this.setMeta('emptyRemote', empty);
       });
-      if (first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
-        await this.alarmAfter(rows.length > batch.length ? 1500 : this.backupDelay);
+      if (obsolete.length || first(this.sql, 'SELECT 1 FROM pending LIMIT 1')) {
+        await this.alarmAfter(obsolete.length || rows.length > batch.length ? 1500 : this.backupDelay);
       }
       return result;
     } catch (error) {
+      this.invalidateLiveCache();
       this.setMeta('lastError', error.message);
       await this.alarmAfter(30_000);
       return { error: error.message };
@@ -1410,7 +1494,20 @@ export class HubRoomDO extends DurableObject {
     }
   }
 
-  async exportGroupSnapshot(groupId) {
+  async exportMessagePage(groupId, cursor) {
+    await this.#ensureReady();
+    const path = 'data/groups/' + groupId + '/messages.json';
+    const row = first(this.sql, "SELECT digest FROM files WHERE scope='live' AND path=?", path);
+    if (!row || row.digest !== cursor?.digest || !Number.isSafeInteger(cursor?.afterId) || cursor.afterId < 0) {
+      throw unavailable('恢复群消息时版本已变化，请重新打开群', 409);
+    }
+    const live = new SqlFiles(this.sql, 'live', false, this.liveCache);
+    const page = live.queryGroupMessagesPage(groupId, { includeCount: false, afterId: cursor.afterId, scanSize: 128 });
+    return { messages: page.messages, messageCursor: page.hasMoreMessages
+      ? { afterId: page.messages.at(-1).id, digest: row.digest } : null };
+  }
+
+  async exportGroupSnapshot(groupId, { paged = false } = {}) {
     await this.#ensureReady();
     this.activeRoomIds.add(groupId);
     const live = new SqlFiles(this.sql, 'live', false, this.liveCache);
@@ -1423,7 +1520,11 @@ export class HubRoomDO extends DurableObject {
     const metaJson = live.readFileSync(`${prefix}/meta.json`, 'utf8');
     const stateJson = live.existsSync(`${prefix}/state.json`) ? live.readFileSync(`${prefix}/state.json`, 'utf8') : null;
     const membersJson = live.existsSync(`${prefix}/members.json`) ? live.readFileSync(`${prefix}/members.json`, 'utf8') : '[]\n';
-    const messages = live.queryGroupMessagesPage(groupId, { includeCount: false }).messages;
+    const page = live.queryGroupMessagesPage(groupId, paged
+      ? { includeCount: false, scanSize: 128, afterId: 0 } : { includeCount: false });
+    const messages = page.messages;
+    const messageCursor = paged && page.hasMoreMessages ? { afterId: messages.at(-1).id,
+      digest: first(this.sql, "SELECT digest FROM files WHERE scope='live' AND path=?", prefix + '/messages.json')?.digest } : null;
 
     const sessions = {};
     for (const fileName of live.readdirSync(`${prefix}/sessions`)) {
@@ -1464,6 +1565,7 @@ export class HubRoomDO extends DurableObject {
       stateJson,
       membersJson,
       messages,
+      ...(paged ? { messageCursor } : {}),
       sessions,
       attachmentManifest,
       accounts,
