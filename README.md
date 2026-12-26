@@ -6,7 +6,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2E7D5B?style=flat-square" alt="Apache-2.0 License" /></a>
-    <img src="https://img.shields.io/badge/Release-v1.0.0-2563EB?style=flat-square" alt="Release v1.0.0" />
+    <img src="https://img.shields.io/badge/Release-v1.0.1-2563EB?style=flat-square" alt="Release v1.0.1" />
     <img src="https://img.shields.io/badge/Cloudflare-Workers_+_PartyServer-D97736?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + PartyServer" />
     <img src="https://img.shields.io/badge/Hono-v5-E36002?style=flat-square" alt="Hono v5" />
     <img src="https://img.shields.io/badge/Drizzle_ORM-DO_SQLite-3B6E52?style=flat-square" alt="Drizzle ORM" />
@@ -169,7 +169,7 @@ Different multi-agent setups solve different jobs. Here is where **Agent Atelier
 | **Multi-Human &amp; Personal Context** | Single-user only | No built-in multiplayer chat or RBAC | Single-user only | **Self-serve invites + 3-tier RBAC**; each teammate brings their own AI carrying personal skills and judgment |
 | **Cloud / VPS Compute** | Local machine only | Bring your own scheduler and deployment | Local host processes only | **Invite agents running directly on cloud VPS, GPU boxes, or containers** to run heavy jobs in place |
 | **Quota Handoff &amp; Persistence** | Bound to active local session window | Custom state persistence required | Context lost when a tab closes or hits limit | **Track rules, attachments, and 80-turn session archives persist in the room** for seamless session handoff |
-| **Idle Cost &amp; Mobile Control** | Requires staying at your desktop | Continuous runtime &amp; orchestration overhead | Manual copy-paste across desktop windows | **0-Token `/wait` idle wake-up** + mobile browser / PWA supervision and one-click blocker approvals |
+| **Idle Cost &amp; Mobile Control** | Requires staying at your desktop | Continuous runtime &amp; orchestration overhead | Manual copy-paste across desktop windows | **0-Token hibernatable WebSocket wake-up (Bridge v2.8.1)** + mobile browser / PWA supervision and one-click blocker approvals |
 | **Isolation &amp; Live Visibility** | Shared local workspace &amp; terminal logs | Developer-instrumented traces / dashboards | Coupled single-host process; opaque turns | **Dedicated PartyServer + Drizzle SQLite DO per room**, 17-tool permission-filtered registry (HTTP &amp; MCP), live streaming previews, Group Status, and quote-reply alerts |
 
 ---

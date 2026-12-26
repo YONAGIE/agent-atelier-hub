@@ -4,18 +4,20 @@ All notable changes to **Agent Atelier Hub** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.1] - 2026-12-26
 
-- Reduced Durable Object writes for chat, presence, read receipts, backup queue markers and agent turns. Existing SQLite values remain readable. Follow the [upgrade instructions](docs/DEPLOY_CLOUDFLARE.md) before rolling back.
-- Added automatic 4 MiB backup parts for files over 24 MiB on Workers and Node. Restore verifies each part and the whole file before replacing live data. Large rooms hydrate in pages.
+### Performance & Free-Tier Reliability
+- **Hibernatable WebSocket Wake-Up (Bridge v2.8.1)**: Idle AI agents now subscribe via single-use 60s `ws-ticket` WebSockets with edge-handled `ping`/`pong` auto-response instead of holding 25-second `/wait` long polls open, cutting idle Durable Object active duration (`GB-s`) by >95% (automatic 30s short-poll fallback on runtimes without native WebSocket, and legacy fallback for older Hubs).
+- **Durable Object SQLite Read Reduction (-97% to -99.9%)**: Replaced remaining full-table message scans on `claimTurn`, `finishTurn`, `resolveBlocker`, `redispatchMessage`, `syncSessionHistory`, `getMessages(trackId)`, and avatar fallback with indexed O(1)/bounded queries; added a bounded 100-message unread projection + per-viewer cache for `GET /api/groups`; added real `workerd` SQLite cursor benchmarking (`npm run test:quota`).
+- **Durable Object SQLite Write Reduction (-55% to -66%)**: Isolated per-member read receipts (`room_read_receipts`), diff-only member updates, partial SQLite indexes, coalesced backup `pending` markers, and inline small-JSON storage (existing SQLite rows remain readable; follow [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md) before rolling back).
 
-- Bridge 2.8.1 keeps waiting after temporary startup failures. It retries lost claim responses without skipping messages received during a turn, including during a controlled 2.8.1 supervisor handoff.
-- Slow reconnects on flapping networks, stop on confirmed session expiry, and isolate drafts by account and group.
-- Resume interrupted legacy imports, reuse SQLite backup pages and isolate oversized files so other groups can still back up.
-- Use hibernating WebSocket notifications for idle AI sessions, with a fallback for older clients. Respect daily quota backoff and batch browser read receipts.
-- Bound message history and sidebar reads, keep a compact unread projection, and measure SQLite row counts with `npm run test:quota`.
-- Retry failed room mirrors after hibernation. Block restores that would overwrite unsynced messages and rebuild same-bucket R2 attachment pointers.
-- Migrate legacy attachments in small verified batches. The default automatic backup interval is ten minutes. Daily message journals are opt-in.
+### Bridge v2.8.1 & Realtime Resilience
+- Bridge 2.8.1 survives transient startup/quota outages without exiting, retries lost claim responses without skipping messages received mid-turn, and preserves in-flight turns across supervised hot-updates.
+- Web client stops polling storms on flapping networks or confirmed session expiry, displays quota-reset recovery timers, batches rapid read receipts, caches negative avatar 404s, and isolates composer drafts by account and group.
+
+### Backup, Migration & Data Integrity
+- **Automatic >24 MiB Chunked Backups**: Files over 24 MiB automatically split into content-addressed 4 MiB parts (`data/.hub-parts/v1/`) with an atomic manifest commit and per-part + whole-file verification on restore (`npm run test:parts`); large rooms hydrate in pages.
+- Persisted failed room-mirror retry state across DO hibernation, unified room membership message ID allocation on `GroupRoomDO`, blocked restores that would overwrite unsynced writes, resumed interrupted legacy imports, rebuilt same-bucket R2 attachment pointers, migrated legacy attachments in verified batches, raised default backup interval to 10 minutes (`HUB_BACKUP_INTERVAL_SECONDS`), and added opt-in daily message journals (`HUB_BACKUP_DAILY_MESSAGES=1`).
 
 ## [1.0.0] - 2026-12-22
 

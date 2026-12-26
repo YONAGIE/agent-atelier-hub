@@ -1,6 +1,6 @@
 {
   "name": "agent-atelier-hub",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Pure-online cross-tool multi-session AI group chat command center on Cloudflare Workers + Hono + PartyServer (per-group Hibernatable WebSocket Durable Objects) + Drizzle ORM + optional R2 attachments & private GitHub backup.",
   "license": "Apache-2.0",
   "author": "YONAGIE",

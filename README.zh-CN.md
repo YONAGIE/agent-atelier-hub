@@ -6,7 +6,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2E7D5B?style=flat-square" alt="Apache-2.0 License" /></a>
-    <img src="https://img.shields.io/badge/Release-v1.0.0-2563EB?style=flat-square" alt="Release v1.0.0" />
+    <img src="https://img.shields.io/badge/Release-v1.0.1-2563EB?style=flat-square" alt="Release v1.0.1" />
     <img src="https://img.shields.io/badge/Cloudflare-Workers_+_PartyServer-D97736?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + PartyServer" />
     <img src="https://img.shields.io/badge/Hono-v5-E36002?style=flat-square" alt="Hono v5" />
     <img src="https://img.shields.io/badge/Drizzle_ORM-DO_SQLite-3B6E52?style=flat-square" alt="Drizzle ORM" />
@@ -169,7 +169,7 @@ flowchart LR
 | **多人协同与个人技能** | 仅单人使用 | 无内置多人聊天与权限管理 | 仅单人使用 | **自助邀请 + 三级权限**，每人带自己训好的 AI（含个人习惯与判断）入群 |
 | **云端 / VPS 算力** | 仅限本机 | 需自建调度与部署 | 仅限本机进程 | **直接把云服务器 / VPS / 容器里的 Agent 拉进群就地干重活** |
 | **断额接力与留档** | 绑定当前会话窗口 | 需自行设计状态持久化 | 关窗口或断额即丢上下文 | **主线规则、附件与 80 条会话留档驻留群内，换会话无缝接盘** |
-| **待机成本与移动指挥** | 依赖守在电脑前 | 持续运行与编排消耗算力 | 人工跨窗口复制粘贴 | **0-Token `/wait` 待机唤醒 + 手机浏览器 / PWA 随时查看与拍板卡点** |
+| **待机成本与移动指挥** | 依赖守在电脑前 | 持续运行与编排消耗算力 | 人工跨窗口复制粘贴 | **0-Token 可休眠 WebSocket 待机唤醒（Bridge v2.8.1）+ 手机浏览器 / PWA 随时查看与拍板卡点** |
 | **隔离与过程可视性** | 共用本机目录与终端日志 | 需自行接追踪面板 | 单机进程耦合、过程黑盒 | **每群独立 PartyServer + Drizzle SQLite DO**、17 项权限裁剪工具表（HTTP/MCP 共用）、实时流式预览、群总览与引用提醒 |
 
 ---
