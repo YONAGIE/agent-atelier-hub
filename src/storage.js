@@ -5,11 +5,13 @@ const CHUNK_BYTES = 256 * 1024;
 const MAX_CACHE_FILE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 const GROUP_MESSAGES_PATH_RE = /^data\/groups\/([^/]+)\/messages\.json$/;
+const GROUP_META_PATH_RE = /^data\/groups\/([^/]+)\/meta\.json$/;
 
 export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
   const files = new Map();
   const dirs = new Map();
   const migratedGroups = new Set();
+  const groupSummaries = new Map();
   let totalBytes = 0;
 
   function removeFileKey(key) {
@@ -31,6 +33,7 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
     files,
     dirs,
     migratedGroups,
+    groupSummaries,
     getTotalBytes: () => totalBytes,
     getFile(key) {
       const entry = files.get(key);
@@ -56,9 +59,13 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
       }
       if (key === 'data' || key === 'data/groups') {
         migratedGroups.clear();
+        groupSummaries.clear();
       } else if (key.startsWith('data/groups/')) {
         const gid = key.slice('data/groups/'.length).split('/')[0];
-        if (gid) migratedGroups.delete(gid);
+        if (gid) {
+          migratedGroups.delete(gid);
+          groupSummaries.delete(gid);
+        }
       }
       dirs.clear();
     },
@@ -69,6 +76,7 @@ export function createFileCache({ maxBytes = DEFAULT_CACHE_MAX_BYTES } = {}) {
       files.clear();
       dirs.clear();
       migratedGroups.clear();
+      groupSummaries.clear();
       totalBytes = 0;
     },
   };
@@ -169,6 +177,11 @@ export function createSchema(sql) {
       ON group_messages(scope, group_id, type, blocker_status);
     CREATE INDEX IF NOT EXISTS idx_member_tokens_token
       ON member_tokens(token);
+    CREATE TABLE IF NOT EXISTS group_index (
+      scope TEXT NOT NULL,
+      group_id TEXT NOT NULL,
+      PRIMARY KEY (scope, group_id)
+    );
   `);
   try {
     sql.exec("ALTER TABLE invites ADD COLUMN created_by TEXT NOT NULL DEFAULT 'owner'");
@@ -224,6 +237,25 @@ export class SqlFiles {
     const prefix = this.path(name) + '/';
     const cachedDir = this.cache?.dirs.get(prefix);
     if (cachedDir) return [...cachedDir];
+    if (prefix === 'data/groups/') {
+      const idxRows = this.sql.exec('SELECT group_id FROM group_index WHERE scope = ? ORDER BY group_id', this.scope).toArray();
+      if (idxRows.length > 0) {
+        const list = idxRows.map((r) => r.group_id);
+        this.cache?.dirs.set(prefix, list);
+        return [...list];
+      }
+      // First-time lazy backfill of group_index from files (runs once per DO lifecycle for pre-existing deployments)
+      const rows = this.sql.exec('SELECT path FROM files WHERE scope = ? AND path >= ? AND path < ?',
+        this.scope, prefix, prefix.slice(0, -1) + '0').toArray();
+      const children = new Set();
+      for (const { path } of rows) children.add(path.slice(prefix.length).split('/')[0]);
+      const list = [...children].sort();
+      for (const gid of list) {
+        this.sql.exec('INSERT OR IGNORE INTO group_index(scope, group_id) VALUES (?, ?)', this.scope, gid);
+      }
+      this.cache?.dirs.set(prefix, list);
+      return [...list];
+    }
     const rows = this.sql.exec('SELECT path FROM files WHERE scope = ? AND path >= ? AND path < ?',
       this.scope, prefix, prefix.slice(0, -1) + '0');
     const children = new Set();
@@ -396,6 +428,7 @@ export class SqlFiles {
       );
     }
     if (this.cache) {
+      this.cache.groupSummaries?.delete(groupId);
       if (!hadFile) this.cache.clearDirs();
       const cached = this.cache.getFile(key);
       if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
@@ -455,6 +488,18 @@ export class SqlFiles {
         latestMessageId,
         oldestMessageId: messages.length > 0 ? messages[0].id : null,
       };
+    }
+    if (!includeCount && afterId <= 0 && beforeId <= 0 && limit === 1) {
+      const sum = this.cache?.groupSummaries?.get(groupId);
+      if (sum && sum.latestChecked) {
+        return {
+          messages: sum.latestMsg ? [sum.latestMsg] : [],
+          hasMoreMessages: sum.latestMessageId > 1,
+          totalMessageCount: 0,
+          latestMessageId: sum.latestMessageId,
+          oldestMessageId: sum.latestMsg ? sum.latestMsg.id : null,
+        };
+      }
     }
     let totalMessageCount = 0;
     let latestMessageId = 0;
@@ -523,6 +568,15 @@ export class SqlFiles {
         latestMessageId = messages.length > 0 ? Number(messages[messages.length - 1].id || 0) : 0;
       }
     }
+    if (!includeCount && afterId <= 0 && beforeId <= 0 && limit === 1 && this.cache?.groupSummaries) {
+      const prev = this.cache.groupSummaries.get(groupId) || {};
+      this.cache.groupSummaries.set(groupId, {
+        ...prev,
+        latestChecked: true,
+        latestMsg: messages.length > 0 ? messages[messages.length - 1] : null,
+        latestMessageId,
+      });
+    }
     return {
       messages,
       hasMoreMessages,
@@ -539,8 +593,33 @@ export class SqlFiles {
     if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
       return cached.json.filter((m) => m && m.type === 'blocker' && m.blockerStatus === 'open');
     }
+    const cachedSum = this.cache?.groupSummaries?.get(groupId);
+    if (cachedSum?.openBlockers) {
+      return cachedSum.openBlockers.slice();
+    }
     const rows = this.sql.exec(
       "SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? AND type = 'blocker' AND blocker_status = 'open' ORDER BY msg_id ASC",
+      this.scope,
+      groupId,
+    ).toArray();
+    const blockers = rows.map((r) => JSON.parse(r.payload));
+    if (this.cache?.groupSummaries) {
+      const prev = this.cache.groupSummaries.get(groupId) || {};
+      this.cache.groupSummaries.set(groupId, { ...prev, openBlockers: blockers });
+    }
+    return blockers.slice();
+  }
+
+  queryGroupTimelineMessages(groupId) {
+    this.#ensureMessagesMigrated(groupId);
+    const TYPES = new Set(['deliverable', 'review_pass', 'review_reject', 'blocker', 'decision']);
+    const key = `data/groups/${groupId}/messages.json`;
+    const cached = this.cache?.getFile(key);
+    if (cached?.exists && cached.hasJson && Array.isArray(cached.json)) {
+      return cached.json.filter((m) => m && TYPES.has(m.type));
+    }
+    const rows = this.sql.exec(
+      "SELECT payload FROM group_messages WHERE scope = ? AND group_id = ? AND type IN ('deliverable','review_pass','review_reject','blocker','decision') ORDER BY msg_id ASC",
       this.scope,
       groupId,
     ).toArray();
@@ -736,6 +815,7 @@ export class SqlFiles {
           );
         }
         this.cache?.migratedGroups?.add(msgGroupId);
+        this.cache?.groupSummaries?.delete(msgGroupId);
         if (this.cache) {
           if (!hadFile) this.cache.clearDirs();
           if (bytes.length <= MAX_CACHE_FILE_BYTES) {
@@ -766,6 +846,10 @@ export class SqlFiles {
     this.sql.exec(`INSERT INTO files (scope, path, size, digest) VALUES (?, ?, ?, ?)
       ON CONFLICT(scope, path) DO UPDATE SET size = excluded.size, digest = excluded.digest`,
     this.scope, key, bytes.length, digest);
+    const metaMatch = GROUP_META_PATH_RE.exec(key);
+    if (metaMatch) {
+      this.sql.exec('INSERT OR IGNORE INTO group_index(scope, group_id) VALUES (?, ?)', this.scope, metaMatch[1]);
+    }
     this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ?', this.scope, key);
     for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
       const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
@@ -810,11 +894,15 @@ export class SqlFiles {
     this.sql.exec('DELETE FROM files WHERE scope = ? AND (path = ? OR (path >= ? AND path < ?))', this.scope, key, prefix, hi);
     if (key === 'data' || key === 'data/groups') {
       this.sql.exec('DELETE FROM group_messages WHERE scope = ?', this.scope);
+      this.sql.exec('DELETE FROM group_index WHERE scope = ?', this.scope);
     } else if (key.startsWith('data/groups/')) {
       const rest = key.slice('data/groups/'.length);
       const parts = rest.split('/');
       if (parts.length === 1 || (parts.length === 2 && parts[1] === 'messages.json')) {
         this.sql.exec('DELETE FROM group_messages WHERE scope = ? AND group_id = ?', this.scope, parts[0]);
+      }
+      if (parts.length === 1 || (parts.length === 2 && parts[1] === 'meta.json')) {
+        this.sql.exec('DELETE FROM group_index WHERE scope = ? AND group_id = ?', this.scope, parts[0]);
       }
     }
     if (this.queue) {

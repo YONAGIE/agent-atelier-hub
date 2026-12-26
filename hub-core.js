@@ -171,6 +171,16 @@ function createHub({
     return all.filter((m) => m.type === 'blocker' && m.blockerStatus === 'open');
   }
 
+  function getGroupTimelineMessages(groupId) {
+    if (typeof fs.queryGroupTimelineMessages === 'function') {
+      return fs.queryGroupTimelineMessages(groupId);
+    }
+    const TYPES = new Set(['deliverable', 'review_pass', 'review_reject', 'blocker', 'decision']);
+    const raw = readJsonRO(messagesPath(groupId), []);
+    const all = Array.isArray(raw) ? raw : [];
+    return all.filter((m) => m && TYPES.has(m.type));
+  }
+
   function getGroupRecentBlockersBefore(groupId, afterId, windowSize = 120) {
     if (typeof fs.queryGroupRecentBlockersBefore === 'function') {
       return fs.queryGroupRecentBlockersBefore(groupId, afterId, windowSize);
@@ -2750,6 +2760,7 @@ function createHub({
     getGroupReadOnly,
     getGroupMessagesPage,
     getGroupOpenBlockers,
+    getGroupTimelineMessages,
     getGroupRecentBlockersBefore,
     getGroupOwnerAccountId,
     isGroupOwnerAccount,

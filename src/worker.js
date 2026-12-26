@@ -187,6 +187,7 @@ export class HubRoomDO extends DurableObject {
             this.ctx.storage.transactionSync(() => {
               this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
               this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
+              this.sql.exec("DELETE FROM group_index WHERE scope = 'incoming'");
               this.sql.exec('DELETE FROM restore_files');
               this.setMeta('manifest', false);
               this.setMeta('restoring', false);
@@ -210,6 +211,7 @@ export class HubRoomDO extends DurableObject {
               this.sql.exec("DELETE FROM files WHERE scope = 'live'");
               this.sql.exec("DELETE FROM chunks WHERE scope = 'live'");
               this.sql.exec("DELETE FROM group_messages WHERE scope = 'live'");
+              this.sql.exec("DELETE FROM group_index WHERE scope = 'live'");
               this.invalidateLiveCache();
             }
             this.setMeta('ready', true);
@@ -254,11 +256,14 @@ export class HubRoomDO extends DurableObject {
       this.ctx.storage.transactionSync(() => {
         this.sql.exec("DELETE FROM files WHERE scope = 'live'");
         this.sql.exec("DELETE FROM group_messages WHERE scope = 'live'");
+        this.sql.exec("DELETE FROM group_index WHERE scope = 'live'");
         this.sql.exec("INSERT INTO files SELECT 'live', path, size, digest FROM files WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO chunks SELECT 'live', path, part, bytes FROM chunks WHERE scope = 'incoming'");
         this.sql.exec("INSERT INTO group_messages SELECT 'live', group_id, msg_id, type, blocker_status, track_id, member_id, payload FROM group_messages WHERE scope = 'incoming'");
+        this.sql.exec("INSERT INTO group_index SELECT 'live', group_id FROM group_index WHERE scope = 'incoming'");
         this.sql.exec("DELETE FROM files WHERE scope = 'incoming'");
         this.sql.exec("DELETE FROM group_messages WHERE scope = 'incoming'");
+        this.sql.exec("DELETE FROM group_index WHERE scope = 'incoming'");
         this.setMeta('ready', true);
         this.setMeta('emptyRemote', false);
         this.setMeta('manifest', false);

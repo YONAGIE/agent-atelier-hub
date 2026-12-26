@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { and, asc, desc, eq, gt, lt, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lt, lte, sql } from 'drizzle-orm';
 import {
   roomAttachmentChunks,
   roomAttachments,
@@ -326,8 +326,9 @@ export class DrizzleRoomFs {
       return Boolean(row);
     }
     if (r.kind === 'attachment') {
-      const names = this.#ensureAttachmentNamesCached();
-      if (names) return names.has(r.storedName);
+      if (this.cache?.attachmentNames !== undefined) {
+        return this.cache.attachmentNames.has(r.storedName);
+      }
       return Boolean(
         this.db
           .select({ s: roomAttachments.storedName })
@@ -380,7 +381,7 @@ export class DrizzleRoomFs {
       str = this.#readMembersJson();
     } else if (r.kind === 'messages') {
       if (this.#getMetaRow('meta') === null) throw new Error('存储文件不存在');
-      if (this.#ensureMessagesCached()) {
+      if (this.cache?.messagesLoaded) {
         str = JSON.stringify(this.cache.messages) + '\n';
       } else {
         const rows = this.db
@@ -388,6 +389,9 @@ export class DrizzleRoomFs {
           .from(roomMessages)
           .orderBy(asc(roomMessages.msgId))
           .all();
+        if (this.cache && !this.cache.messagesOverBudget) {
+          this.cache.setMessagesFromRows(rows);
+        }
         str = '[' + rows.map((x) => x.payload).join(',') + ']\n';
       }
     } else if (r.kind === 'session') {
@@ -439,11 +443,20 @@ export class DrizzleRoomFs {
   readJsonReadOnly(name, fallback) {
     try {
       const r = this.#parseRoute(name);
-      if (r.kind === 'messages' && this.cache && !this.cache.messagesOverBudget) {
+      if (r.kind === 'messages') {
         if (this.#getMetaRow('meta') === null) return fallback;
-        if (this.#ensureMessagesCached()) {
+        if (this.cache?.messagesLoaded) {
           return this.cache.messages.slice();
         }
+        const rows = this.db
+          .select({ payload: roomMessages.payload })
+          .from(roomMessages)
+          .orderBy(asc(roomMessages.msgId))
+          .all();
+        if (this.cache && !this.cache.messagesOverBudget && this.cache.setMessagesFromRows(rows)) {
+          return this.cache.messages.slice();
+        }
+        return rows.map((x) => JSON.parse(x.payload));
       }
       const raw = this.readFileSync(name, 'utf8');
       if (!raw || !raw.trim()) return fallback;
@@ -789,6 +802,26 @@ export class DrizzleRoomFs {
       .select({ payload: roomMessages.payload })
       .from(roomMessages)
       .where(and(eq(roomMessages.type, 'blocker'), eq(roomMessages.blockerStatus, 'open')))
+      .orderBy(asc(roomMessages.msgId))
+      .all();
+    return rows.map((r) => JSON.parse(r.payload));
+  }
+
+  /**
+   * Indexed timeline-only query for `buildGroupOverview`: reads ONLY deliverable/review/blocker/decision
+   * rows via `idx_room_messages_blockers` instead of full-scanning thousands of chat messages.
+   */
+  queryGroupTimelineMessages(groupId) {
+    if (groupId !== this.groupId) return [];
+    const TYPES = ['deliverable', 'review_pass', 'review_reject', 'blocker', 'decision'];
+    if (this.cache?.messagesLoaded) {
+      const set = new Set(TYPES);
+      return this.cache.messages.filter((m) => m && set.has(m.type));
+    }
+    const rows = this.db
+      .select({ payload: roomMessages.payload })
+      .from(roomMessages)
+      .where(inArray(roomMessages.type, TYPES))
       .orderBy(asc(roomMessages.msgId))
       .all();
     return rows.map((r) => JSON.parse(r.payload));

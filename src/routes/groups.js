@@ -294,7 +294,9 @@ export function createGroupRoutes() {
       const afterId = Number(searchParams.get('afterId') || 0);
       const beforeId = Number(searchParams.get('beforeId') || 0);
       const lite = searchParams.get('lite') === '1';
-      const useIndexedPage = lite && typeof hub.getGroupCoreReadOnly === 'function' && typeof hub.getGroupMessagesPage === 'function';
+      const useIndexedPage = (lite || rawLimit > 0 || afterId > 0 || beforeId > 0)
+        && typeof hub.getGroupCoreReadOnly === 'function'
+        && typeof hub.getGroupMessagesPage === 'function';
       const group = useIndexedPage
         ? hub.getGroupCoreReadOnly(groupId)
         : (hub.getGroupReadOnly ? hub.getGroupReadOnly(groupId) : hub.getGroup(groupId));
@@ -309,18 +311,36 @@ export function createGroupRoutes() {
       let totalMessageCount = 0;
       let latestMessageId = 0;
       let oldestMessageId = null;
+      let overviewGroup = group;
 
       if (useIndexedPage) {
-        const page = hub.getGroupMessagesPage(groupId, { limit: rawLimit, afterId, beforeId });
+        const hasMatCount = Boolean(group.state?.messageStats && Number.isSafeInteger(group.state.messageStats.messageCount));
+        const page = hub.getGroupMessagesPage(groupId, {
+          limit: rawLimit,
+          afterId,
+          beforeId,
+          includeCount: !hasMatCount,
+        });
         openBlockers = hub.getGroupOpenBlockers(groupId);
         messagesOut = page.messages;
         hasMoreMessages = page.hasMoreMessages;
-        totalMessageCount = page.totalMessageCount;
-        latestMessageId = page.latestMessageId;
+        totalMessageCount = hasMatCount
+          ? Math.max(Number(group.state.messageStats.messageCount || 0), page.messages.length)
+          : page.totalMessageCount;
+        latestMessageId = Math.max(
+          Number(page.latestMessageId || 0),
+          Number(group.state?.messageStats?.latestMessageId || 0),
+        );
         oldestMessageId = page.oldestMessageId;
         if (afterId > 0) {
           incremental = true;
           updatedBlockers = hub.getGroupRecentBlockersBefore(groupId, afterId, 120);
+        }
+        if (!lite) {
+          const timelineMsgs = typeof hub.getGroupTimelineMessages === 'function'
+            ? hub.getGroupTimelineMessages(groupId)
+            : openBlockers;
+          overviewGroup = { ...group, messages: timelineMsgs };
         }
       } else {
         const allMessages = group.messages || [];
@@ -359,7 +379,7 @@ export function createGroupRoutes() {
         state: hub.publicState(group.state),
         members: liveMembers,
         openBlockers,
-        ...(lite ? {} : { overview: hub.buildGroupOverview(group, liveMembers) }),
+        ...(lite ? {} : { overview: hub.buildGroupOverview(overviewGroup, liveMembers) }),
         bridgeMeta: service.getGroupBridgeSummary ? service.getGroupBridgeSummary(groupId, liveMembers) : null,
         liveActivities: service.listLiveActivities ? service.listLiveActivities(groupId) : [],
         viewer: {
