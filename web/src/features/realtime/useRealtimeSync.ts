@@ -7,7 +7,7 @@ import { useHubStore } from '@/store/useHubStore';
 import { mergePushedMessages } from '../messages/messageMerge';
 import {
   BACKGROUND_GRACE_MS, HEALTHY_POLL_MS, INITIAL_RETRY_MS, nextRetryMs,
-  changesDirectory, hasMessageGap, patchInactiveSummary,
+  changesDirectory, createStreamBackoff, hasMessageGap, patchInactiveSummary,
 } from './policy';
 
 export interface UseRealtimeSyncParams {
@@ -22,6 +22,7 @@ export interface UseRealtimeSyncParams {
   mainStageRef: React.RefObject<HTMLElement | null>;
   loadGroups: () => Promise<GroupSummary[]>;
   invalidateRestoredGroups: () => void;
+  onSessionEnded: () => void;
   loadGroupDetail: (
     groupId: string,
     opts?: { silent?: boolean; skipInvites?: boolean; forceFull?: boolean; isSwitch?: boolean },
@@ -46,6 +47,7 @@ export function useRealtimeSync({
   mainStageRef,
   loadGroups,
   invalidateRestoredGroups,
+  onSessionEnded,
   loadGroupDetail,
   applyPushedMessagesToActiveGroup,
   mutateGroupsCache,
@@ -90,7 +92,7 @@ export function useRealtimeSync({
     let debounceTimer: number | null = null;
     let pollTimer: number | null = null;
     let hiddenTimer: number | null = null;
-    let backoffMs = INITIAL_RETRY_MS;
+    const reconnectBackoff = createStreamBackoff();
     let pollDelay = INITIAL_RETRY_MS;
     let needsCatchup = false;
     let sessionExpired = false;
@@ -101,10 +103,11 @@ export function useRealtimeSync({
     let detailBusy = false;
     let groupsBusy = false;
     let lastGroupsAt = Date.now();
+    let lastFallbackAt = Number.NEGATIVE_INFINITY;
 
     const flushRefresh = () => {
       debounceTimer = null;
-      if (closed || document.hidden || !navigator.onLine || useHubStore.getState().quotaResetAt) return;
+      if (closed || sessionExpired || document.hidden || !navigator.onLine || useHubStore.getState().quotaResetAt) return;
 
       const curId = activeGroupIdRef.current;
       if (pendingDetail && !detailBusy && curId) {
@@ -341,29 +344,44 @@ export function useRealtimeSync({
           detail: Boolean(activeGroupIdRef.current) && now - lastDetailAtRef.current >= delay,
           groups: now - lastGroupsAt >= delay,
         });
-        if (!connected()) pollDelay = nextRetryMs(pollDelay);
+        if (!connected()) {
+          lastFallbackAt = now;
+          pollDelay = nextRetryMs(pollDelay);
+        }
         armPoll();
       }, connected() ? HEALTHY_POLL_MS : pollDelay);
     };
 
     const onStreamConnected = (transport: 'ws' | 'sse') => {
-      backoffMs = INITIAL_RETRY_MS;
-      pollDelay = INITIAL_RETRY_MS;
+      reconnectBackoff.opened();
       useHubStore.getState().setSseStatus('connected');
       useHubStore.getState().setRealtimeTransport(transport);
       if (needsCatchup) {
         needsCatchup = false;
-        scheduleRefresh({ detail: true, groups: true });
+        // The fallback poll and the successful retry can land together.
+        // Reuse the poll when it has just refreshed the same snapshot.
+        const now = Date.now();
+        const recentlyPolled = now - lastFallbackAt < 1_000;
+        scheduleRefresh({
+          detail: Boolean(activeGroupIdRef.current) && (!recentlyPolled || lastDetailAtRef.current < lastFallbackAt),
+          groups: !recentlyPolled || lastGroupsAt < lastFallbackAt,
+        });
+        lastFallbackAt = Number.NEGATIVE_INFINITY;
       }
       stopPoll();
       armPoll();
     };
 
     const onStreamLost = () => {
-      if (!needsCatchup) stopPoll();
+      const delay = reconnectBackoff.failed();
+      if (!needsCatchup) {
+        stopPoll();
+        pollDelay = delay;
+      }
       needsCatchup = true;
       useHubStore.getState().setRealtimeTransport('none');
       armPoll();
+      return delay;
     };
 
     const closeStream = () => {
@@ -398,13 +416,12 @@ export function useRealtimeSync({
       }
     };
 
-    const scheduleReconnect = () => {
-      if (closed || document.hidden || reconnectTimer !== null) return;
+    const scheduleReconnect = (delay: number) => {
+      if (closed || sessionExpired || document.hidden || reconnectTimer !== null) return;
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
         connect();
-      }, backoffMs);
-      backoffMs = nextRetryMs(backoffMs);
+      }, delay);
     };
 
     const connectSse = () => {
@@ -421,17 +438,17 @@ export function useRealtimeSync({
           if (es !== nextEs) return;
           nextEs.close();
           es = null;
-          onStreamLost();
+          const delay = onStreamLost();
           useHubStore
             .getState()
             .setSseStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'reconnecting');
-          scheduleReconnect();
+          scheduleReconnect(delay);
         };
         es = nextEs;
       } catch {
-        onStreamLost();
+        const delay = onStreamLost();
         useHubStore.getState().setSseStatus('reconnecting');
-        scheduleReconnect();
+        scheduleReconnect(delay);
       }
     };
 
@@ -498,12 +515,11 @@ export function useRealtimeSync({
           wsOpened = false;
           if (ev.code === 4001) {
             sessionExpired = true;
-            stopPoll();
-            useHubStore.getState().setSseStatus('offline');
-            useHubStore.getState().setRealtimeTransport('none');
+            closeStream();
+            onSessionEnded();
             return;
           }
-          onStreamLost();
+          const delay = onStreamLost();
           if (!wasOpen) {
             wsConsecutiveOpenFails += 1;
             if (wsConsecutiveOpenFails >= 2) {
@@ -515,7 +531,7 @@ export function useRealtimeSync({
           useHubStore
             .getState()
             .setSseStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'reconnecting');
-          scheduleReconnect();
+          scheduleReconnect(delay);
         };
       } catch {
         ws = null;
@@ -543,8 +559,8 @@ export function useRealtimeSync({
     };
 
     reconnectSseRef.current = () => {
-      sessionExpired = false;
-      backoffMs = INITIAL_RETRY_MS;
+      if (sessionExpired) return;
+      reconnectBackoff.reset();
       pollDelay = INITIAL_RETRY_MS;
       wsConsecutiveOpenFails = 0;
       needsCatchup = true;
@@ -621,6 +637,7 @@ export function useRealtimeSync({
     lastDetailAtRef,
     loadGroups,
     invalidateRestoredGroups,
+    onSessionEnded,
     loadGroupDetail,
     applyPushedMessagesToActiveGroup,
     mutateGroupsCache,
@@ -640,7 +657,8 @@ export function useRealtimeSync({
     let pongTimer: number | null = null;
     let reconnectTimer: number | null = null;
     let hiddenTimer: number | null = null;
-    let backoffMs = INITIAL_RETRY_MS;
+    const roomBackoff = createStreamBackoff();
+    let roomRevoked = false;
 
     const clearTimers = () => {
       if (pingTimer !== null) {
@@ -676,7 +694,7 @@ export function useRealtimeSync({
     };
 
     const connectRoom = () => {
-      if (closed || document.hidden || roomWs || reconnectTimer !== null) return;
+      if (closed || roomRevoked || document.hidden || roomWs || reconnectTimer !== null) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         useHubStore.getState().setRoomWsStatus('disconnected');
         return;
@@ -690,7 +708,7 @@ export function useRealtimeSync({
 
         nextWs.onopen = () => {
           if (roomWs !== nextWs) return;
-          backoffMs = INITIAL_RETRY_MS;
+          roomBackoff.opened();
           useHubStore.getState().setRoomWsStatus('connected');
           clearTimers();
           pingTimer = window.setInterval(() => {
@@ -734,12 +752,14 @@ export function useRealtimeSync({
           clearTimers();
           roomWs = null;
           useHubStore.getState().setRoomWsStatus('disconnected');
-          if (closed || document.hidden || ev.code === 4001 || ev.code === 4004) return;
+          // A room can be removed independently of the account. Do not let a
+          // focus/online event reopen it or evict the session in other rooms.
+          roomRevoked = ev.code === 4001 || ev.code === 4004;
+          if (closed || document.hidden || roomRevoked) return;
           reconnectTimer = window.setTimeout(() => {
             reconnectTimer = null;
             connectRoom();
-          }, backoffMs);
-          backoffMs = nextRetryMs(backoffMs);
+          }, roomBackoff.failed());
         };
       } catch {
         roomWs = null;

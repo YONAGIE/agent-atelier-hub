@@ -375,24 +375,54 @@ export class HubRoomDO extends DurableObject {
   }
 
   async flush() {
-    const rows = this.sql.exec(`SELECT pending.path, pending.digest, pending.deleted, COALESCE(files.size, 0) AS size, files.path AS live_path
+    // FIFO by first enqueue. UPSERT preserves rowid, so a busy file cannot
+    // starve and SQLite can stop after 13 entries without sorting the backlog.
+    const previous = this.meta('backupOversize') || [];
+    const held = previous.filter(({ path, digest }) =>
+      first(this.sql, 'SELECT 1 FROM pending WHERE path=? AND digest=? AND deleted=0', path, digest));
+    const prefixFor = path => /^data\/groups\/[^/]+\//.exec(path)?.[0] || path;
+    const blocked = new Set(held.map(item => prefixFor(item.path)));
+    const warning = () => `有 ${held.length} 个备份文件超过 24 MiB，已保留对应待传数据并暂停这些群的备份。请检查同步状态并分片后重试。`;
+    if (held.length !== previous.length) {
+      this.setMeta('backupOversize', held);
+      this.setMeta('lastError', held.length ? warning() : null);
+    }
+    const rows = [];
+    const cursor = this.sql.exec(`SELECT pending.path, pending.digest, pending.deleted, COALESCE(files.size, 0) AS size, files.path AS live_path
       FROM pending
       LEFT JOIN files ON files.path = pending.path AND files.scope = 'live'
-      ORDER BY queued_at, pending.path LIMIT 13`).toArray();
+      ORDER BY pending.rowid LIMIT ?`, blocked.size ? -1 : 13);
+    for (const row of cursor) {
+      if (!blocked.has(prefixFor(row.path))) rows.push(row);
+      if (rows.length === 13) break;
+    }
+    if (!rows.length && held.length) return { error: warning(), changed: 0, paused: held.length };
     if (!rows.length) return { changed: 0, uploaded: 0, deleted: 0 };
     try {
       let total = 0;
       const batch = [];
+      const payload = [];
+      const live = new SqlFiles(this.sql, 'live', true, this.liveCache);
       for (const row of rows.slice(0, 12)) {
         if (batch.length && total + row.size > PUSH_BYTES) break;
+        let bytes;
+        try {
+          bytes = (row.deleted || !row.live_path) ? null : live.readBackupFile(row.path, PUSH_BYTES);
+          if (bytes?.length > PUSH_BYTES) throw Object.assign(Error('文件过大'), { code: 'backup_oversize' });
+        } catch (error) {
+          if (error.code !== 'backup_oversize') throw error;
+          // Keep the entire affected group on its last good remote snapshot.
+          held.push({ path: row.path, digest: row.digest });
+          this.setMeta('backupOversize', held);
+          this.setMeta('lastError', warning());
+          await this.alarmAfter(1500);
+          return { error: warning(), changed: 0, paused: held.length };
+        }
+        if (batch.length && total + (bytes?.length || 0) > PUSH_BYTES) break;
         batch.push(row);
-        total += row.size;
+        payload.push({ path: row.path, bytes });
+        total += bytes?.length || 0;
       }
-      const live = new SqlFiles(this.sql, 'live', true, this.liveCache);
-      const payload = batch.map((row) => ({
-        path: row.path,
-        bytes: (row.deleted || !row.live_path) ? null : live.readFileSync(row.path),
-      }));
       const result = await this.syncProvider.pushFiles(payload);
       this.ctx.storage.transactionSync(() => {
         // A file can change while the remote storage provider is committing the previous version.
@@ -405,7 +435,7 @@ export class HubRoomDO extends DurableObject {
           }
         }
         this.setMeta('lastSyncAt', new Date().toISOString());
-        this.setMeta('lastError', null);
+        this.setMeta('lastError', held.length ? warning() : null);
         const empty = !first(this.sql, "SELECT 1 FROM group_index WHERE scope='live' LIMIT 1");
         if (this.meta('emptyRemote') !== empty) this.setMeta('emptyRemote', empty);
       });
@@ -1393,7 +1423,7 @@ export class HubRoomDO extends DurableObject {
     const metaJson = live.readFileSync(`${prefix}/meta.json`, 'utf8');
     const stateJson = live.existsSync(`${prefix}/state.json`) ? live.readFileSync(`${prefix}/state.json`, 'utf8') : null;
     const membersJson = live.existsSync(`${prefix}/members.json`) ? live.readFileSync(`${prefix}/members.json`, 'utf8') : '[]\n';
-    const messages = live.queryGroupMessagesPage(groupId, {}).messages;
+    const messages = live.queryGroupMessagesPage(groupId, { includeCount: false }).messages;
 
     const sessions = {};
     for (const fileName of live.readdirSync(`${prefix}/sessions`)) {

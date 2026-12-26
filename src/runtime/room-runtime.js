@@ -320,18 +320,9 @@ export class WaiterHub {
       const openBlockers = hub.getGroupOpenBlockers ? hub.getGroupOpenBlockers(groupId) : [];
       const wakeAfter = isAgent ? hub.getWakeCutoff(coreGroup, memberId) : 0;
       const effectiveAfter = Math.max(cursor, wakeAfter);
-      const page = hub.getGroupMessagesPage
-        ? hub.getGroupMessagesPage(
-            groupId,
-            effectiveAfter > 0
-              ? { afterId: effectiveAfter, includeCount: false }
-              : { limit: 50, includeCount: false },
-          )
-        : { messages: coreGroup.messages || [], latestMessageId: Number(coreGroup.messages?.at(-1)?.id || 0) };
       const gForCtx = { ...coreGroup, messages: openBlockers };
       const agentContext = isAgent ? hub.getAgentContext(gForCtx, memberId) : null;
-      const available = page.messages || [];
-      const actionable = agentContext?.canStart === false ? [] : available.filter((m) => {
+      const eligible = (m) => {
         if (m.id <= effectiveAfter || (trackId && m.trackId && m.trackId !== trackId)) return false;
         if (isAgent) return hub.canClaimFromMessage(gForCtx, memberId, m);
         if (m.type === 'system') {
@@ -341,9 +332,28 @@ export class WaiterHub {
           return true;
         }
         return !memberId || m.memberId !== memberId;
-      });
+      };
       const statsLatest = Number(coreGroup.state?.messageStats?.latestMessageId || 0);
-      const latest = Math.max(cursor, statsLatest, Number(page.latestMessageId) || 0, Number(available.at(-1)?.id) || 0);
+      // An offline bridge can be thousands of messages behind. Stop at the
+      // first page with work and never acknowledge an unexamined next page.
+      const scanSize = isAgent && effectiveAfter > 0 && statsLatest - effectiveAfter > 128 ? 128 : 0;
+      let position = effectiveAfter;
+      let latest;
+      let actionable;
+      for (;;) {
+        const page = hub.getGroupMessagesPage
+          ? hub.getGroupMessagesPage(groupId, position > 0
+            ? { afterId: position, includeCount: false, scanSize }
+            : { limit: 50, includeCount: false })
+          : { messages: coreGroup.messages || [], latestMessageId: Number(coreGroup.messages?.at(-1)?.id || 0) };
+        const available = page.messages || [];
+        const end = Number(available.at(-1)?.id) || 0;
+        actionable = agentContext?.canStart === false ? [] : available.filter(eligible);
+        latest = Math.max(cursor, statsLatest, Number(page.latestMessageId) || 0, end);
+        if (!scanSize || !page.hasMoreMessages || end <= position || agentContext?.canStart === false) break;
+        if (actionable.length) { latest = end; break; }
+        position = end;
+      }
       return {
         revoked: false,
         hasNew: actionable.length > 0,

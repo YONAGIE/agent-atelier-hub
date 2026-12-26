@@ -387,6 +387,55 @@ test('Worker: daily journal round trip, failed upload retry, missing room invali
   assert.deepEqual(reader.hub().getGroupMessagesPage(groupId, {}).messages, expected);
 });
 
+test('Worker backup: oversized history stays pending without starving other rooms or retrying the same blob', async () => {
+  const { instance, remote } = await createBackupHarness();
+  const { global: writer } = instance(false);
+  writer.local = false;
+  await writer.run(h => h.createGroup({ id: 'huge', name: 'huge' }));
+  await writer.push();
+  const path = 'data/groups/huge/messages.json';
+  const good = remote.get(path);
+  for (let i = 0; i < 25; i++) {
+    await writer.mirrorGroupDelta('huge', { upsertedMessages: [
+      { id: i + 2, memberId: 'owner', type: 'chat', content: 'a'.repeat(1_020_000) },
+    ] });
+  }
+  await writer.run(h => h.createGroup({ id: 'other', name: 'other' }));
+  assert.equal((await writer.push()).paused, 1);
+  await writer.push();
+  assert.ok(remote.has('data/groups/other/messages.json'));
+  assert.deepEqual(remote.get(path), good);
+  assert.equal((await writer.push()).paused, 1);
+  assert.match((await writer.status()).lastError, /24 MiB/);
+  assert.ok((await writer.status()).pending > 0);
+  await writer.mirrorGroupDelta('huge', { fullMessagesJson: '[{"id":1,"content":"compact"}]' });
+  await writer.push();
+  assert.equal((await writer.status()).pending, 0);
+  assert.equal(JSON.parse(remote.get(path))[0].content, 'compact');
+});
+
+test('Worker backup: edited pages, sparse IDs and replacements keep the full snapshot exact', async () => {
+  const { instance, remote } = await createBackupHarness();
+  const { global: writer } = instance(false);
+  writer.local = false;
+  const path = 'data/groups/pages/messages.json';
+  await writer.run(h => h.createGroup({ id: 'pages', name: 'pages' }));
+  const messages = Array.from({ length: 520 }, (_, i) => ({ id: i+1, type: 'chat', content: '样例' + i }));
+  messages.push({ id: 99999999, type:'chat', content:'sparse' });
+  await writer.mirrorGroupDelta('pages', { fullMessagesJson: JSON.stringify(messages) });
+  await writer.push();
+  assert.deepEqual(JSON.parse(remote.get(path)), messages);
+  messages[5].content = 'edited';
+  messages[128].content = '边界';
+  messages.splice(520,0,{ id: 1000, type: 'chat', content: 'late' });
+  await writer.mirrorGroupDelta('pages', { upsertedMessages: [messages[5], messages[128], messages[520]] });
+  await writer.push();
+  assert.equal(remote.get(path).toString(), JSON.stringify(messages) + '\n');
+  await writer.mirrorGroupDelta('pages', { fullMessagesJson: JSON.stringify([messages[1], messages[510]]) });
+  await writer.push();
+  assert.deepEqual(JSON.parse(remote.get(path)), [messages[1], messages[510]]);
+});
+
 async function createRestoreFixture(bindings = {}) {
   const harness = await createBackupHarness();
   const { global, env } = harness.instance(true, bindings);

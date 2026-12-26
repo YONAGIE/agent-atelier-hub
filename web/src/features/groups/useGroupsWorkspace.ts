@@ -18,6 +18,7 @@ import type { PushToastFn } from '@/features/mentions/useMentionAlerts';
 import { createReadBatch } from './readBatch';
 
 const EMPTY_GROUPS: GroupSummary[] = [];
+const SESSION_CHANNEL = 'hub-session-events';
 
 export interface UseGroupsWorkspaceParams {
   invitePanelOpenRef: React.MutableRefObject<boolean>;
@@ -90,6 +91,59 @@ export function useGroupsWorkspace({
   const [receipts] = useState(() => createReadBatch(api.markRead));
   const invitesLoadedKeyRef = useRef('');
 
+  // Only a protected API's 401, a global session revocation, or a confirmed
+  // logout should end a session. Timeouts and room-only denials are recoverable.
+  const endSession = useCallback(() => {
+    const prev = authMetaRef.current;
+    if (!prev?.authenticated) return;
+    const guest: AuthMeResponse = {
+      ...prev, authenticated: false, account: null, role: null, memberId: null,
+      allowedGroupId: null, isOwner: false, isInstanceOwner: false, canCreateGroup: false,
+      legacyMemberUpgrade: false, needsOwnerAccountSetup: false,
+    };
+    authMetaRef.current = guest;
+    setAuthMeta(guest);
+    activeGroupIdRef.current = null;
+    currentGroupRef.current = null;
+    setActiveGroupId(null);
+    setSwitchingGroup(null);
+    setGroupLoadError(null);
+    setInvites([]);
+    setHumanInviteCards([]);
+    setPostJoinWelcome(null);
+    invitesLoadedKeyRef.current = '';
+    receipts.reset();
+    onResetBeforeSwitch();
+    qc.clear();
+    void groupCache.clearAll();
+    useHubStore.getState().resetAll();
+  }, [qc, onResetBeforeSwitch, receipts]);
+
+  // Hidden tabs may already have closed both sockets. Share the logout signal
+  // only, never a session token or any account data.
+  const logoutChannel = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    if (typeof BroadcastChannel !== 'function') return;
+    let channel: BroadcastChannel;
+    try {
+      channel = new BroadcastChannel(SESSION_CHANNEL);
+    } catch {
+      return; // Storage-restricted tabs still handle server revocations.
+    }
+    logoutChannel.current = channel;
+    channel.onmessage = (event) => { if (event.data === 'logout') endSession(); };
+    return () => {
+      logoutChannel.current = null;
+      channel.close();
+    };
+  }, [endSession]);
+
+  const logout = useCallback(async () => {
+    await api.logout();
+    endSession();
+    logoutChannel.current?.postMessage('logout');
+  }, [endSession]);
+
   useEffect(() => {
     if (!authMeta?.authenticated || quotaResetAt) return;
     const onVisibilityChange = () => { if (document.hidden) receipts.flush(); };
@@ -126,7 +180,10 @@ export function useGroupsWorkspace({
 
   const loadGroups = useCallback(async () => {
     const generation = groupCache.generation;
-    const res = await api.listGroups();
+    const res = await api.listGroups().catch((err) => {
+      if (generation === groupCache.generation && err instanceof ApiError && err.status === 401) endSession();
+      throw err;
+    });
     if (generation !== groupCache.generation) return groupCache.getGroupListMem() || [];
     if (res.roles) setRoles(res.roles);
     if (res.taskStates) setTaskStates(res.taskStates);
@@ -136,7 +193,7 @@ export function useGroupsWorkspace({
     qc.setQueryData<GroupSummary[]>(hubQueryKeys.groups, merged);
     groupCache.saveGroupList(merged);
     return merged;
-  }, [qc, onSyncGroupListMentions]);
+  }, [qc, onSyncGroupListMentions, endSession]);
 
   // A restored backup can reuse the same group and message IDs with different
   // content. Invalidate all snapshots, including inactive groups and receipts.
@@ -219,7 +276,8 @@ export function useGroupsWorkspace({
           staleTime: 0,
           gcTime: 0,
           // Silent background retries are owned by the realtime scheduler.
-          retry: (failures) => !opts?.silent && !useHubStore.getState().quotaResetAt && failures < 1,
+          retry: (failures, err) => !(err instanceof ApiError && err.status === 401)
+            && !opts?.silent && !useHubStore.getState().quotaResetAt && failures < 1,
         });
 
         if (generation !== groupCache.generation || activeGroupIdRef.current !== groupId) return;
@@ -301,6 +359,10 @@ export function useGroupsWorkspace({
       } catch (err) {
         if (generation !== groupCache.generation || isAbortError(err)) return;
         if (activeGroupIdRef.current !== groupId) return;
+        if (err instanceof ApiError && err.status === 401) {
+          endSession();
+          return;
+        }
         const errMsg = err instanceof Error ? err.message : '加载群组详情失败';
         if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
           qc.removeQueries({ queryKey: hubQueryKeys.group(groupId), exact: true });
@@ -326,6 +388,7 @@ export function useGroupsWorkspace({
       invitePanelOpenRef,
       loadGroupInvites,
       onSyncDetailMentions,
+      endSession,
       receipts,
       pushToast,
     ],
@@ -410,6 +473,7 @@ export function useGroupsWorkspace({
     }) => {
       if (bootInFlightRef.current && !opts?.force) return;
       bootInFlightRef.current = true;
+      const initialGeneration = groupCache.generation;
       if (opts?.manualRetry) setBootRetrying(true);
       try {
         const retryDelays = [900, 2000];
@@ -436,15 +500,17 @@ export function useGroupsWorkspace({
             }
           }
         }
+        if (initialGeneration !== groupCache.generation) return;
         if (!me) throw lastErr || new Error('无法连接服务端');
 
         setBootError(null);
+        authMetaRef.current = me;
         setAuthMeta(me);
         if (me.roles) setRoles(me.roles);
         if (me.taskStates) setTaskStates(me.taskStates);
 
         if (me.authenticated) {
-          const ns = me.account?.accountId || (me.isOwner ? 'legacy-owner' : 'human-session');
+          const ns = me.account?.accountId || (me.isOwner ? 'legacy-owner' : JSON.stringify(['member', me.allowedGroupId, me.memberId]));
           groupCache.setNamespace(ns);
 
           const cachedList = await groupCache.loadGroupListFromIdb();
@@ -585,6 +651,8 @@ export function useGroupsWorkspace({
     setPostJoinWelcome,
     lastDetailAtRef,
     queueRead: receipts.queue,
+    endSession,
+    logout,
     invalidateRestoredGroups,
     mutateGroupsCache,
     setActiveGroupCache,

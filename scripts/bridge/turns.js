@@ -10,10 +10,16 @@ async function waitForTurn(opts, token, runtime, callbacks = {}) {
   }
 }
 
+function pendingClaimFrom(value, sinceId) {
+  if (!Number.isSafeInteger(value?.sourceMessageId) || value.sourceMessageId <= sinceId
+    || typeof value.claimId !== 'string' || !/^[a-f0-9]{32}$/.test(value.claimId)) return null;
+  return { sourceMessageId: value.sourceMessageId, claimId: value.claimId };
+}
+
 // Retrying /wait after a lost claim response would only see "turn_active".
-// Retry that exact claim, with a per-attempt-group ID and its own backoff.
-async function claimAgentTurn(opts, token, sourceMessageId, signal) {
-  const headers = { 'X-Bridge-Claim-Id': crypto.randomBytes(16).toString('hex') };
+// Retry that exact claim, with the same request ID and its own backoff.
+async function claimAgentTurn(opts, token, { sourceMessageId, claimId }, signal) {
+  const headers = { 'X-Bridge-Claim-Id': claimId };
   for (let attempt = 1; ; attempt++) {
     let pause = 0;
     try {
@@ -29,11 +35,15 @@ async function claimAgentTurn(opts, token, sourceMessageId, signal) {
   }
 }
 
-async function receiveAgentTurn(opts, token, runtime, wake, { onReady = null } = {}) {
+async function receiveAgentTurn(opts, token, runtime, wake, { onReady = null, onWaiting = null } = {}) {
   let warnedAboutOldHub = false;
-  let initialFailures = 0;
   let fastEmptyStreak = 0;
   let errorStreak = 0;
+  function waitingForHub(reason, delay) {
+    if (runtime.listening || runtime.waitingForHub) return;
+    runtime.waitingForHub = true;
+    onWaiting?.({ reason, retryAt: Date.now() + delay });
+  }
   for (;;) {
     if (runtime.drainRequested || runtime.pendingReload) {
       return { controlInterrupt: true };
@@ -56,20 +66,29 @@ async function receiveAgentTurn(opts, token, runtime, wake, { onReady = null } =
       if (runtime.skipAutoVersion && shouldSkipAutoVersion(runtime, runtime.skipAutoVersion)) {
         waitHeaders['X-Bridge-Skip-Auto-Version'] = runtime.skipAutoVersion;
       }
+      // Give the supervisor a progress signal before its process startup
+      // deadline, even when the very first HTTP request never connects.
+      const waitTimeout = (query.timeout + 10) * 1000;
       const wait = await lifecycleRequest(opts, token, query.path, null, {
         signal: ac.signal,
-        timeoutMs: (query.timeout + 10) * 1000,
+        timeoutMs: opts.workerInternal && !runtime.listening && !runtime.waitingForHub
+          ? Math.min(waitTimeout, Math.floor((opts.reloadTimeoutMs || 15_000) * 0.7)) : waitTimeout,
         headers: waitHeaders,
       });
       if (STOPPED_STATUSES.has(wait.status) || wait.data?.revoked || wait.data?.dissolved) return null;
       const quotaPause = quotaRetryMs(wait);
       if (quotaPause) {
+        waitingForHub('quota', quotaPause);
         console.error(`[hub-bridge] Hub 免费配额暂达上限，暂停轮询 ${quotaPause / 1000}s 后重试。`);
         await sleepAbortable(quotaPause, ac.signal);
         continue;
       }
-      if (!wait.ok) throw new Error('Hub 等待请求失败（HTTP ' + wait.status + '）');
-      errorStreak = 0;
+      if (!wait.ok) {
+        throw Object.assign(new Error('Hub 等待请求失败（HTTP ' + wait.status + '）'), {
+          transient: wait.status === 408 || wait.status === 429 || wait.status >= 500,
+        });
+      }
+      if (!runtime.pendingClaim) errorStreak = 0;
       if (sentAckRequestId && runtime.ackRequestId === sentAckRequestId) {
         runtime.ackRequestId = null;
       }
@@ -87,13 +106,14 @@ async function receiveAgentTurn(opts, token, runtime, wake, { onReady = null } =
           console.log(`[hub-bridge] authenticated /wait succeeded (v${BRIDGE_VERSION}); background listener ready`);
         }
         runtime.listening = true;
+        runtime.waitingForHub = false;
         if (typeof onReady === 'function') {
           try { onReady({ sinceId: runtime.sinceId, memberId: runtime.self?.memberId || null, version: BRIDGE_VERSION }); } catch { /* ignore */ }
         }
       }
 
       const bu = data.bridgeUpdate;
-      if (!opts.oneShot && bu && typeof bu === 'object' && bu.action === 'reload') {
+      if (!runtime.pendingClaim && !opts.oneShot && bu && typeof bu === 'object' && bu.action === 'reload') {
         const mode = bu.mode === 'manual' ? 'manual' : 'auto';
         const reqId = typeof bu.requestId === 'string' && bu.requestId.trim() ? bu.requestId.trim() : null;
         const targetVersion = typeof bu.targetVersion === 'string' && bu.targetVersion.trim() ? bu.targetVersion.trim() : null;
@@ -125,7 +145,7 @@ async function receiveAgentTurn(opts, token, runtime, wake, { onReady = null } =
         console.error('[hub-bridge] Hub 未提供回合状态，保持监听，等待服务端升级。');
         warnedAboutOldHub = true;
       }
-      if (runtime.agentContext?.canStart !== true || messages.length === 0) {
+      if (!runtime.pendingClaim && (runtime.agentContext?.canStart !== true || messages.length === 0)) {
         if (runtime.agentContext?.reason !== 'turn_active') runtime.sinceId = nextId;
         if (runtime.drainRequested || runtime.pendingReload) {
           return { controlInterrupt: true };
@@ -147,10 +167,33 @@ async function receiveAgentTurn(opts, token, runtime, wake, { onReady = null } =
         return { controlInterrupt: true };
       }
 
-      const source = messages.reduce((oldest, message) => message.id < oldest.id ? message : oldest);
+      // A controlled handover carries only the two correlation IDs. Recover
+      // the original payload through a bounded read that does not mark read.
+      const pending = runtime.pendingClaim;
+      let source = pending ? messages.find(m => m.id === pending.sourceMessageId)
+        : messages.reduce((oldest, message) => message.id < oldest.id ? message : oldest);
+      if (!source) {
+        const page = await lifecycleRequest(opts, token,
+          '/messages?beforeId=' + (pending.sourceMessageId + 1) + '&limit=1', null, { signal: ac.signal });
+        if (STOPPED_STATUSES.has(page.status)) return null;
+        const pause = quotaRetryMs(page);
+        if (pause) {
+          await sleepAbortable(pause, ac.signal);
+          continue;
+        }
+        if (!page.ok) throw new Error('读取交接来源消息失败（HTTP ' + page.status + '）');
+        source = page.data.messages?.find(m => m.id === pending.sourceMessageId);
+        if (!source) {
+          runtime.pendingClaim = null;
+          console.error('[hub-bridge] 交接来源消息已不存在，跳过该次唤醒。');
+          continue;
+        }
+      }
       const sourceMessageId = source.id;
-      const claim = await claimAgentTurn(opts, token, sourceMessageId, ac.signal);
+      runtime.pendingClaim ||= { sourceMessageId, claimId: crypto.randomBytes(16).toString('hex') };
+      const claim = await claimAgentTurn(opts, token, runtime.pendingClaim, ac.signal);
       if (!claim) return { controlInterrupt: true };
+      runtime.pendingClaim = null;
       if (claim.status === 409 || claim.status === 423 || (claim.status === 403 && claim.data?.reason === 'ineligible_source')) {
         if (claim.data?.reason !== 'turn_active') runtime.sinceId = claim.status === 423 ? nextId : sourceMessageId;
         continue;
@@ -168,15 +211,18 @@ async function receiveAgentTurn(opts, token, runtime, wake, { onReady = null } =
       if ((runtime.drainRequested || runtime.pendingReload) && isAbortLikeError(error)) {
         return { controlInterrupt: true };
       }
-      if (!runtime.listening && (opts.handoverIpc || opts.workerInternal)) {
-        initialFailures += 1;
-        if (initialFailures >= 2) {
-          throw new Error('交接后首轮 /wait 认证失败：' + error.message);
-        }
-      }
       errorStreak += 1;
+      const delay = computeBackoffMs(errorStreak, 2_000, 60_000);
+      if (!runtime.listening && (opts.handoverIpc || opts.workerInternal)) {
+        // The IPC predecessor remains alive and can resume immediately. A
+        // supervised worker has no live predecessor after the drain.
+        const transient = error.transient || error.name === 'TimeoutError' || isAbortLikeError(error)
+          || (error instanceof TypeError && error.message === 'fetch failed');
+        if (opts.handoverIpc || !transient) throw new Error('交接后首轮 /wait 失败：' + error.message);
+        waitingForHub('unavailable', delay);
+      }
       console.error('[hub-bridge] 等待回合重试：' + error.message);
-      await sleepAbortable(computeBackoffMs(errorStreak, 2_000, 60_000), ac.signal);
+      await sleepAbortable(delay, ac.signal);
     } finally {
       if (runtime.waitAbort === ac) runtime.waitAbort = null;
     }

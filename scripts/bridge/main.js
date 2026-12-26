@@ -22,9 +22,12 @@ async function main() {
   let handoverPreviousVersion = null;
   let handoverSkipAutoVersion = null;
   let handoverHandledRequestIds = [];
+  let supervisorSupportsWaiting = false;
+  let pendingClaim = null;
 
   if (opts.handoverIpc) {
     const payload = await readHandoverFromIpc(10_000);
+    pendingClaim = payload.pendingClaim;
     if (typeof payload.sessionToken === 'string' && payload.sessionToken) token = payload.sessionToken;
     if (typeof payload.hub === 'string' && payload.hub) opts.hub = payload.hub.replace(/\/+$/, '');
     if (typeof payload.group === 'string' && payload.group) opts.group = payload.group;
@@ -42,6 +45,8 @@ async function main() {
     } catch {
       throw new Error('--handover-stdin 首行必须为合法 JSON');
     }
+    supervisorSupportsWaiting = payload.supportsWaiting === true;
+    if (opts.workerInternal) pendingClaim = payload.pendingClaim;
     if (typeof payload.sessionToken === 'string' && payload.sessionToken) token = payload.sessionToken;
     if (typeof payload.hub === 'string' && payload.hub) opts.hub = payload.hub.replace(/\/+$/, '');
     if (typeof payload.group === 'string' && payload.group) opts.group = payload.group;
@@ -74,6 +79,7 @@ async function main() {
   }
   const runtime = {
     sinceId: opts.since,
+    pendingClaim: pendingClaimFrom(pendingClaim, opts.since),
     agentContext: null,
     self: null,
     turnId: null,
@@ -157,6 +163,7 @@ async function main() {
           event: 'bridge_pong',
           pid: process.pid,
           sinceId: runtime.sinceId,
+          listening: runtime.listening,
           busy: runtime.busy,
           draining: runtime.drainRequested,
           reloading: Boolean(runtime.pendingReload),
@@ -168,6 +175,7 @@ async function main() {
       }
       if (cmd.action === 'drain') {
         runtime.drainRequested = true;
+        runtime.transferClaim = opts.workerInternal && cmd.transferClaim === true;
         if (runtime.supervisorReloadWaiter) {
           const w = runtime.supervisorReloadWaiter;
           runtime.supervisorReloadWaiter = null;
@@ -238,6 +246,17 @@ async function main() {
   }
 
   let ipcReadySent = false;
+  const handleWaiting = ({ reason, retryAt }) => {
+    if (!opts.workerInternal) return;
+    // A running 2.8.0 supervisor only recognises bridge_ready. Acknowledge
+    // process startup there without claiming successful Hub authentication.
+    console.log('[hub-bridge] 工作进程已启动，Hub 暂不可用，正在等待首次认证。');
+    emitLifecycleEvent(opts, token, {
+      event: supervisorSupportsWaiting ? 'bridge_waiting' : 'bridge_ready',
+      pid: process.pid, sinceId: runtime.sinceId, group: opts.group, version: BRIDGE_VERSION,
+      listening: false, authenticated: false, reason, retryAt,
+    });
+  };
   const handleFirstReady = ({ sinceId, memberId, version = BRIDGE_VERSION }) => {
     if (runtime.previousVersion && runtime.previousVersion !== version) {
       console.log(`[hub-bridge] 已完成平滑升级：v${runtime.previousVersion} -> v${version}（since=${sinceId}）`);
@@ -267,8 +286,9 @@ async function main() {
 
   try {
     for (;;) {
-      const turn = await waitForTurn(opts, token, runtime, { onReady: handleFirstReady });
+      const turn = await waitForTurn(opts, token, runtime, { onReady: handleFirstReady, onWaiting: handleWaiting });
       if (!turn) {
+        if (opts.workerInternal && !runtime.listening) process.exitCode = 1;
         if (opts.handoverIpc && !ipcReadySent && process.connected) {
           try { process.send({ type: 'failed', reason: '会话凭证无效、已吊销或群已解散' }); process.disconnect(); } catch { /* ignore */ }
           process.exitCode = 1;
@@ -279,6 +299,10 @@ async function main() {
 
       if (turn.controlInterrupt) {
         if (runtime.drainRequested) {
+          // Keep claim metadata off stdout, logs, disk and normal shutdown.
+          if (runtime.transferClaim && runtime.pendingClaim && process.connected) {
+            await new Promise(resolve => process.send({ type: 'pendingClaim', pendingClaim: runtime.pendingClaim }, resolve));
+          }
           emitLifecycleEvent(opts, token, {
             event: 'bridge_drained',
             pid: process.pid,

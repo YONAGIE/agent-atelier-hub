@@ -141,9 +141,9 @@ function createHub({
       getGroupMessageById(group.meta.id, id));
   }
 
-  function getGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true, trackId = null, tailOnly = false } = {}) {
+  function getGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true, trackId = null, tailOnly = false, scanSize = 0 } = {}) {
     if (typeof fs.queryGroupMessagesPage === 'function') {
-      return fs.queryGroupMessagesPage(groupId, { limit, afterId, beforeId, includeCount, trackId, tailOnly });
+      return fs.queryGroupMessagesPage(groupId, { limit, afterId, beforeId, includeCount, trackId, tailOnly, scanSize });
     }
     const raw = readJsonRO(messagesPath(groupId), []);
     const list = Array.isArray(raw) ? raw : [];
@@ -155,6 +155,10 @@ function createHub({
     if (afterId > 0) {
       messages = all.filter((m) => m.id > Number(afterId));
       if (tailOnly && limit > 0) messages = messages.slice(-limit);
+      if (scanSize > 0 && messages.length > scanSize) {
+        messages = messages.slice(0, scanSize);
+        hasMoreMessages = true;
+      }
     } else if (beforeId > 0) {
       const lim = Math.max(1, Math.min(500, Number(limit) || 60));
       const older = all.filter((m) => m.id < Number(beforeId));

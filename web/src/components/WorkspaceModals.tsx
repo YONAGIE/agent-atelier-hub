@@ -125,6 +125,7 @@ export interface WorkspaceModalsProps {
   onUiPrefsChange: (next: UiPrefs) => void;
   onSetAuthMeta: (me: AuthMeResponse) => void;
   onBootstrapForce: () => Promise<void>;
+  onLogout: () => Promise<void>;
   onSelectGroup: (g: GroupSummary) => Promise<void>;
   onSelectTrack: (trackId: string) => void;
   onMentionMember: (name: string) => void;
@@ -310,10 +311,14 @@ export function WorkspaceModals(p: WorkspaceModalsProps) {
               if (p.activeGroupId) await p.onRefreshActiveGroup(p.activeGroupId);
             }}
             onLogout={async () => {
+              try {
+                await p.onLogout();
+              } catch (error) {
+                p.onToast(error instanceof Error ? error.message : '退出登录失败，请重试', 'error');
+                return;
+              }
               m.setSettingsOpen(false);
-              await api.logout().catch(() => {});
               p.onToast('已安全退出登录', 'info');
-              await p.onBootstrapForce();
             }}
             onToast={p.onToast}
           />

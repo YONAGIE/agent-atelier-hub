@@ -6,6 +6,26 @@ export const HEALTHY_POLL_MS = 2 * 60_000;
 export const INITIAL_RETRY_MS = 5_000;
 export const nextRetryMs = (delay: number) => Math.min(delay * 2, 60_000);
 
+// A successful handshake isn't proof of a healthy connection. Proxies can
+// accept WS/SSE and close it immediately, including after the first ping.
+export function createStreamBackoff() {
+  let openedAt: number | null = null;
+  let delay = INITIAL_RETRY_MS;
+  const reset = () => {
+    openedAt = null;
+    delay = INITIAL_RETRY_MS;
+  };
+  const opened = () => { openedAt = Date.now(); };
+  const failed = () => {
+    if (openedAt !== null && Date.now() - openedAt >= 60_000) reset();
+    openedAt = null;
+    const wait = delay;
+    delay = nextRetryMs(delay);
+    return wait;
+  };
+  return { opened, failed, reset };
+}
+
 const directoryChanges = new Set([
   'group_created', 'group_dissolved', 'meta_updated', 'github_pulled',
   'member_joined', 'member_left', 'member_removed',

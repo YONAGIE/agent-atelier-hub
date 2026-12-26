@@ -64,6 +64,8 @@ data/
 
 - The GitHub driver verifies private visibility and rejects public and internal repositories. A repository with zero commits can be initialized on the first write.
 - The Worker batches up to 12 files or 24 MiB per commit. A newer local change remains queued if a previous version finishes uploading. A batch is atomic, but a large backup may span several commits.
+- Standard snapshots reuse serialized historical pages in local SQLite. A later edit invalidates the affected page. These pages are derived data and do not change the repository layout.
+- A single file over 24 MiB stays pending. The Worker reports it in sync status and keeps other groups moving. A new file version can retry. Daily journals need a successful base upload, so enable them before the full snapshot reaches this limit. Keep the original Durable Objects intact until a verified backup exists.
 - A failed room mirror persists the affected message IDs, session paths and attachment names. After hibernation an alarm reads the current versions and retries. The global mirror still supplies initial room hydration and backup exports.
 - Manual pull refuses pending writes or an active push. Pulling an empty remote preserves existing local data. A nonempty restore stages files before swapping directories. Stop writers, confirm the source snapshot and keep an independent copy before restoring. The first-bind comparison screen in the legacy Node test service does not protect a Worker pull.
 

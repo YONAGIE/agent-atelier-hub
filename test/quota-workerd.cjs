@@ -75,9 +75,9 @@ const seed = function (enableQueue) {
 async function run() {
   const source = readFileSync(resolve(root,'src/worker.js'),'utf8');
   const code = source.replace('export default {','const worker = {') + '\n' +
-    'export class BenchHub extends HubRoomDO {constructor(c,e){super(c,e);(' + setup + ').call(this)} async metrics(cold){return (' + measure + ').call(this,cold)} seed(){return (' + seed + ').call(this,'+process.argv.includes('--backup')+')}}\n' +
+    'export class BenchHub extends HubRoomDO {constructor(c,e){super(c,e);(' + setup + ').call(this)} async metrics(cold){return (' + measure + ').call(this,cold)} seed(){return (' + seed + ').call(this,'+process.argv.includes('--backup')+')} async measureBackup(){const live=new SqlFiles(this.sql,"live",false,this.liveCache);return live.readBackupFile("data/groups/bench0/messages.json",24*1024*1024).length}}\n' +
     'export class BenchRoom extends GroupRoomDO {constructor(c,e){super(c,e);(' + setup + ').call(this)} async metrics(cold){return (' + measure + ').call(this,cold)}}\n' +
-    'export default {async fetch(r,e){const p=new URL(r.url).pathname; const a=e.HUB_DO.getByName("global");const b=e.GROUP_DO.getByName("bench0"); if(p==="/seed"){await a.seed();return Response.json({ok:true})} if(p.startsWith("/metric")){const cold=p.endsWith("cold");const room=await b.metrics(cold);return Response.json({hub:await a.metrics(cold),room})}return worker.fetch(r,e)}}';
+    'export default {async fetch(r,e){const p=new URL(r.url).pathname; const a=e.HUB_DO.getByName("global");const b=e.GROUP_DO.getByName("bench0"); if(p==="/seed"){await a.seed();return Response.json({ok:true})} if(p==="/backup-size")return Response.json({size:await a.measureBackup()}); if(p.startsWith("/metric")){const cold=p.endsWith("cold");const room=await b.metrics(cold);return Response.json({hub:await a.metrics(cold),room})}return worker.fetch(r,e)}}';
   const result = await build({
     stdin:{contents:code, resolveDir:resolve(root,'src'), loader:'js'}, bundle:true, write:false,
     format:'esm', platform:'node', conditions:['workerd','worker'], external:['cloudflare:*'],
@@ -222,6 +222,17 @@ async function run() {
       assert.deepEqual(seen,[300,300,300]);
       assert.deepEqual(wakes,[1,1,1,1]);
       for (const s of sockets) s.close(1000);
+    }
+    if (process.argv.includes('--backup')) {
+      await report(null,true);
+      const firstBackup = await request('/backup-size');
+      const uncached = await report('backup/base');
+      await request(base+'/messages',{type:'chat',content:'one more message'});
+      await report(null,true);
+      const nextBackup = await request('/backup-size');
+      const cached = await report('backup/after-append');
+      assert.ok(nextBackup.size > firstBackup.size && firstBackup.size > 2_000_000);
+      assert.ok(cached.read < 200 && cached.read < uncached.read / 8);
     }
   } finally { await mf.dispose(); }
 }

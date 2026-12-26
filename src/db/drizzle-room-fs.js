@@ -771,14 +771,16 @@ export class DrizzleRoomFs {
     this.#markChanged(`data/groups/${groupId}/messages.json`);
   }
 
-  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true, trackId = null, tailOnly = false } = {}) {
+  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true, trackId = null, tailOnly = false, scanSize = 0 } = {}) {
     if (groupId !== this.groupId) {
       return { messages: [], hasMoreMessages: false, totalMessageCount: 0, latestMessageId: 0, oldestMessageId: null };
     }
-    if (trackId || tailOnly) {
+    const cachedScan = scanSize && afterId > 0 && this.cache?.messages?.length
+      && afterId >= this.cache.messages[0].id - 1 && !includeCount && !beforeId;
+    if (trackId || tailOnly || (scanSize && !cachedScan)) {
       const scope = (track) => track === null ? isNull(roomMessages.trackId)
         : track ? eq(roomMessages.trackId, track) : undefined;
-      return readMessageWindow({ limit, afterId, beforeId, includeCount, trackId, tailOnly }, {
+      return readMessageWindow({ limit, afterId, beforeId, includeCount, trackId, tailOnly, scanSize }, {
         latest: () => this.getGroupLatestMessageId(groupId),
         count: (track) => Number(this.db.select({ n: sql`COUNT(*)` }).from(roomMessages).where(scope(track)).get()?.n || 0),
         query: ({ after, before, track, ascending, take }) => {
@@ -812,6 +814,10 @@ export class DrizzleRoomFs {
         const afterNum = Number(afterId);
         if (afterNum < latestMessageId) {
           messages = all.filter((m) => Number(m.id) > afterNum);
+          if (scanSize > 0 && messages.length > scanSize) {
+            messages = messages.slice(0, scanSize);
+            hasMoreMessages = true;
+          }
         }
       } else if (beforeId > 0) {
         const lim = Math.max(1, Math.min(500, Number(limit) || 60));

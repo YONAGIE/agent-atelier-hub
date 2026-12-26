@@ -188,6 +188,24 @@ export function createSchema(sql) {
       ON group_messages(scope, group_id, type, blocker_status);
     CREATE INDEX IF NOT EXISTS idx_group_messages_track
       ON group_messages(scope, group_id, track_id, msg_id);
+    -- Derived, never exported. Cache completed ranges only. Keep invalidation
+    -- in the same SQLite transaction as edits, deletes and snapshot swaps.
+    CREATE TABLE IF NOT EXISTS backup_message_pages (
+      group_id TEXT NOT NULL, bucket INTEGER NOT NULL, payload BLOB NOT NULL,
+      PRIMARY KEY(group_id, bucket)
+    );
+    CREATE TRIGGER IF NOT EXISTS invalidate_backup_insert AFTER INSERT ON group_messages
+    WHEN NEW.scope = 'live' BEGIN
+      DELETE FROM backup_message_pages WHERE group_id = NEW.group_id AND bucket = NEW.msg_id / 128;
+    END;
+    CREATE TRIGGER IF NOT EXISTS invalidate_backup_edit AFTER UPDATE OF payload ON group_messages
+    WHEN NEW.scope = 'live' BEGIN
+      DELETE FROM backup_message_pages WHERE group_id = NEW.group_id AND bucket = NEW.msg_id / 128;
+    END;
+    CREATE TRIGGER IF NOT EXISTS invalidate_backup_delete AFTER DELETE ON group_messages
+    WHEN OLD.scope = 'live' BEGIN
+      DELETE FROM backup_message_pages WHERE group_id = OLD.group_id AND bucket = OLD.msg_id / 128;
+    END;
     CREATE TABLE IF NOT EXISTS group_unread_tails (
       scope TEXT NOT NULL, path TEXT NOT NULL, digest TEXT NOT NULL, items TEXT NOT NULL,
       PRIMARY KEY(scope, path),
@@ -290,57 +308,99 @@ export class SqlFiles {
 
   #ensureMessagesMigrated(groupId) {
     if (this.cache?.migratedGroups?.has(groupId)) return;
-    const hasNative = Boolean(
-      first(this.sql, 'SELECT 1 AS ok FROM group_messages WHERE scope = ? AND group_id = ? LIMIT 1', this.scope, groupId),
-    );
-    if (hasNative) {
-      this.cache?.migratedGroups?.add(groupId);
-      return;
-    }
     const key = `data/groups/${groupId}/messages.json`;
-    const record = first(this.sql, 'SELECT size, digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
-    if (record && record.size > 0) {
-      const rows = this.sql.exec('SELECT bytes FROM chunks WHERE scope = ? AND path = ? ORDER BY part', this.scope, key).toArray();
-      if (rows.length > 0) {
-        const data = Buffer.alloc(record.size);
-        let offset = 0;
-        for (const { bytes } of rows) {
-          const chunk = new Uint8Array(bytes);
-          data.set(chunk, offset);
-          offset += chunk.length;
-        }
-        let parsed;
-        try { parsed = JSON.parse(data.toString('utf8')); } catch { /* preserve a malformed legacy blob */ }
-        if (Array.isArray(parsed)) {
-          for (const msg of parsed) {
-            if (!msg || typeof msg !== 'object') continue;
-            const msgId = Number(msg.id);
-            if (!Number.isFinite(msgId)) continue;
-            this.sql.exec(
-              `INSERT INTO group_messages (scope, group_id, msg_id, type, blocker_status, track_id, member_id, payload)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(scope, group_id, msg_id) DO UPDATE SET
-                 type = excluded.type,
-                 blocker_status = excluded.blocker_status,
-                 track_id = excluded.track_id,
-                 member_id = excluded.member_id,
-                 payload = excluded.payload`,
-              this.scope,
-              groupId,
-              msgId,
-              String(msg.type || 'chat'),
-              msg.blockerStatus ? String(msg.blockerStatus) : null,
-              msg.trackId ? String(msg.trackId) : null,
-              msg.memberId ? String(msg.memberId) : null,
-              JSON.stringify(msg),
-            );
-          }
-          // Reclaim redundant legacy chunks once imported into native group_messages table
-          this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ?', this.scope, key);
-        }
+    // A cold native group needs one indexed miss. A partially imported group
+    // still has chunks, even if newer native messages have already arrived.
+    const rows = this.sql.exec('SELECT part, bytes FROM chunks WHERE scope = ? AND path = ? ORDER BY part', this.scope, key).toArray();
+    if (rows.length) {
+      const record = first(this.sql, 'SELECT size, digest FROM files WHERE scope = ? AND path = ?', this.scope, key);
+      const chunks = rows.map(({ part, bytes }, index) => {
+        if (part !== index) throw Error('旧版消息分块不完整，已保留原始数据');
+        return bytes instanceof ArrayBuffer ? Buffer.from(bytes) : bytes;
+      });
+      const data = Buffer.concat(chunks);
+      // gm: markers store an estimate including later native writes.
+      if (!record || (!record.digest.startsWith('gm:') && data.length !== record.size)) {
+        throw Error('旧版消息长度不符，已保留原始数据');
       }
+      let parsed;
+      try { parsed = JSON.parse(data.toString('utf8')); }
+      catch { throw Error('旧版消息无法解析，已保留原始数据'); }
+      if (!Array.isArray(parsed)) throw Error('旧版消息格式错误，已保留原始数据');
+      const messages = new Map();
+      for (const msg of parsed) {
+        const id = Number(msg?.id);
+        if (!Number.isFinite(id)) throw Error('旧版消息编号无效，已保留原始数据');
+        messages.set(id, msg); // Keep the last legacy value per ID as before.
+      }
+      for (const [id, msg] of messages) {
+        this.sql.exec(
+          `INSERT INTO group_messages (scope, group_id, msg_id, type, blocker_status, track_id, member_id, payload)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope, group_id, msg_id) DO NOTHING`,
+          this.scope, groupId, id, String(msg.type || 'chat'),
+          msg.blockerStatus ? String(msg.blockerStatus) : null,
+          msg.trackId ? String(msg.trackId) : null,
+          msg.memberId ? String(msg.memberId) : null,
+          JSON.stringify(msg),
+        );
+      }
+      // A failed import must be retryable until every row is durable.
+      this.sql.exec('DELETE FROM group_unread_tails WHERE scope = ? AND path = ?', this.scope, key);
+      this.sql.exec('DELETE FROM chunks WHERE scope = ? AND path = ?', this.scope, key);
+      this.cache?.deleteFile(key);
+      this.cache?.groupSummaries?.delete(groupId);
+      this.cache?.invalidateUnread?.(groupId);
     }
     this.cache?.migratedGroups?.add(groupId);
+  }
+
+  // Assemble a byte-identical messages.json from serialized pages. A small
+  // edit should neither parse the entire chat nor read every historical row.
+  readBackupFile(path, maxBytes) {
+    const gid = this.#extractMessagesGroupId(path);
+    if (!gid || this.scope !== 'live') return this.readFileSync(path);
+    this.#ensureMessagesMigrated(gid);
+    const head = first(this.sql, "SELECT msg_id FROM group_messages WHERE scope='live' AND group_id=? ORDER BY msg_id DESC LIMIT 1", gid);
+    const last = Math.floor((head?.msg_id || 0) / 128);
+    const parts = [Buffer.from('[')];
+    let total = 3;
+    const append = (bytes) => {
+      if (parts.length > 1) { parts.push(Buffer.from(',')); total++; }
+      total += bytes.length;
+      if (total > maxBytes) throw Object.assign(Error('消息备份超过单文件限制'), { code: 'backup_oversize' });
+      parts.push(bytes);
+    };
+    // Seek by actual IDs, never iterate a numeric gap in imported history.
+    let next = first(this.sql, "SELECT msg_id FROM group_messages WHERE scope='live' AND group_id=? ORDER BY msg_id LIMIT 1", gid);
+    while (next) {
+      const bucket = Math.trunc(next.msg_id / 128);
+      const upper = bucket < 0 ? bucket * 128 : (bucket + 1) * 128 - 1;
+      if (!Number.isSafeInteger(upper) || upper < next.msg_id) throw Error('消息编号超出备份范围');
+      const cached = bucket < last && first(this.sql, 'SELECT payload FROM backup_message_pages WHERE group_id=? AND bucket=?', gid, bucket);
+      if (cached) {
+        append(Buffer.from(cached.payload));
+      } else {
+        const fragments = [];
+        let size = 0;
+        for (const row of this.sql.exec("SELECT payload FROM group_messages WHERE scope='live' AND group_id=? AND msg_id BETWEEN ? AND ? ORDER BY msg_id", gid, next.msg_id, upper)) {
+          const bytes = Buffer.from(row.payload);
+          size += bytes.length + (fragments.length ? 1 : 0);
+          if (total + size > maxBytes) throw Object.assign(Error('消息备份超过单文件限制'), { code: 'backup_oversize' });
+          if (fragments.length) fragments.push(Buffer.from(','));
+          fragments.push(bytes);
+        }
+        const page = Buffer.concat(fragments);
+        append(page);
+        if (bucket < last && page.length <= 1024 * 1024) {
+          this.sql.exec('INSERT INTO backup_message_pages(group_id,bucket,payload) VALUES(?,?,?)', gid, bucket, page);
+        }
+      }
+      if (bucket >= last) break;
+      next = first(this.sql, "SELECT msg_id FROM group_messages WHERE scope='live' AND group_id=? AND msg_id>? ORDER BY msg_id LIMIT 1", gid, upper);
+    }
+    parts.push(Buffer.from(']\n'));
+    return Buffer.concat(parts, total);
   }
 
   #readNativeMessages(groupId) {
@@ -515,16 +575,16 @@ export class SqlFiles {
     }
   }
 
-  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true, trackId = null, tailOnly = false } = {}) {
+  queryGroupMessagesPage(groupId, { limit = 0, afterId = 0, beforeId = 0, includeCount = true, trackId = null, tailOnly = false, scanSize = 0 } = {}) {
     this.#ensureMessagesMigrated(groupId);
-    if (trackId || tailOnly) {
+    if (trackId || tailOnly || scanSize) {
       const scopeFor = (track) => {
         const clause = track === null ? ' AND track_id IS NULL' : track ? ' AND track_id = ?' : '';
         const bindings = [this.scope, groupId];
         if (track) bindings.push(track);
         return { clause: ' WHERE scope = ? AND group_id = ?' + clause, bindings };
       };
-      return readMessageWindow({ limit, afterId, beforeId, includeCount, trackId, tailOnly }, {
+      return readMessageWindow({ limit, afterId, beforeId, includeCount, trackId, tailOnly, scanSize }, {
         latest: () => this.getGroupLatestMessageId(groupId),
         count: (track) => {
           const { clause, bindings } = scopeFor(track);

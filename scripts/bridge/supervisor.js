@@ -306,6 +306,7 @@ async function performSelfReload(opts, token, runtime, request = {}) {
         child.send({
           type: 'handover',
           sessionToken: token,
+          ...(runtime.pendingClaim ? { pendingClaim: runtime.pendingClaim } : {}),
           sinceId: runtime.sinceId,
           group: opts.group,
           hub: opts.hub,
@@ -399,6 +400,18 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     emitLifecycleEvent({ ...opts, readyLine: true }, token, payload);
   };
 
+  const emitWorkerState = (worker) => emitSup({
+    event: worker.waiting ? 'bridge_waiting' : 'bridge_ready',
+    pid: worker.pid,
+    supervisorPid: process.pid,
+    generation,
+    sinceId,
+    memberId: lastMemberId,
+    version: lastWorkerVersion,
+    group: opts.group,
+    ...(worker.waiting || {}),
+  });
+
   const stopWatcher = () => {
     if (watchDebounce) { clearTimeout(watchDebounce); watchDebounce = null; }
     if (watcher) {
@@ -437,7 +450,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     const child = spawn(process.execPath, [scriptPath, ...workerArgs], {
       cwd: opts.cwd,
       env: workerEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
       windowsHide: true,
     });
     if (child.stdin) child.stdin.on('error', () => {});
@@ -554,9 +567,14 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         opts.platform = parsed.platform.trim();
       }
 
-      if (parsed.event === 'bridge_ready') {
+      if (parsed.event === 'bridge_ready' || parsed.event === 'bridge_waiting') {
         if (typeof parsed.version === 'string' && parsed.version) lastWorkerVersion = parsed.version;
+        const wasWaiting = Boolean(worker.waiting);
+        worker.waiting = parsed.event === 'bridge_waiting'
+          ? { listening: false, authenticated: false, reason: parsed.reason, retryAt: parsed.retryAt }
+          : null;
         finishReady({ ok: true, worker, readyEvent: parsed });
+        if (wasWaiting && !worker.waiting && worker === activeWorker) emitWorkerState(worker);
         return;
       }
       if (parsed.event === 'bridge_request_reload') {
@@ -586,6 +604,11 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       }
     });
 
+    child.on('message', (msg) => {
+      if (msg?.type === 'pendingClaim' && reloading && worker === activeWorker) {
+        worker.pendingClaim = pendingClaimFrom(msg.pendingClaim, sinceId);
+      }
+    });
     worker.exitPromise = new Promise((resExit) => {
       child.once('error', (err) => {
         worker.exited = true;
@@ -611,6 +634,8 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
     try {
       child.stdin.write(JSON.stringify({
         sessionToken: token,
+        supportsWaiting: true,
+        ...(handoverExtra.pendingClaim ? { pendingClaim: handoverExtra.pendingClaim } : {}),
         sinceId: cursorSinceId,
         hub: opts.hub,
         group: opts.group,
@@ -641,7 +666,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
 
   const drainWorker = async (worker) => {
     if (!worker || worker.exited) return sinceId;
-    worker.sendLine({ action: 'drain' });
+    worker.sendLine({ action: 'drain', transferClaim: reloading });
     const drained = await Promise.race([
       worker.drainedPromise,
       worker.exitPromise.then(() => null),
@@ -662,7 +687,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       emitSup({
         event: 'bridge_reload_failed',
         pid: activeWorker?.pid || null,
-        listening: Boolean(activeWorker && !activeWorker.exited),
+        listening: Boolean(activeWorker && !activeWorker.exited && !activeWorker.waiting),
         supervisorPid: process.pid,
         generation,
         sinceId,
@@ -708,6 +733,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       activeWorker = null;
 
       const next = await spawnWorker(targetScript, drainedSinceId, {
+        pendingClaim: oldWorker?.pendingClaim,
         ackRequestId: req.requestId || null,
         previousVersion: lastWorkerVersion || BRIDGE_VERSION,
         handledRequestIds: [...handledRequestIds],
@@ -726,18 +752,10 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         sinceId = Math.max(sinceId, nextSince);
         const nextVersion = next.readyEvent?.version || staged.downloadedVersion || lastWorkerVersion;
         if (nextVersion) lastWorkerVersion = nextVersion;
-        emitSup({
-          event: 'bridge_ready',
-          pid: activeWorker.pid,
-          supervisorPid: process.pid,
-          generation,
-          sinceId,
-          memberId: lastMemberId,
-          version: lastWorkerVersion,
-          group: opts.group,
-        });
+        emitWorkerState(activeWorker);
         emitSup({
           event: 'bridge_reloaded',
+          listening: !activeWorker.waiting,
           oldPid,
           newPid: activeWorker.pid,
           supervisorPid: process.pid,
@@ -761,6 +779,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
           fs.writeFileSync(snapPath, lastGoodSource, 'utf8');
           rollbackSnapshotPath = snapPath;
           rollback = await spawnWorker(snapPath, drainedSinceId, {
+            pendingClaim: oldWorker?.pendingClaim,
             skipAutoVersion: req.mode === 'auto' ? (req.targetVersion || null) : null,
             handledRequestIds: [...handledRequestIds],
           });
@@ -783,11 +802,12 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
         reloading = false;
         attachUnexpectedExitHandler(activeWorker);
         startWatcher(currentScript);
-        console.error('[hub-bridge] 热更新失败，已使用上一份已验证程序回退并继续监听：' + next.reason);
+        if (activeWorker.waiting) emitWorkerState(activeWorker);
+        console.error('[hub-bridge] 热更新失败，已使用上一份已验证程序回退：' + next.reason);
         emitSup({
           event: 'bridge_reload_failed',
           pid: activeWorker.pid,
-          listening: true,
+          listening: !activeWorker.waiting,
           supervisorPid: process.pid,
           generation,
           sinceId: drainedSinceId,
@@ -838,7 +858,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
       emitSup({
         event: 'bridge_reload_failed',
         pid: alive ? activeWorker.pid : null,
-        listening: alive,
+        listening: Boolean(alive && !activeWorker.waiting),
         supervisorPid: process.pid,
         generation,
         sinceId,
@@ -885,16 +905,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
   activeWorker = first.worker;
   attachUnexpectedExitHandler(activeWorker);
   startWatcher(currentScript);
-  emitSup({
-    event: 'bridge_ready',
-    pid: activeWorker.pid,
-    supervisorPid: process.pid,
-    generation,
-    sinceId,
-    memberId: lastMemberId,
-    version: lastWorkerVersion,
-    group: opts.group,
-  });
+  emitWorkerState(activeWorker);
   resolveInitialReady();
 
   if (stdinBroker) {
@@ -916,7 +927,7 @@ async function runSupervisor(opts, token, initialSinceId, stdinBroker) {
           emitSup({
             event: 'bridge_pong',
             pid: aliveWorker ? aliveWorker.pid : null,
-            listening: Boolean(aliveWorker && pong),
+            listening: Boolean(aliveWorker && !aliveWorker.waiting && pong && pong.listening !== false),
             supervisorPid: process.pid,
             generation,
             sinceId,

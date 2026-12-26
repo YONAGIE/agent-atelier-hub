@@ -148,6 +148,7 @@ export function App() {
     mainStageRef,
     loadGroups: workspace.loadGroups,
     invalidateRestoredGroups: workspace.invalidateRestoredGroups,
+    onSessionEnded: workspace.endSession,
     loadGroupDetail: workspace.loadGroupDetail,
     applyPushedMessagesToActiveGroup: messages.applyPushedMessagesToActiveGroup,
     mutateGroupsCache: workspace.mutateGroupsCache,
@@ -352,8 +353,10 @@ export function App() {
               />
 
               <Composer
+                key={JSON.stringify([currentGroup.meta.id, authMeta.account?.accountId, currentGroup.viewer?.memberId])}
                 ref={composerRef}
                 groupId={currentGroup.meta.id}
+                draftAccountId={authMeta.account?.accountId || (authMeta.isOwner ? 'legacy-owner' : authMeta.memberId)}
                 myMemberId={currentGroup.viewer?.memberId}
                 onSend={messages.handleSend}
                 sending={messages.sending}
@@ -439,6 +442,7 @@ export function App() {
         onUiPrefsChange={layout.handleUiPrefsChange}
         onSetAuthMeta={workspace.setAuthMeta}
         onBootstrapForce={() => workspace.bootstrapSession({ force: true })}
+        onLogout={workspace.logout}
         onSelectGroup={workspace.handleSelectGroup}
         onSelectTrack={messages.handleSelectTrack}
         onMentionMember={handleMentionMember}

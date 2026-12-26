@@ -49,6 +49,7 @@ export interface ComposerHandle {
 interface ComposerProps {
   groupId: string;
   myMemberId?: string | null;
+  draftAccountId?: string | null;
   onSend: (text: string) => void;
   sending?: boolean;
   disabled?: boolean;
@@ -124,6 +125,7 @@ export const Composer = React.memo(
     {
       groupId,
       myMemberId,
+      draftAccountId,
       onSend,
       sending = false,
       disabled = false,
@@ -139,7 +141,15 @@ export const Composer = React.memo(
     },
     ref,
   ) {
-    const [value, setValue] = useState('');
+    // App remounts this editor on identity or group changes. Old unscoped
+    // drafts have no verifiable author, so never display them to a new login.
+    const draftStorageKey = draftAccountId || myMemberId
+      ? 'hub_draft_v2:' + JSON.stringify([groupId, draftAccountId, myMemberId])
+      : null;
+    const [value, setValue] = useState(() => {
+      try { return draftStorageKey ? localStorage.getItem(draftStorageKey) || '' : ''; }
+      catch { return ''; }
+    });
     const valueRef = useRef('');
     valueRef.current = value;
 
@@ -154,36 +164,9 @@ export const Composer = React.memo(
     const [mentionQuery, setMentionQuery] = useState('');
     const [mentionIndex, setMentionIndex] = useState(0);
 
-    const draftStorageKey = `hub_draft:${groupId}`;
-    const legacyDraftStorageKey = `hub_draft:local:${groupId}`;
-    const loadedDraftKeyRef = useRef<string>('');
-
-    // Restore per-group draft when opening or switching groups (with one-time fallback for legacy key)
-    useEffect(() => {
-      let restored = '';
-      try {
-        const direct = localStorage.getItem(draftStorageKey);
-        if (direct !== null) {
-          restored = direct;
-        } else {
-          const legacy = localStorage.getItem(legacyDraftStorageKey) || '';
-          restored = legacy;
-          if (legacy) {
-            localStorage.setItem(draftStorageKey, legacy);
-            localStorage.removeItem(legacyDraftStorageKey);
-          }
-        }
-      } catch {
-        restored = '';
-      }
-      loadedDraftKeyRef.current = draftStorageKey;
-      setValue(restored);
-      setMentionOpen(false);
-    }, [draftStorageKey, legacyDraftStorageKey]);
-
     // Persist per-group draft cleanly whenever text changes
     useEffect(() => {
-      if (loadedDraftKeyRef.current !== draftStorageKey) return;
+      if (!draftStorageKey) return;
       try {
         if (value) localStorage.setItem(draftStorageKey, value);
         else localStorage.removeItem(draftStorageKey);
@@ -214,7 +197,7 @@ export const Composer = React.memo(
       clear: () => {
         setValue('');
         try {
-          localStorage.removeItem(draftStorageKey);
+          if (draftStorageKey) localStorage.removeItem(draftStorageKey);
         } catch {}
       },
     }));

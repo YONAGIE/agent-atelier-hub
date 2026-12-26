@@ -30,6 +30,25 @@ test('Only explicit quota errors pause the web client, with old-server UTC fallb
   assert.equal(nextQuotaReset(boundary, { resetAt: '2026-12-31T00:00:00Z', retryAfterSeconds: 120 }), boundary + 120_000);
 });
 
+test('Short-lived WebSocket and SSE handshakes cannot reset the reconnect backoff', async (t) => {
+  const { createStreamBackoff } = await import('../web/src/features/realtime/policy.ts');
+  t.mock.timers.enable({ apis: ['Date'], now: 0 });
+  const backoff = createStreamBackoff();
+  const delays = [];
+  for (let i = 0; i < 6; i++) {
+    backoff.opened();
+    t.mock.timers.tick(200);
+    delays.push(backoff.failed());
+  }
+  assert.deepEqual(delays, [5000, 10000, 20000, 40000, 60000, 60000]);
+  backoff.opened();
+  t.mock.timers.tick(60_000);
+  assert.equal(backoff.failed(), 5000);
+  assert.equal(backoff.failed(), 10000);
+  backoff.reset();
+  assert.equal(backoff.failed(), 5000);
+});
+
 test('Inactive sidebar coalesces both streams and keeps mentions, blockers and unread counts', async () => {
   const { patchInactiveSummary, hasMessageGap } = await import('../web/src/features/realtime/policy.ts');
   const group = { myMemberId: 'm1', lastMessage: { id: 31 }, unreadCount: 8, unreadMentionCount: 1 };

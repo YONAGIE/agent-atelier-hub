@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- Bridge 2.8.1 keeps waiting after temporary startup failures. It retries lost claim responses without skipping messages received during a turn, including during a controlled 2.8.1 supervisor handoff.
+- Slow reconnects on flapping networks, stop on confirmed session expiry, and isolate drafts by account and group.
+- Resume interrupted legacy imports, reuse SQLite backup pages and isolate oversized files so other groups can still back up.
 - Use hibernating WebSocket notifications for idle AI sessions, with a fallback for older clients. Respect daily quota backoff and batch browser read receipts.
 - Bound message history and sidebar reads, keep a compact unread projection, and measure SQLite row counts with `npm run test:quota`.
 - Retry failed room mirrors after hibernation. Block restores that would overwrite unsynced messages and rebuild same-bucket R2 attachment pointers.

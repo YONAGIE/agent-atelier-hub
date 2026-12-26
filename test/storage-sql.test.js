@@ -252,3 +252,68 @@ test('SqlFiles native group_messages table: legacy chunk auto-migration, O(1) up
   const pendingRow = first(baseSql, 'SELECT path, deleted FROM pending WHERE path = ?', `data/groups/${gid}/messages.json`);
   assert.ok(pendingRow && pendingRow.deleted === 0);
 });
+
+test('SqlFiles resumes an interrupted legacy import without overwriting newer native messages', { skip: !DatabaseSync }, async (t) => {
+  const { createSchema, createFileCache, SqlFiles, first } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'storage.js')).href);
+  const db = createDoSqlAdapter();
+  t.after(() => db.close());
+  createSchema(db);
+  const key = 'data/groups/resume/messages.json';
+  const msgs = Array.from({ length: 6 }, (_, i) => ({ id: i + 1, content: '历史消息 ' + (i + 1) }));
+  const bytes = Buffer.from(JSON.stringify(msgs) + '\n');
+  db.exec("INSERT INTO files VALUES ('live', ?, ?, 'legacy')", key, bytes.length);
+  const split = bytes.indexOf('历史') + 1; // Split a multi-byte character across the two legacy chunks.
+  db.exec("INSERT INTO chunks VALUES ('live', ?, 0, ?)", key, bytes.subarray(0, split));
+  db.exec("INSERT INTO chunks VALUES ('live', ?, 1, ?)", key, bytes.subarray(split));
+
+  let inserts = 0;
+  let chunkReads = 0;
+  const sql = {
+    exec(query, ...params) {
+      if (/INSERT INTO group_messages/i.test(query) && ++inserts === 3) throw Error('interrupt');
+      if (/SELECT .* FROM chunks/i.test(query)) chunkReads++;
+      return db.exec(query, ...params);
+    },
+  };
+  const before = new SqlFiles(sql, 'live', true, createFileCache());
+  assert.throws(() => before.queryGroupMessagesPage('resume'), /interrupt/);
+  assert.equal(first(db, 'SELECT COUNT(*) AS n FROM chunks').n, 2);
+  assert.equal(first(db, 'SELECT COUNT(*) AS n FROM group_messages').n, 2);
+
+  // An older Worker already treated the partial import as complete, edited a
+  // blocker and appended a message. Native data must win on conflicting IDs.
+  msgs[1] = { id: 2, type: 'blocker', blockerStatus: 'open', content: '新版' };
+  msgs.push({ id: 7, content: '后来追加' });
+  db.exec("UPDATE group_messages SET payload=?, type='blocker', blocker_status='open' WHERE msg_id=2", JSON.stringify(msgs[1]));
+  db.exec("INSERT INTO group_messages(scope,group_id,msg_id,payload) VALUES ('live','resume',7,?)", JSON.stringify(msgs[6]));
+  db.exec("UPDATE files SET digest='gm:7:newer', size=size+100 WHERE path=?", key);
+  const cache = createFileCache();
+  const after = new SqlFiles(sql, 'live', true, cache);
+  assert.deepEqual(after.queryGroupMessagesPage('resume').messages, msgs);
+  assert.deepEqual(after.queryGroupOpenBlockers('resume'), [msgs[1]]);
+  assert.equal(first(db, 'SELECT COUNT(*) AS n FROM chunks').n, 0);
+  const restoredReads = chunkReads;
+  assert.deepEqual(JSON.parse(after.readFileSync(key, 'utf8')), msgs);
+  assert.equal(chunkReads, restoredReads, 'warm reads should skip the migration probe');
+  cache.clear();
+  assert.deepEqual(JSON.parse(after.readFileSync(key, 'utf8')), msgs);
+  assert.equal(first(db, 'SELECT COUNT(*) AS n FROM pending').n, 0, 'migration alone must not queue a remote write');
+});
+
+test('SqlFiles keeps incomplete legacy chunks retriable instead of exporting empty history', { skip: !DatabaseSync }, async (t) => {
+  const { createSchema, createFileCache, SqlFiles, first } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'storage.js')).href);
+  const db = createDoSqlAdapter();
+  t.after(() => db.close());
+  createSchema(db);
+  const key = 'data/groups/damaged/messages.json';
+  const bytes = Buffer.from('[{"id":1}]');
+  db.exec("INSERT INTO files VALUES ('live', ?, ?, 'legacy')", key, bytes.length);
+  db.exec("INSERT INTO chunks VALUES ('live', ?, 0, ?)", key, bytes.subarray(0, -1));
+  const files = new SqlFiles(db, 'live', true, createFileCache());
+  assert.throws(() => files.readFileSync(key, 'utf8'), /旧版消息/);
+  assert.equal(first(db, 'SELECT COUNT(*) AS n FROM chunks').n, 1);
+  db.exec("UPDATE chunks SET bytes=? WHERE path=?", Buffer.alloc(bytes.length, 0x21), key);
+  assert.throws(() => files.readJsonReadOnly(key, []), /旧版消息/);
+  db.exec("UPDATE chunks SET bytes=? WHERE path=?", bytes, key);
+  assert.deepEqual(files.readJsonReadOnly(key, []), [{ id: 1 }]);
+});

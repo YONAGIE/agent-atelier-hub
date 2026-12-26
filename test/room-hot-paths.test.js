@@ -56,6 +56,30 @@ async function fixture(t, global = false) {
   return { db, fs, hub, member, calls, prefix, messages, groupId };
 }
 
+test('AI returning from a long gap scans forward without skipping tasks across pages', { skip: !DatabaseSync }, async t => {
+  const { WaiterHub } = await import('../src/runtime/room-runtime.js');
+  for (const global of [false, true]) {
+    const { hub, member, groupId, calls } = await fixture(t, global);
+    const waiter = new WaiterHub();
+    const targets = [2, 130, 388, 2000];
+    const seen = [];
+    const view = { ...hub, getWakeCutoff: () => 0, getAgentContext: () => ({ canStart: true }),
+      canClaimFromMessage: (_g, _mid, msg) => targets.includes(msg.id) };
+    let sinceId = 1;
+    while (sinceId < 2000) {
+      const result = await waiter.waitForMessages({ groupId, memberId: member.memberId, sinceId, timeoutMs: 0,
+        run: fn => fn(view), bridgeCoordinator: { getDirective: () => null } });
+      assert.ok(result.lastMessageId > sinceId);
+      if (sinceId === 1) assert.equal(result.lastMessageId, 129);
+      seen.push(...result.messages.map(m => m.id));
+      sinceId = result.lastMessageId;
+    }
+    assert.deepEqual(seen, targets);
+    assert.ok(calls.every(q => q.rows <= 129));
+    assert.equal(hub.getGroupMessagesPage(groupId, { afterId: 1 }).messages.length, 1999);
+  }
+});
+
 test('2k room: hot mutation and context paths avoid full history, preserve status, quotas and replies', { skip: !DatabaseSync }, async (t) => {
   const { hub, member, fs, groupId, calls, prefix, messages } = await fixture(t);
   const mid = member.memberId;
